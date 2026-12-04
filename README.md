@@ -66,7 +66,7 @@ hivemux swarm status
 `hivemux-swarm-worker` (put in `~/.local/bin` on each worker) shows, live, what swarm is doing on that Mac:
 the master and whether it is connected, its addresses and the last beacon, CPU, memory and disk, the jobs running
 (project, time, CPU, memory, command), installs in progress, copies and when they were synced, and the last jobs
-that finished. `--once` prints it one time.
+that finished. `q` or Esc leaves (jobs keep running); `--once` prints it one time.
 
 ## When addresses change
 
@@ -93,7 +93,7 @@ Workers and the master tell each other where they are, so a new IP on either sid
 | `hivemux swarm remove NAME` | drop a worker and the copies on it |
 | `hivemux swarm on [DIR]` / `off [DIR]` | let the hook send a project's commands out, or stop |
 | `hivemux swarm run -c 'CMD'` | run one command where there is room (`--on NAME` to pick the computer) |
-| `hivemux swarm status` | every computer: load, memory, disk, jobs, queue, copies, installs, ports |
+| `hivemux swarm status` | live screen of every computer: CPU, memory, disk, jobs, queue, copies, installs, ports (`--once` prints it one time, `--json` for scripts) |
 | `hivemux swarm doctor` | check connections, tools, copies, the hook and the scheduler |
 | `hivemux swarm install NAME TOOL` | install a tool on a worker the way it is installed here |
 | `hivemux swarm hook install\|uninstall` | the PreToolUse hook in `~/.claude/settings.json` |

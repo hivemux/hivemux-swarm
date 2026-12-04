@@ -66,7 +66,7 @@ hivemux swarm status
 
 일꾼 Mac마다 `~/.local/bin`에 `hivemux-swarm-worker`가 생깁니다. 이 명령은 swarm이 그 Mac에서 하는 일을
 실시간으로 보여 줍니다: 마스터와 연결 상태, 주소와 마지막 알림, CPU·메모리·디스크, 도는 작업(프로젝트, 시간,
-CPU, 메모리, 명령), 진행 중인 설치, 사본과 마지막으로 맞춘 때, 최근에 끝난 작업. `--once`는 한 번만 출력합니다.
+CPU, 메모리, 명령), 진행 중인 설치, 사본과 마지막으로 맞춘 때, 최근에 끝난 작업. `q`나 Esc로 나갑니다(작업은 계속 돕니다). `--once`는 한 번만 출력합니다.
 
 ## 주소가 바뀔 때
 
@@ -92,7 +92,7 @@ CPU, 메모리, 명령), 진행 중인 설치, 사본과 마지막으로 맞춘 
 | `hivemux swarm remove NAME` | 일꾼과 그 안의 사본을 정리 |
 | `hivemux swarm on [DIR]` / `off [DIR]` | 훅이 그 프로젝트의 명령을 내보내게 하거나 멈춤 |
 | `hivemux swarm run -c 'CMD'` | 명령 하나를 여유 있는 곳에서 실행(`--on NAME`으로 컴퓨터 지정) |
-| `hivemux swarm status` | 컴퓨터마다 부하, 메모리, 디스크, 작업, 줄, 사본, 설치, 포트 |
+| `hivemux swarm status` | 컴퓨터마다 CPU, 메모리, 디스크, 작업, 줄, 사본, 설치, 포트를 실시간 화면으로 (`--once`는 한 번만, `--json`은 스크립트용) |
 | `hivemux swarm doctor` | 연결, 도구, 사본, 훅, 배정 담당 점검 |
 | `hivemux swarm install NAME TOOL` | 일꾼에 도구를 여기서 설치한 방법 그대로 설치 |
 | `hivemux swarm hook install\|uninstall` | `~/.claude/settings.json`의 PreToolUse 훅 |

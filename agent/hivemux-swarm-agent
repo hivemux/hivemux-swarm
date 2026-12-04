@@ -898,6 +898,12 @@ def cmd_beacon_remove(args):
 
 
 # ------------------------------------------------------------------ top / 이 일꾼의 화면
+# hivemux's colours: honey for work, green for ready, blue for running / hivemux 색: 일은 꿀색, 준비는 초록, 실행은 파랑
+PAL = {"honey": "f2b632", "orange": "ff9f43", "green": "3ecf8e", "blue": "5aa9ff", "red": "ff6b5b", "amber": "f5a524",
+       "text": "e6e9ef", "muted": "9aa3b2", "faint": "4a505c", "dark": "2b2f36", "brown": "5a3d0c", "white": "ffffff",
+       "wing": "bcd7ff", "beehead": "3a2a10"}
+
+
 class Ui:
     """Colour only for state, with a glyph and a word beside it; NO_COLOR and TERM=dumb honoured; ASCII when the
     terminal is not UTF-8. / 색은 상태에만 (옆에 기호와 낱말), NO_COLOR 와 TERM=dumb 를 따르고, UTF-8 이 아니면 ASCII."""
@@ -905,22 +911,88 @@ class Ui:
         self.tty = tty
         self.color = tty and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
         self.uni = "utf" in (getattr(sys.stdout, "encoding", "") or "").lower()
+        self.true = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit") or \
+            os.environ.get("TERM_PROGRAM") in ("ghostty", "iTerm.app", "WezTerm", "vscode")
 
     def c(self, code, s):
         return "\033[%sm%s\033[0m" % (code, s) if self.color and s else s
 
+    def rgb(self, name, bg=False):
+        h = PAL[name]
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        if self.true:
+            return "%d;2;%d;%d;%d" % (48 if bg else 38, r, g, b)
+        return "%d;5;%d" % (48 if bg else 38, 16 + 36 * round(r / 255 * 5) + 6 * round(g / 255 * 5) + round(b / 255 * 5))
+
+    def fg(self, name, s, bold=False):
+        return self.c(("1;" if bold else "") + self.rgb(name), s)
+
+    def half(self, top, bottom):
+        """One cell holding two pixels / 픽셀 두 개를 담은 한 칸"""
+        if not top and not bottom:
+            return " "
+        if top and bottom:
+            return self.c(self.rgb(top) + ";" + self.rgb(bottom, True), "▀")
+        return self.c(self.rgb(top or bottom), "▀" if top else "▄")
+
     def glyph(self, state):
         g = {"ok": ("✓", "+"), "busy": ("▸", ">"), "setup": ("↻", "~"), "warn": ("!", "!"), "bad": ("✗", "x"),
              "idle": ("-", "-"), "lost": ("?", "?")}[state][0 if self.uni else 1]
-        return self.c({"ok": "32", "busy": "32", "setup": "33", "warn": "33", "bad": "31", "lost": "33"}.get(state, "2"), g)
+        return self.fg({"ok": "green", "busy": "blue", "setup": "honey", "warn": "amber", "bad": "red",
+                        "lost": "amber"}.get(state, "faint"), g)
 
     def bar(self, mine, other, total, cells=12):
-        """█ swarm's jobs, ▒ everything else on this Mac, · free / █ swarm 작업, ▒ 이 Mac 의 나머지, · 빈 곳"""
-        full, part, free = ("█", "▒", "·") if self.uni else ("#", "=", ".")
+        """█ swarm's jobs, ▓ everything else on this Mac, ╱ free / █ swarm 작업, ▓ 이 Mac 의 나머지, ╱ 빈 곳"""
+        full, part, free = ("█", "▓", "╱") if self.uni else ("#", "=", ".")
         total = max(total, 0.1)
         a = min(cells, int(round(cells * max(mine, 0) / total)))
         o = min(cells - a, int(round(cells * max(other, 0) / total)))
-        return self.c("32", full * a) + self.c("2", part * o) + free * (cells - a - o)
+        return self.fg("honey", full * a) + self.fg("muted", part * o) + self.fg("faint", free * (cells - a - o))
+
+    def section(self, icon, col, title, note, width):
+        """A heading with a rule to the edge / 끝까지 선을 그은 제목"""
+        head = self.fg(col, icon, True) + " " + self.fg("text", title, True) + ("  " + note if note else "")
+        return head + " " + self.fg("faint", "╌" * max(2, min(width, 140) - twidth(head) - 1))
+
+
+# The bee over the screen, as on the master's: pixel art in half blocks, facing the way it flies, wings beating.
+# 화면 위의 벌, 마스터와 같다: 반칸 블록 픽셀 그림, 나는 쪽을 보고, 날개를 친다.
+BEE_UP = ["......WW.WW...", ".....WWWWWWW..", "......WWWWW...", "...YBBYYBBKK..",
+          ".SYYBBYYBBKEK.", "..YYBBYYBBKKK.", "...YBBYYBBK...", ".............."]
+BEE_DOWN = ["..............", "..............", "..WWWWW.WWWW..", "...YBBYYBBKK..",
+            ".SYYBBYYBBKEK.", "..YYBBYYBBKKK.", "...YBBYYBBK...", ".............."]
+PIX = {"W": "wing", "Y": "honey", "B": "brown", "K": "beehead", "E": "white", "S": "muted"}
+BEE_W = 14
+
+
+def sky(ui, width, t, h=5):
+    import math
+    path = lambda tt: (h - 4) / 2 + (h - 4) / 2 * math.sin(tt * 2.0)
+    span = max(width - BEE_W - 2, 10)
+    speed = 10.0
+    d = (t * speed) % (2 * span)
+    right = d < span
+    x = int(d if right else 2 * span - d)
+    y = int(round(path(t)))
+    grid = [[" "] * width for _ in range(h)]
+    for back in range(4, 40, 4):
+        tt = t - back / speed
+        dd = (tt * speed) % (2 * span)
+        if (dd < span) != right:
+            break
+        tx = int(dd if right else 2 * span - dd) + (1 if right else BEE_W - 2)
+        ty = int(round(path(tt))) + 2
+        if 0 <= tx < width and 0 <= ty < h:
+            grid[ty][tx] = ui.fg("muted" if back < 16 else "faint", "·")
+    art = BEE_UP if int(t * 8) % 2 == 0 else BEE_DOWN
+    if not right:
+        art = [r[::-1] for r in art]
+    for r in range(0, 8, 2):
+        for i in range(BEE_W):
+            cell = ui.half(PIX.get(art[r][i]), PIX.get(art[r + 1][i]))
+            if cell != " " and 0 <= x + i < width:
+                grid[y + r // 2][x + i] = cell
+    return ["".join(row) for row in grid]
 
 
 ANSI_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
@@ -1072,35 +1144,40 @@ def top_screen(width, ui):
     live = master.get("t") and time.time() - master["t"] < 10 and alive(master.get("pid", 0))
     who = beacon.get("master") or "the master"
     if live:
-        conn = "%s %s connected%s" % (ui.glyph("ok"), who, (" for " + ago(master["since"])[:-4])
-                                      if master.get("since") else "")
+        conn = ui.fg("green", "● %s connected" % who) + dim((" for " + ago(master["since"])[:-4])
+                                                           if master.get("since") else "")
     else:
-        conn = "%s %s %s" % (ui.glyph("bad"), who, ui.c("31", "not connected") +
-                             dim(" (last seen %s)" % ago(master.get("t")) if master.get("t") else ""))
-    head = "%s  ·  %s  ·  %d running%s" % (bold("swarm worker " + name), conn, len(jobs),
-                                           ("  ·  %d setting up" % setting) if setting else "")
+        conn = ui.fg("red", "● %s not connected" % who) + \
+            dim(" (last seen %s)" % ago(master.get("t")) if master.get("t") else "")
+    head = "%s  %s   %s   %s%s" % (ui.fg("honey", "hivemux swarm worker", True), ui.fg("text", name, True), conn,
+                                   ui.fg("blue", "▸ %d running" % len(jobs)) if jobs else dim("0 running"),
+                                   ui.fg("honey", "   ↻ %d setting up" % setting) if setting else "")
     clock = dim(time.strftime("%H:%M:%S"))
-    L = [head + " " * max(2, width - twidth(head) - 8) + clock if ui.tty and twidth(head) + 10 <= width
+    L = [head + " " * max(2, width - twidth(head) - 9) + clock if ui.tty and twidth(head) + 10 <= width
          else head + "  ·  " + clock]
     # usage: swarm's share apart from the owner's / 사용량: swarm 몫과 주인 몫을 나눠서
     jc = sum(groups.get(j["pgid"], [0, 0])[0] for j in jobs) / 100
     jm = sum(groups.get(j["pgid"], [0, 0])[1] for j in jobs) / 1024
     used = total - free
-    cells = 12 if width >= 100 else 8
-    cpu_part = ("cpu %s %4.1f/%d cores" % (ui.bar(jc, busy * cores - jc, cores, cells), busy * cores, cores)
-                if busy is not None else "cpu ?")
-    mem_part = "mem %s %4.1f/%.0f GB" % (ui.bar(jm, used - jm, total, cells), used, total)
-    L.append("%s    %s    %s" % (cpu_part, mem_part, dim("%.0f GB free" % (du.free / 2 ** 30))))
+    cells = 24 if width >= 100 else 12
+    lab = lambda t: ui.fg("muted", t.ljust(8))
+    L.append(ui.section("◉", "honey", "This Mac", "", width))
+    L.append(lab("CPU") + (ui.bar(jc, busy * cores - jc, cores, cells) + "  " +
+                           ui.fg("text", "%.1f/%d" % (busy * cores, cores)) + dim(" cores") +
+                           dim("   swarm %.1f" % jc) if busy is not None else "?"))
+    L.append(lab("Memory") + ui.bar(jm, used - jm, total, cells) + "  " + ui.fg("text", "%.1f/%.0f" % (used, total)) +
+             dim(" GB   swarm %.1f" % jm))
+    L.append(lab("Disk") + ui.fg("text", "%.0f GB free" % (du.free / 2 ** 30)))
     me = host_addrs()
     sent = beacon.get("sent") or {}
     addr = ", ".join([me["name"]] + me["lan"] + me["ts"][:1])
     note = ("told the master where it is %s" % ago(sent.get("t")) if sent else
             ui.c("33", "has not told the master where it is yet") if beacon else "no beacon set up")
-    L.append(dim(tcut("%s  ·  %s" % (addr, note), width)) if not (beacon and not sent) else
-             dim(tcut(addr, max(10, width - 44))) + "  ·  " + note)
+    L.append(lab("Address") + (dim(tcut("%s  ·  %s" % (addr, note), width - 8)) if not (beacon and not sent) else
+                               dim(tcut(addr, max(10, width - 52))) + "  ·  " + note))
     L.append("")
     # running / 도는 작업
-    L.append(bold("RUNNING") + (" (%d)" % len(jobs) if jobs else "  " + dim("nothing")))
+    L.append(ui.section("▸", "blue", "Running", dim("(%d)" % len(jobs)) if jobs else dim("nothing"), width))
     rows = [["", dim("PROJECT"), dim("TIME"), dim("CPU"), dim("MEM"), dim("COMMAND")]] if jobs else []
     for j in jobs:
         g = groups.get(j["pgid"], [0, 0])
@@ -1110,7 +1187,7 @@ def top_screen(width, ui):
     # setting up / 준비
     if acts or rsyncs:
         L.append("")
-        L.append(bold("SETTING UP") + " (%d)" % setting)
+        L.append(ui.section("↻", "honey", "Setting up", dim("(%d)" % setting), width))
         rows = [[ui.glyph("setup"), dur(time.time() - a["started"]), a["what"]]
                 for a in sorted(acts, key=lambda a: a["started"])]
         if rsyncs:
@@ -1118,7 +1195,7 @@ def top_screen(width, ui):
         L += ["  " + x for x in ttable(rows, right=(1,), last_fill=width - 2)]
     # copies / 사본
     L.append("")
-    L.append(bold("COPIES") + (" (%d)" % len(copies) if copies else "  " + dim("none")))
+    L.append(ui.section("▤", "muted", "Copies", dim("(%d)" % len(copies)) if copies else dim("none"), width))
     rows = [["", dim("PROJECT"), dim("FILES"), dim("SYNCED"), dim("PATH")]] if copies else []
     for d, c in sorted(copies.items(), key=lambda kv: -kv[1].get("t", 0)):
         rows.append(["", tcut(os.path.basename(d), 20, "middle"), "{:,}".format(c.get("files", 0)), ago(c.get("t")),
@@ -1136,22 +1213,22 @@ def top_screen(width, ui):
     except OSError:
         pass
     L.append("")
-    L.append(bold("FINISHED") + (" (last %d)" % len(hist) if hist else "  " + dim("nothing yet")))
+    L.append(ui.section("✓", "green", "Finished", dim("(last %d)" % len(hist)) if hist else dim("nothing yet"), width))
     rows = []
     for h in reversed(hist):
         if h.get("exit") == 0:
-            k, word = "ok", ui.c("32", "ok")
+            k, word = "ok", ui.fg("green", "ok")
         elif h.get("lost"):
-            k, word = "lost", ui.c("33", "lost")
+            k, word = "lost", ui.fg("amber", "lost")
         else:
-            k, word = "bad", ui.c("31", "exit %d" % h.get("exit", -1))
+            k, word = "bad", ui.fg("red", "exit %d" % h.get("exit", -1))
         rows.append([ui.glyph(k), tcut(project_of_cwd(h.get("cwd", ""), copies), 20, "middle"), word,
                      dur(h.get("secs", 0)), dim(ago(h.get("end"))), h.get("cmd", "")])
     L += ["  " + x for x in ttable(rows, right=(3,), last_fill=width - 2)]
     if ui.tty:
-        full, part = ("█", "▒") if ui.uni else ("#", "=")
-        L += ["", dim("%s swarm  %s the rest of this Mac  ·  Ctrl-C quits (jobs keep running)  ·  every 2 s" %
-                      (full, part))]
+        full, part, free = ("█", "▓", "╱") if ui.uni else ("#", "=", ".")
+        L += ["", ui.fg("honey", full) + dim(" swarm  ") + ui.fg("muted", part) + dim(" the rest of this Mac  ") +
+              ui.fg("faint", free) + dim(" free  ·  q or Ctrl-C leaves (jobs keep running)  ·  every 2 s")]
     return L
 
 
@@ -1190,21 +1267,40 @@ def cmd_top(args):
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGHUP, on_signal)
     signal.signal(signal.SIGWINCH, on_winch)
+    data, got, t0 = [[]], [0.0, 0], time.time()
+    keys, saved = None, None
+    if sys.stdin.isatty():
+        import termios, tty
+        keys = sys.stdin.fileno()
+        saved = termios.tcgetattr(keys)
+        tty.setcbreak(keys)
     out.write(b"\033[?1049h\033[?25l\033[?7l")
     try:
         while True:
             size = shutil.get_terminal_size((100, 40))
-            lines = top_screen(size.columns, ui)[:max(size.lines - 1, 1)]
-            last[0] = lines
+            now = time.time()
+            if resized[0] or now - got[0] >= 2 or got[1] != size.columns:
+                data[0], got[0], got[1] = top_screen(size.columns, ui), now, size.columns
+            band = sky(ui, size.columns, now - t0) if ui.color and ui.uni and size.lines >= 26 else [""]
+            lines = (data[0][:1] + band + data[0][1:])[:max(size.lines - 1, 1)]
+            last[0] = data[0][:max(size.lines - 1, 1)]
             frame = "\033[?2026h" + ("\033[2J" if resized[0] else "") + "\033[H" + \
                 "".join(l + "\033[0m\033[K\r\n" for l in lines) + "\033[J\033[?2026l"
             resized[0] = False
             out.write(frame.encode())
             out.flush()
-            time.sleep(2)
+            if keys is not None:
+                r, _, _ = select.select([keys], [], [], 0.08 if len(band) > 1 else 2)
+                if r and os.read(keys, 16)[:1] in (b"q", b"Q", b"\x1b", b"\x03"):
+                    break
+            else:
+                time.sleep(0.08 if len(band) > 1 else 2)
     except KeyboardInterrupt:
         pass
     finally:
+        if saved is not None:
+            import termios
+            termios.tcsetattr(keys, termios.TCSADRAIN, saved)
         restore()
     return 0
 

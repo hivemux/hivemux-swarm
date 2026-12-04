@@ -35,32 +35,6 @@ class Style:
     def bold(self, s):
         return self._c("1", s)
 
-    def glyph(self, state):
-        """ok / busy / setup / warn / bad / idle -> coloured glyph (ASCII when the terminal is not UTF-8)"""
-        g = {"ok": ("✓", "+"), "busy": ("▸", ">"), "setup": ("↻", "~"), "warn": ("!", "!"), "bad": ("✗", "x"),
-             "idle": ("-", "-"), "lost": ("?", "?")}[state][0 if self.uni else 1]
-        return {"ok": self.green, "busy": self.green, "setup": self.yellow, "warn": self.yellow, "bad": self.red,
-                "lost": self.yellow}.get(state, self.dim)(g)
-
-    def bar(self, used, reserved, limit, total, cells=12):
-        """█ measured use, ▒ held for jobs that have not shown up in the measurements yet, · free under the limit,
-        │ the limit (beyond it is kept for the owner, dim). / █ 측정한 사용량, ▒ 아직 측정에 안 잡힌 작업 몫,
-        · 한도 안의 빈 곳, │ 한도 (그 너머는 주인 몫, 흐리게)."""
-        full, part, free, mark = ("█", "▒", "·", "│") if self.uni else ("#", "=", ".", "|")
-        total = max(total, limit, 0.1)
-        cut = int(round(cells * limit / total)) if limit < total else cells
-        u = min(cells, int(round(cells * used / total)))
-        r = min(cells - u, int(round(cells * max(reserved, 0) / total)))
-        s = full * u + part * r
-        inside = max(0, cut - len(s))
-        s += free * inside
-        hot = used + reserved >= limit * 0.9
-        body = (self.yellow(s) if hot else s)
-        if cut < cells:
-            rest = cells - max(cut, len(s))
-            body += self.dim(mark + free * max(rest - 1, 0))
-        return body
-
 
 def width(s):
     s = ANSI.sub("", s)

@@ -1,0 +1,344 @@
+"""The live status screen: a panel per computer (CPU, memory, disk, jobs), what is waiting and the ports, in hivemux's
+colours (honey for work, green for ready, blue for running), with a bee flying over the top. Refreshes every second;
+q or Esc leaves. `status --once` prints the same panels once, without the bee.
+실시간 상태 화면: 컴퓨터마다 칸 하나 (CPU, 메모리, 디스크, 작업), 기다리는 것과 포트를 hivemux 색으로 (일은 꿀색, 준비는
+초록, 실행 중은 파랑), 위로는 벌이 날아다닌다. 1초마다 새로 그리고 q 나 Esc 로 나간다. `status --once` 는 벌 없이 한 번만."""
+import math, os, select, signal, socket, subprocess, sys, termios, time, tty
+
+import swarm_tui as T
+
+PAL = {"honey": "f2b632", "amber": "f5a524", "green": "3ecf8e", "blue": "5aa9ff", "red": "ff6b5b",
+       "text": "e6e9ef", "muted": "9aa3b2", "faint": "4a505c", "dark": "2b2f36", "brown": "5a3d0c", "white": "ffffff", "wing": "bcd7ff", "beehead": "3a2a10", "orange": "ff9f43"}
+
+
+class Paint:
+    def __init__(self, color=True):
+        self.color = color
+        self.true = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit") or \
+            os.environ.get("TERM_PROGRAM") in ("ghostty", "iTerm.app", "WezTerm", "vscode")
+
+    def fg(self, name, s, bold=False):
+        if not self.color or not s:
+            return s
+        h = PAL[name]
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        code = "38;2;%d;%d;%d" % (r, g, b) if self.true else "38;5;%d" % (
+            16 + 36 * round(r / 255 * 5) + 6 * round(g / 255 * 5) + round(b / 255 * 5))
+        return "\033[%s%sm%s\033[0m" % ("1;" if bold else "", code, s)
+
+
+    def rgb(self, name, bg=False):
+        h = PAL[name]
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        if self.true:
+            return "%d;2;%d;%d;%d" % (48 if bg else 38, r, g, b)
+        return "%d;5;%d" % (48 if bg else 38, 16 + 36 * round(r / 255 * 5) + 6 * round(g / 255 * 5) + round(b / 255 * 5))
+
+    def half(self, top, bottom):
+        """One cell holding two pixels / 픽셀 두 개를 담은 한 칸"""
+        if not top and not bottom:
+            return " "
+        if not self.color:
+            return "█" if top and bottom else "▀" if top else "▄"
+        if top and bottom:
+            return "\033[%s;%sm▀\033[0m" % (self.rgb(top), self.rgb(bottom, True))
+        return "\033[%sm%s\033[0m" % (self.rgb(top or bottom), "▀" if top else "▄")
+
+
+STATE = {"ok": ("green", "ready"), "busy": ("blue", "running"), "setup": ("honey", "setting up"),
+         "warn": ("amber", "needs a look"), "bad": ("red", "unreachable")}
+
+
+def this_mac():
+    try:
+        n = subprocess.run(["scutil", "--get", "ComputerName"], capture_output=True, text=True, timeout=2).stdout
+        return n.strip() or socket.gethostname().split(".")[0]
+    except Exception:
+        return socket.gethostname().split(".")[0]
+
+
+def bar(p, used, held, limit, total, cells):
+    """█ in use, ▓ held for jobs just starting, ╱ free under the limit, │ the limit, · kept for that Mac's owner.
+    █ 사용 중, ▓ 막 시작한 작업 몫, ╱ 한도 안의 빈 곳, │ 한도, · 그 Mac 주인 몫."""
+    total = max(total, limit, 0.1)
+    cut = cells if limit >= total else max(1, int(round(cells * limit / total)))
+    u = min(cut, int(round(cells * max(used, 0) / total)))
+    h = min(cut - u, int(round(cells * max(held, 0) / total)))
+    share = (used + held) / max(limit, 0.1)
+    col = "red" if share >= .9 else "orange" if share >= .7 else "honey"
+    s = p.fg(col, "█" * u) + p.fg(col, "▓" * h) + p.fg("faint", "╱" * (cut - u - h))
+    if cut < cells:
+        s += p.fg("muted", "│") + p.fg("dark", "·" * (cells - cut - 1))
+    return s
+
+
+def ago(secs):
+    secs = int(secs)
+    return "%ds" % secs if secs < 60 else "%dm" % (secs // 60) if secs < 3600 else "%dh" % (secs // 3600)
+
+
+def panel(p, n, state, w, me):
+    """One computer, w columns wide / 컴퓨터 하나, w 칸 너비"""
+    k, word = state
+    col, short = STATE[k]
+    if k == "bad":
+        word = short  # the reason goes on the line below / 이유는 아래 줄에
+    m = n.get("m") or {}
+    name = me if n.get("master") else n["name"]
+    tag = "this Mac" if n.get("master") else (n.get("host") or "")
+    head = p.fg(col, "⬢") + " " + p.fg("text", T.cut_middle(name, max(8, w // 2 - 4)), bold=True)
+    if tag:
+        head += "  " + p.fg("muted", T.cut_middle(tag, max(4, w - T.width(T.ANSI.sub("", head)) - len(word) - 8)))
+    fill = w - T.width(T.ANSI.sub("", head)) - T.width(word) - 2
+    L = [head + " " + p.fg("faint", "╌" * max(fill, 1)) + " " + p.fg(col, word, bold=True)]
+    if k == "bad":
+        L.append(p.fg("muted", "  " + (n.get("problem") or "not connected")))
+        return L
+    cells = max(8, min(28, w - 32))
+    cores, mem_t = m.get("cores", n["cpu_cap"]), m.get("mem_total", n["mem_cap"])
+    busy = m.get("cpu_busy", n["cpu_used"])
+    seen = mem_t - m.get("mem_free", 0)
+    of = lambda cap, tot, unit: p.fg("muted", " of %s%s" % (T.num(round(tot, 1)), unit)) if cap < tot else ""
+    lab = lambda s: p.fg("muted", s.ljust(8))
+    L.append(lab("CPU") + bar(p, busy, n["cpu_used"] - busy, n["cpu_cap"], cores, cells) + "  " +
+             p.fg("text", "%.1f/%s" % (n["cpu_used"], T.num(n["cpu_cap"]))) + of(n["cpu_cap"], cores, "") +
+             p.fg("muted", " cores"))
+    L.append(lab("Memory") + bar(p, seen, n["mem_used"] - seen, n["mem_cap"], mem_t, cells) + "  " +
+             p.fg("text", "%.1f/%s" % (n["mem_used"], T.num(round(n["mem_cap"], 1)))) +
+             of(n["mem_cap"], mem_t, "") + p.fg("muted", " GB"))
+    extra = []
+    if "load1" in m:
+        extra.append("load %.1f" % m["load1"])
+    if not n.get("master"):
+        alive = [c for c in (n.get("conns") or []) if c["alive"]]
+        extra.append("ssh %d" % len(alive))
+        extra.append("docker " + n["docker"] if n.get("docker") else "no docker")
+    L.append(lab("Disk") + p.fg("text", "%.0f GB free" % m.get("disk_free", 0)) +
+             p.fg("faint", "  ·  ") + p.fg("muted", "  ·  ".join(extra)))
+    jobs = n.get("jobs") or []
+    if jobs:
+        longest = max(j["since"] for j in jobs)
+        L.append(lab("Jobs") + p.fg("blue", "▸ %d running" % len(jobs), bold=True) +
+                 p.fg("muted", "  longest %s" % ago(longest)))
+    else:
+        L.append(lab("Jobs") + p.fg("faint", "none"))
+    for root, s in sorted((n.get("ready") or {}).items()):
+        if s != "ready":
+            bad = s.startswith("failed") or s == "occupied"
+            L.append("  " + p.fg("amber" if bad else "honey", ("!" if bad else "↻") + " copy " +
+                                 os.path.basename(root) + ": " + s))
+    for spec, s in sorted((n.get("installing") or {}).items()):
+        if s != "done":
+            bad = s.startswith("failed")
+            L.append("  " + p.fg("amber" if bad else "honey", ("!" if bad else "↻") + " install " + spec + ": " + s))
+    return L
+
+
+def cut(line, w):
+    return line if T.width(T.ANSI.sub("", line)) <= w else _cut(line, w)
+
+
+def _cut(line, w):
+    out, n, i = "", 0, 0
+    while i < len(line):
+        mm = T.ANSI.match(line, i)
+        if mm:
+            out += mm.group(0)
+            i = mm.end()
+            continue
+        cw = T.width(line[i])
+        if n + cw > w - 1:
+            return out + "…\033[0m"
+        out += line[i]
+        n += cw
+        i += 1
+    return out
+
+
+def body(st, p, width, me, node_state):
+    """Everything under the sky: summary, panels (two side by side when wide), waiting, ports, legend.
+    하늘 아래 전부: 요약, 컴퓨터 칸 (넓으면 두 줄로), 대기열, 포트, 범례."""
+    nodes = st["nodes"]
+    states = {n["name"]: node_state(n) for n in nodes}
+    order = {"bad": 1, "warn": 2, "setup": 3, "busy": 4, "ok": 4}
+    nodes = sorted(nodes, key=lambda n: (not n.get("master"), order[states[n["name"]][0]], n["name"]))
+    counts = {}
+    for k, _ in states.values():
+        counts[k] = counts.get(k, 0) + 1
+    running = sum(len(n.get("jobs") or []) for n in nodes)
+    bits = [p.fg(STATE[k][0], "● %d %s" % (counts[k], STATE[k][1])) for k in ("ok", "busy", "setup", "warn", "bad")
+            if counts.get(k)]
+    top = (p.fg("honey", "hivemux swarm", bold=True) + "   " + "  ".join(bits) +
+           p.fg("muted", "   %d Mac%s · %d job%s · %d waiting · %d port%s" % (
+               len(nodes), "" if len(nodes) == 1 else "s", running, "" if running == 1 else "s",
+               len(st["queue"]), len(st["ports"]), "" if len(st["ports"]) == 1 else "s")))
+    L = [top, ""]
+    cols = 2 if width >= 120 and len(nodes) > 1 else 1
+    gap = 4
+    cw = (width - gap * (cols - 1)) // cols
+    panels = [panel(p, n, states[n["name"]], cw, me) for n in nodes]
+    for i in range(0, len(panels), cols):
+        row = panels[i:i + cols]
+        h = max(len(x) for x in row)
+        for j in range(h):
+            parts = []
+            for x in row:
+                s = cut(x[j], cw) if j < len(x) else ""
+                parts.append(s + " " * (cw - T.width(T.ANSI.sub("", s))))
+            L.append((" " * gap).join(parts).rstrip())
+        L.append("")
+    # waiting and ports side by side / 대기열과 포트를 나란히
+    wl = [p.fg("honey", "⧗", bold=True) + " " + p.fg("text", "Waiting", bold=True) + " " +
+          (p.fg("muted", "(%d)" % len(st["queue"])) if st["queue"] else p.fg("faint", "none"))]
+    for i, q in enumerate(st["queue"][:6], 1):
+        why = "; ".join("%s: %s" % (k, v) for k, v in (q.get("why") or {}).items() if v != "excluded")
+        wl.append(p.fg("muted", "%d " % i) + p.fg("text", os.path.basename(q.get("project") or "") or "-") + " " +
+                  p.fg("honey", ago(q["wait"])) + " " + T.cut_middle(q["cmd"], 30) + "  " + p.fg("faint", why))
+    pl = [p.fg("blue", "⇄", bold=True) + " " + p.fg("text", "Ports", bold=True) + " " +
+          (p.fg("muted", "(%d)" % len(st["ports"])) if st["ports"] else p.fg("faint", "none"))]
+    for k, v in sorted(st["ports"].items(), key=lambda kv: int(kv[0]))[:6]:
+        pl.append(p.fg("text", "localhost:%s" % k) + p.fg("faint", " → ") + p.fg("muted", v["node"]))
+    if cols == 2:
+        for j in range(max(len(wl), len(pl))):
+            a = cut(wl[j], cw) if j < len(wl) else ""
+            b = cut(pl[j], cw) if j < len(pl) else ""
+            L.append((a + " " * (cw - T.width(T.ANSI.sub("", a))) + " " * gap + b).rstrip())
+    else:
+        L += wl + [""] + pl
+    L += ["", p.fg("honey", "█") + p.fg("muted", " in use  ") + p.fg("honey", "▓") + p.fg("muted", " just starting  ") +
+          p.fg("faint", "╱") + p.fg("muted", " free  ") + p.fg("muted", "│ limit  ") + p.fg("dark", "·") +
+          p.fg("muted", " kept for that Mac  ") + p.fg("orange", "█") + p.fg("muted", " 70%+  ") +
+          p.fg("red", "█") + p.fg("muted", " 90%+")]
+    return [cut(x, width) for x in L]
+
+
+# ---------------------------------------------------------------------------- the bee / 벌
+# The bee is pixel art drawn with half blocks (two pixels a cell, top in the foreground, bottom in the background), facing
+# the way it flies; the wings beat up and down eight times a second.
+# 벌은 반칸 블록으로 그린 픽셀 그림 (한 칸에 위아래 두 픽셀), 나는 쪽을 보고, 날개는 1초에 여덟 번 위아래로.
+BEE_UP = ["......WW.WW...",
+          ".....WWWWWWW..",
+          "......WWWWW...",
+          "...YBBYYBBKK..",
+          ".SYYBBYYBBKEK.",
+          "..YYBBYYBBKKK.",
+          "...YBBYYBBK...",
+          ".............."]
+BEE_DOWN = ["..............",
+            "..............",
+            "..WWWWW.WWWW..",
+            "...YBBYYBBKK..",
+            ".SYYBBYYBBKEK.",
+            "..YYBBYYBBKKK.",
+            "...YBBYYBBK...",
+            ".............."]
+PIX = {"W": "wing", "Y": "honey", "B": "brown", "K": "beehead", "E": "white", "S": "muted"}
+BEE_W = len(BEE_UP[0])
+
+
+def bee(p, frame, right):
+    """Four rows of BEE_W painted cells / 칠한 칸 BEE_W 개짜리 네 줄"""
+    art = BEE_UP if frame % 2 == 0 else BEE_DOWN
+    if not right:
+        art = [r[::-1] for r in art]
+    rows = []
+    for y in range(0, len(art), 2):
+        row = []
+        for x in range(BEE_W):
+            row.append(p.half(PIX.get(art[y][x]), PIX.get(art[y + 1][x])))
+        rows.append(row)
+    return rows
+
+
+def path_y(t, amp):
+    return amp / 2 + amp / 2 * math.sin(t * 2.0)
+
+
+def sky(p, width, t, h=5):
+    """The band over the panels: the bee crosses it, bobbing, with a dotted trail; it turns at the edges.
+    칸 위의 띠: 벌이 위아래로 흔들리며 건너가고, 점선 자국을 남기고, 끝에서 돌아선다."""
+    amp = h - 4
+    span = max(width - BEE_W - 2, 10)
+    speed = 10.0  # columns a second / 초당 칸
+    d = (t * speed) % (2 * span)
+    right = d < span
+    x = int(d if right else 2 * span - d)
+    y = int(round(path_y(t, amp)))
+    grid = [[" "] * width for _ in range(h)]
+    for back in range(4, 40, 4):
+        tt = t - back / speed
+        dd = (tt * speed) % (2 * span)
+        if (dd < span) != right:
+            break
+        tx = int(dd if right else 2 * span - dd) + (1 if right else BEE_W - 2)
+        ty = int(round(path_y(tt, amp))) + 2
+        if 0 <= tx < width and 0 <= ty < h:
+            grid[ty][tx] = p.fg("muted" if back < 16 else "faint", "·")
+    for r, row in enumerate(bee(p, int(t * 8), right)):
+        for i, cell in enumerate(row):
+            if cell != " " and 0 <= x + i < width:
+                grid[y + r][x + i] = cell
+    return ["".join(r) for r in grid]
+
+
+# ---------------------------------------------------------------------------- live loop / 실시간
+def live(ask, node_state):
+    """Drawn over itself in one write per frame (synchronized output where the terminal has it, no line wrap), so it
+    does not flicker; the terminal is put back on q, Esc, Ctrl-C, SIGTERM and SIGHUP, and the last frame (without the
+    bee) stays in the scrollback. / 프레임마다 한 번에 덮어 그려 깜박이지 않는다 (지원하면 동기 출력, 줄바꿈 없이).
+    q, Esc, Ctrl-C, SIGTERM, SIGHUP 에 터미널을 되돌리고, 마지막 화면 (벌 없이) 은 스크롤에 남긴다."""
+    p = Paint(not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb")
+    me = this_mac()
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    out = sys.stdout
+    last = [[]]
+
+    def restore(*_):
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        out.write("\033[?2026l\033[0m\033[?7h\033[?25h\033[?1049l" + "\n".join(last[0]) + "\n")
+        out.flush()
+
+    def on_signal(*_):
+        restore()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+    tty.setcbreak(fd)
+    out.write("\033[?1049h\033[?25l\033[?7l\033[2J")
+    st, got, t0, size = None, 0.0, time.time(), None
+    try:
+        while True:
+            now = time.time()
+            if now - got >= 1.0:
+                st = ask("status") or st
+                got = now
+            cols, rows = os.get_terminal_size()
+            band = sky(p, cols, now - t0) if p.color and rows >= 24 else [""]
+            if st:
+                b = body(st, p, cols, me, node_state)
+                lines = b[:1] + band + b[2:]
+                last[0] = b
+            else:
+                lines = band + [p.fg("amber", "the scheduler is not running; it starts with the next swarm command")]
+            lines = (lines + [p.fg("faint", "q to leave")])[:rows - 1]
+            clear = "\033[2J" if size != (cols, rows) else ""
+            size = (cols, rows)
+            out.write("\033[?2026h" + clear + "\033[H" + "".join(l + "\033[0m\033[K\r\n" for l in lines) +
+                      "\033[J\033[?2026l")
+            out.flush()
+            r, _, _ = select.select([fd], [], [], 0.08 if len(band) > 1 else 1.0)
+            if r and os.read(fd, 16)[:1] in (b"q", b"Q", b"\x1b", b"\x03"):
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        restore()
+    return 0
+
+
+def once(st, node_state):
+    p = Paint(not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb")
+    width = os.get_terminal_size().columns if sys.stdout.isatty() else 120
+    return body(st, p, width, this_mac(), node_state)

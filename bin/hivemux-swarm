@@ -9,7 +9,7 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
            [--ssh-opt OPTION]...  check a Mac over ssh and add it as a worker; without HOST it prints
                                   one line to paste on the new Mac, which sets everything up
   remove NAME|HOST                drop a worker and its copies
-  status [--json]                 every computer: load, memory, disk, jobs, queue, copies, installs, ports
+  status [--once|--json]          live: every computer's CPU, memory, disk and jobs, the queue and the ports
   doctor                          check connections, tools, copies, the hook and the scheduler
   on [DIR] / off [DIR]            let the hook send this project's commands out (or stop)
   install NODE TOOL               install a tool on a worker the way it is installed here
@@ -24,7 +24,6 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import swarm_common as C  # noqa: E402
 import swarm_tui as T  # noqa: E402
-from swarm_tui import cut_middle, table  # noqa: E402
 
 # How the user reaches this command: `hivemux swarm` when hivemux is installed, else `hivemux-swarm` on its own.
 # Messages name it that way. / 사용자가 이 명령을 부르는 이름: hivemux 가 있으면 `hivemux swarm`, 없으면 `hivemux-swarm`.
@@ -735,108 +734,6 @@ def node_state(n):
     return "ok", "ready"
 
 
-def status_lines(st, ui):
-    """The status screen: one summary line, the computers (problems first), what each is setting up, the queue and
-    the forwarded ports. / 상태 화면: 요약 한 줄, 컴퓨터 (문제 있는 것 먼저), 준비 중인 것, 대기열, 포워딩한 포트."""
-    nodes = st["nodes"]
-    order = {"bad": 1, "warn": 2, "setup": 3, "busy": 4, "ok": 4}
-    states = {n["name"]: node_state(n) for n in nodes}
-    nodes = sorted(nodes, key=lambda n: (not n.get("master"), order[states[n["name"]][0]],
-                                         -(n["cpu_cap"] - n["cpu_used"])))
-    running = sum(len(n["jobs"]) for n in nodes)
-    counts = {}
-    for k, _ in states.values():
-        counts[k] = counts.get(k, 0) + 1
-    words = [("%d %s" % (counts[k], w)) for k, w in (("ok", "ready"), ("busy", "busy"), ("setup", "setting up"),
-                                                     ("warn", "need a look"), ("bad", "unreachable")) if counts.get(k)]
-    L = [ui.bold("swarm") + "  %d computer%s: %s · %d running · %d waiting · %d port%s" % (
-        len(nodes), "" if len(nodes) == 1 else "s", ", ".join(words), running, len(st["queue"]),
-        len(st["ports"]), "" if len(st["ports"]) == 1 else "s"), ""]
-    cells = 12 if ui.width >= 110 else 8
-    name_w = max(12, min(28, ui.width // 4))
-    rows = [["", ui.dim("COMPUTER"), ui.dim("CPU"), ui.dim("cores"), ui.dim("MEMORY"), "",
-             ui.dim("DISK FREE"), ui.dim("JOBS"), ui.dim("SSH"), ui.dim("DOCKER")]]
-    subs = {}
-    for n in nodes:
-        m = n.get("m") or {}
-        k, word = states[n["name"]]
-        name = cut_middle(n["name"], name_w) if ui.tty else n["name"]
-        if k == "bad":
-            rows.append([ui.glyph(k), name, ui.red(word)])
-            continue
-        busy = m.get("cpu_busy", n["cpu_used"])
-        mem_seen = m.get("mem_total", 0) - m.get("mem_free", 0)
-        cores, mem_t = m.get("cores", n["cpu_cap"]), m.get("mem_total", n["mem_cap"])
-        of = lambda cap, tot: "" if cap >= tot else ui.dim(" of %s" % T.num(tot))
-        conns = [c for c in (n.get("conns") or []) if c["alive"]]
-        rows.append([ui.glyph(k), name,
-                     ui.bar(busy, n["cpu_used"] - busy, n["cpu_cap"], cores, cells),
-                     "%.1f/%s%s" % (n["cpu_used"], T.num(n["cpu_cap"]), of(n["cpu_cap"], cores)),
-                     ui.bar(mem_seen, n["mem_used"] - mem_seen, n["mem_cap"], mem_t, cells),
-                     "%.1f/%s GB%s" % (n["mem_used"], T.num(round(n["mem_cap"], 1)), of(n["mem_cap"], mem_t)),
-                     "%.0f GB" % m.get("disk_free", 0), str(len(n["jobs"])),
-                     ui.dim("-") if n.get("master") else str(len(conns)),
-                     n["docker"] if n.get("docker") else ui.dim("-")])
-        sub = []
-        for root, s in sorted((n.get("ready") or {}).items()):
-            if s != "ready":
-                g = "warn" if s.startswith("failed") or s == "occupied" else "setup"
-                sub.append([ui.glyph(g), "copy", os.path.basename(root), ui.yellow(s) if g == "warn" else s])
-        for spec, s in sorted((n.get("installing") or {}).items()):
-            if s != "done":
-                g = "warn" if s.startswith("failed") else "setup"
-                sub.append([ui.glyph(g), "install", spec, ui.yellow(s) if g == "warn" else s])
-        if n.get("missing"):
-            sub.append([ui.glyph("idle"), ui.dim("installs when needed"), ui.dim(" ".join(n["missing"]))])
-        subs[len(rows) - 1] = sub
-    # too wide: drop DOCKER, then SSH, then DISK FREE / 너무 넓으면 DOCKER, SSH, DISK FREE 순으로 뺀다
-    keep = list(range(10))
-    while keep[-1] >= 6 and max(T.width(x) for x in table([[r[i] for i in keep if i < len(r)] for r in rows])) > ui.width:
-        keep.pop()
-    rows = [[r[i] for i in keep if i < len(r)] for r in rows]
-    lines = table(rows, right=(6, 7))
-    for i, line in enumerate(lines):
-        L.append(line)
-        for sl in table(subs.get(i, [])):
-            L.append("    " + sl)
-    L.append("")
-    L.append(ui.bold("WAITING") + (" (%d)" % len(st["queue"]) if st["queue"] else "  " + ui.dim("none")))
-    q = []
-    for i, w in enumerate(st["queue"], 1):
-        why = "; ".join("%s: %s" % (k, v) for k, v in (w.get("why") or {}).items() if v != "excluded")
-        q.append([str(i), os.path.basename(w.get("project") or "") or "-", T.dur(w["wait"]),
-                  cut_middle(w["cmd"], 40) if ui.tty else w["cmd"], ui.dim(why)])
-    L += ["  " + x for x in table(q, right=(0, 2))]
-    L.append(ui.bold("PORTS") + (" (%d)" % len(st["ports"]) if st["ports"] else "  " + ui.dim("none")))
-    L += ["  " + x for x in table([["localhost:%s" % k, "→", v["node"]] for k, v in
-                                   sorted(st["ports"].items(), key=lambda kv: int(kv[0]))])]
-    if ui.tty:
-        full, part, free, mark = ("█", "▒", "·", "│") if ui.uni else ("#", "=", ".", "|")
-        L += ["", ui.dim("%s in use  %s held for jobs starting  %s free  %s limit (the rest stays with that Mac)" %
-                         (full, part, free, mark))]
-    if ui.width < 10 ** 6:
-        L = [l if T.width(l) <= ui.width else cut_end(l, ui.width) for l in L]
-    return L
-
-
-def cut_end(line, w):
-    """Shorten a line that may hold colour codes to w columns / 색 코드가 든 줄을 w 칸으로"""
-    out, n, i = "", 0, 0
-    while i < len(line):
-        mm = T.ANSI.match(line, i)
-        if mm:
-            out += mm.group(0)
-            i = mm.end()
-            continue
-        cw = T.width(line[i])
-        if n + cw > w - 1:
-            return out + "…\033[0m" if "\033[" in out else out + "…"
-        out += line[i]
-        n += cw
-        i += 1
-    return out
-
-
 def cmd_status(argv):
     st = ask("status")
     if not st:
@@ -846,8 +743,14 @@ def cmd_status(argv):
         print(json.dumps(st, indent=1))
         return 0
     ui = T.Style()
-    print("\n".join(status_lines(st, ui) if ui.tty else status_plain(st)))
-    return 0
+    if not ui.tty:
+        print("\n".join(status_plain(st)))
+        return 0
+    import swarm_dash as D
+    if "--once" in argv or not sys.stdin.isatty():
+        print("\n".join(D.once(st, node_state)))
+        return 0
+    return D.live(ask, node_state)
 
 
 def status_plain(st):
