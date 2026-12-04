@@ -69,6 +69,9 @@ Apple 계정이 다른 Mac에는 이 줄을 옮기기가 번거로우므로 방�
   hivemux-swarm join                  # 네트워크에서 안 보이면: hivemux-swarm join 192.168.0.10
   ```
 
+이 과정에서 나오는 문구는 Mac마다 그 Mac의 언어 설정을 따릅니다(영어나 한국어, 그 밖에는 영어).
+`HIVEMUX_SWARM_LANG=en`이나 `ko`로 고를 수도 있습니다.
+
 ```sh
 cd ~/project/shop && hivemux swarm on
 hivemux swarm hook install          # 이제부터 시작하는 Claude 세션이 씀

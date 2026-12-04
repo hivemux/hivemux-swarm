@@ -203,17 +203,17 @@ check "a machine without its host key is refused" "echo \"\$pc3\" | grep -q '^Fa
 
 # join: the new Mac finds the master and both check 6 digits / join: 새 Mac 이 마스터를 찾고 둘이 숫자 6자리를 확인
 J="$T/join"; mkdir -p "$J"
-export HIVEMUX_SWARM_PAIR_PORT=47398 HIVEMUX_SWARM_TEST_JOIN_DIR="$J/ssh"
+export HIVEMUX_SWARM_PAIR_PORT=47398 HIVEMUX_SWARM_TEST_JOIN_DIR="$J/ssh" HIVEMUX_SWARM_LANG=en
 ( sleep 4; echo n ) | PYTHONUNBUFFERED=1 HIVEMUX_SWARM_HOME="$J/home" "$S" add >"$J/m1" 2>&1 & mp=$!
 sleep 1; echo y | "$S" join 127.0.0.1 >"$J/w1" 2>&1; rc=$?; kill $mp 2>/dev/null; wait $mp 2>/dev/null
 check "join: the master says no, nothing is let in" "[ $rc = 1 ] && [ ! -e $J/ssh/authorized_keys ]"
 ( sleep 4; echo y ) | PYTHONUNBUFFERED=1 HIVEMUX_SWARM_HOME="$J/home" "$S" add >"$J/m2" 2>&1 & mp=$!
 sleep 1; echo y | "$S" join 127.0.0.1 >"$J/w2" 2>&1; rc=$?; sleep 1; kill $mp 2>/dev/null; wait $mp 2>/dev/null
-d1=$(grep -o 'Code / 숫자: [0-9 ]*' "$J/w2" | grep -o '[0-9][0-9 ]*$'); d2=$(grep -o 'Code: [0-9 ]*' "$J/m2" | grep -o '[0-9][0-9 ]*$')
+d1=$(grep -o 'Code: [0-9 ]*' "$J/w2" | grep -o '[0-9][0-9 ]*$'); d2=$(grep -o 'Code: [0-9 ]*' "$J/m2" | grep -o '[0-9][0-9 ]*$')
 check "join: both show the same digits" "[ -n \"$d1\" ] && [ \"$d1\" = \"$d2\" ]"
 check "  ...the master's key is let in" "[ $rc = 0 ] && grep -qF \"\$(cut -d' ' -f2 $J/home/data/id_ed25519.pub)\" $J/ssh/authorized_keys"
 check "  ...and the master hears where it is" "grep -q 'answered' $J/m2"
-unset HIVEMUX_SWARM_PAIR_PORT HIVEMUX_SWARM_TEST_JOIN_DIR
+unset HIVEMUX_SWARM_PAIR_PORT HIVEMUX_SWARM_TEST_JOIN_DIR HIVEMUX_SWARM_LANG
 
 echo
 echo "$pass passed, $fail failed"

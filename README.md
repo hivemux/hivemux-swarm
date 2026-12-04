@@ -68,6 +68,9 @@ Copying the line to a Mac on another Apple account is the hard part, so there ar
   hivemux-swarm join                  # or: hivemux-swarm join 192.168.0.10 when the network hides it
   ```
 
+What these steps print follows each Mac's language (English or Korean, else English);
+`HIVEMUX_SWARM_LANG=en` or `ko` chooses.
+
 ```sh
 cd ~/project/shop && hivemux swarm on
 hivemux swarm hook install          # Claude sessions started from now on use it
