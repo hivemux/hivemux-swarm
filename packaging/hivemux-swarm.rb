@@ -17,15 +17,15 @@ class HivemuxSwarm < Formula
 
   def caveats
     <<~EOS
-      Add a worker Mac (Remote Login on there), turn a project on, install the Claude Code hook:
-        hivemux swarm add me@pc2.local
-        cd ~/project/shop && hivemux swarm on
-        hivemux swarm hook install
-      `hivemux swarm` needs hivemux 0.1.105 or later; `hivemux-swarm` works with any.
+      Add a worker Mac (it needs only Remote Login), turn a project on, install the Claude Code hook:
+        hivemux-swarm add              # prints one line to paste on the worker
+        cd ~/project/shop && hivemux-swarm on
+        hivemux-swarm hook install
+      With hivemux 0.1.105 or later installed, `hivemux swarm` works too.
     EOS
   end
 
   test do
-    assert_match "hivemux swarm", shell_output("#{bin}/hivemux-swarm help")
+    assert_match "run [--on NODE]", shell_output("#{bin}/hivemux-swarm help")
   end
 end
