@@ -1061,6 +1061,10 @@ class Daemon:
                         n.ready[root] = "deps changed"
                     asyncio.ensure_future(n.prepare(root, req.get("settings", {})))
             if not n.master:
+                if not root and req["kind"] != "docker":
+                    # no project, so no copy there to run in / 프로젝트가 없으니 거기엔 돌 사본도 없다
+                    why[n.name] = _("not in a project swarm sends out")
+                    continue
                 if req["kind"] == "docker":
                     if n.docker_ok is False and not req.get("on"):
                         why[n.name] = _("no Docker engine")

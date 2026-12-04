@@ -372,6 +372,10 @@ def cmd_run(argv):
     cwd = os.getcwd()
     root, settings = C.project_of(cwd)
     kind = kind or C.kind_of(cmd, settings)
+    if on and not root and kind != "docker" and on != "master":
+        print(_("swarm: this folder is not in a project swarm sends out, so %s has no copy of it; "
+                "run `hivemux swarm on` in the project first", on), file=sys.stderr)
+        return 2
     link = connect()
     if not link:
         return run_local(cmd, why=_("the scheduler did not answer; running here"))

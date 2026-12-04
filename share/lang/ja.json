@@ -241,5 +241,7 @@
  "which one? [1-%d] ": "どれにしますか? [1-%d] ",
  "▸ %d running": "▸ %d 件実行中",
  "● %s connected": "● %s 接続中",
- "● %s not connected": "● %s 未接続"
+ "● %s not connected": "● %s 未接続",
+ "not in a project swarm sends out": "swarm が送り出すプロジェクトではない",
+ "swarm: this folder is not in a project swarm sends out, so %s has no copy of it; run `hivemux swarm on` in the project first": "swarm: このフォルダーは swarm が送り出すプロジェクトではないため、%s にコピーがありません。先にそのプロジェクトで `hivemux swarm on` を実行してください"
 }

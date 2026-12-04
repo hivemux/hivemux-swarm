@@ -241,5 +241,7 @@
  "which one? [1-%d] ": "어느 것인가요? [1-%d] ",
  "▸ %d running": "▸ %d개 실행 중",
  "● %s connected": "● %s 연결됨",
- "● %s not connected": "● %s 연결 안 됨"
+ "● %s not connected": "● %s 연결 안 됨",
+ "not in a project swarm sends out": "swarm 이 내보내는 프로젝트가 아님",
+ "swarm: this folder is not in a project swarm sends out, so %s has no copy of it; run `hivemux swarm on` in the project first": "swarm: 이 폴더는 swarm 이 내보내는 프로젝트가 아니라서 %s 에 사본이 없습니다. 먼저 그 프로젝트에서 `hivemux swarm on` 을 실행하세요"
 }
