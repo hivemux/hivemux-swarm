@@ -3,7 +3,7 @@
 class HivemuxSwarm < Formula
   desc "Run Claude Code's tests, builds, dev servers and Docker on whichever Mac has room"
   homepage "https://hivemux.dev"
-  url "https://github.com/hivemux/hivemux-swarm/archive/refs/tags/v0.1.0.tar.gz"
+  url "https://github.com/hivemux/hivemux-swarm/archive/refs/tags/v0.1.1.tar.gz"
   sha256 "FILL_IN"
   license "MIT"
   head "https://github.com/hivemux/hivemux-swarm.git", branch: "main"
@@ -18,7 +18,8 @@ class HivemuxSwarm < Formula
   def caveats
     <<~EOS
       Add a worker Mac (it needs only Remote Login), turn a project on, install the Claude Code hook:
-        hivemux-swarm add              # prints one line to paste on the worker
+        hivemux-swarm add              # waits for the worker: one line to paste there, --airdrop to send it
+                                       # or, on the worker:  hivemux-swarm join
         cd ~/project/shop && hivemux-swarm on
         hivemux-swarm hook install
       With hivemux 0.1.105 or later installed, `hivemux swarm` works too.
