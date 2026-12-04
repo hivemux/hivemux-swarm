@@ -56,6 +56,19 @@ hivemux swarm add                   # 한 줄을 보여 주고(클립보드에�
 마스터에 자기 주소를 알립니다. 그러면 마스터가 Mac을 점검하고 일꾼으로 더합니다. 내려받은 코드는 실행하지 않습니다.
 이미 비밀번호 없이 ssh가 되면 `hivemux swarm add me@pc2.local`도 됩니다.
 
+Apple 계정이 다른 Mac에는 이 줄을 옮기기가 번거로우므로 방법이 두 가지 더 있습니다.
+
+- **AirDrop**: `hivemux swarm add --airdrop`은 그 줄을 텍스트 파일에 담아 AirDrop 창을 엽니다. 일꾼 Mac에서
+  파일을 열어 줄을 붙여 넣습니다.
+- **join**: 마스터가 `hivemux swarm add`로 기다리는 동안 일꾼 Mac에 swarm을 설치하고 `join`을 실행합니다.
+  같은 네트워크에서 마스터를 찾고(Bonjour), 두 Mac에 같은 숫자 6자리가 나오면 양쪽에서 `y`를 누릅니다.
+  숫자는 마스터의 키와 양쪽이 하나씩 고른 수로 만들기 때문에, 중간에 누가 끼어들면 숫자가 달라집니다.
+
+  ```sh
+  brew install hivemux/tap/hivemux-swarm
+  hivemux-swarm join                  # 네트워크에서 안 보이면: hivemux-swarm join 192.168.0.10
+  ```
+
 ```sh
 cd ~/project/shop && hivemux swarm on
 hivemux swarm hook install          # 이제부터 시작하는 Claude 세션이 씀
@@ -88,6 +101,8 @@ CPU, 메모리, 명령), 진행 중인 설치, 사본과 마지막으로 맞춘 
 
 | 명령 | 하는 일 |
 |---|---|
+| `hivemux swarm add [--airdrop]` | 새 Mac을 기다림: 거기에 붙여 넣을 한 줄, 또는 거기서 `join` |
+| `hivemux-swarm join [MASTER]` | 새 Mac에서: 마스터를 찾고 숫자 6자리를 맞춘 뒤 들여보냄 |
 | `hivemux swarm add HOST [--name N] [--root DIR] [--docker auto\|orbstack\|docker]` | ssh로 Mac을 점검(로그인, Python, 잠자기, 디스크, 도구, 세션 한도)하고 더함 |
 | `hivemux swarm remove NAME` | 일꾼과 그 안의 사본을 정리 |
 | `hivemux swarm on [DIR]` / `off [DIR]` | 훅이 그 프로젝트의 명령을 내보내게 하거나 멈춤 |

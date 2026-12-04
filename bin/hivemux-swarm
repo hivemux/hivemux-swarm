@@ -6,8 +6,9 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
   run [--on NODE] [--kind short|long|docker] -c 'CMD'   run a command where there is room (the hook uses this)
   run [--on NODE] -- CMD ARGS...
   add [HOST] [--name N] [--port P] [--identity FILE] [--root DIR] [--docker auto|orbstack|docker]
-           [--ssh-opt OPTION]...  check a Mac over ssh and add it as a worker; without HOST it prints
-                                  one line to paste on the new Mac, which sets everything up
+           [--ssh-opt OPTION]...  check a Mac over ssh and add it as a worker; without HOST it waits for
+                                  the new Mac: one line to paste there (--airdrop sends it), or `join` on it
+  join [MASTER[:PORT]]            on the Mac to add: find the master on this network, match 6 digits, done
   remove NAME|HOST                drop a worker and its copies
   status [--once|--json]          live: every computer's CPU, memory, disk and jobs, the queue and the ports
   doctor                          check connections, tools, copies, the hook and the scheduler
@@ -24,6 +25,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import swarm_common as C  # noqa: E402
 import swarm_tui as T  # noqa: E402
+import swarm_pair  # noqa: E402
 
 # How the user reaches this command: `hivemux swarm` when hivemux is installed, else `hivemux-swarm` on its own.
 # Messages name it that way. / 사용자가 이 명령을 부르는 이름: hivemux 가 있으면 `hivemux swarm`, 없으면 `hivemux-swarm`.
@@ -486,95 +488,17 @@ def measure_sessions(w):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def pair_line(pub, url):
-    """The one line to paste on the new worker: lets our key in, waits for Remote Login, tells us where it is.
-    It runs nothing fetched from the network. / 새 일꾼에 붙여 넣을 한 줄: 키 등록, 원격 로그인 대기, 주소 알림.
-    네트워크에서 받은 코드는 실행하지 않는다."""
-    body = pub.split()[1]
-    return ("mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -qF '%s' ~/.ssh/authorized_keys 2>/dev/null || "
-            "echo '%s' >> ~/.ssh/authorized_keys; } && chmod 600 ~/.ssh/authorized_keys && "
-            "{ nc -z -G 2 127.0.0.1 22 2>/dev/null || { echo 'Turn on Remote Login in the window that opens "
-            "(원격 로그인을 켜 주세요)'; open x-apple.systempreferences:com.apple.Sharing-Settings.extension; "
-            "until nc -z -G 2 127.0.0.1 22 2>/dev/null; do sleep 2; done; }; } && "
-            "{ xcode-select -p >/dev/null 2>&1 || xcode-select --install 2>/dev/null; true; } && "
-            "A=\"$(whoami)@$(scutil --get LocalHostName).local\" && "
-            "curl -fsS -m 5 --data-urlencode \"a=$A\" --data-urlencode \"ip=$(ipconfig getifaddr en0 || "
-            "ipconfig getifaddr en1)\" %s >/dev/null && echo 'Done. (완료)' || echo \"Tell the other Mac: "
-            "hivemux-swarm add $A\"" % (body, pub, url))
-
-
-def pair(wait=900):
-    """Wait for a new worker to run the pairing line; returns its candidate addresses, best first.
-    새 일꾼이 한 줄을 실행하기를 기다린다. 쓸 만한 주소를 좋은 순서로 돌려준다."""
-    import http.server, secrets, urllib.parse
-    pub = C.ensure_key()
-    token = secrets.token_urlsafe(12)
-    got = {}
-
-    class H(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            if self.path != "/" + token:
-                self.send_response(404)
-                self.end_headers()
-                return
-            n = int(self.headers.get("Content-Length") or 0)
-            q = urllib.parse.parse_qs(self.rfile.read(min(n, 4096)).decode("utf-8", "replace"))
-            got.update({k: v[0] for k, v in q.items()}, peer=self.client_address[0])
-            self.send_response(200)
-            self.end_headers()
-
-        def log_message(self, *a):
-            pass
-
-    srv = http.server.HTTPServer(("0.0.0.0", 0), H)
-    srv.timeout = 1
-    ips = C.local_ips()
-    if not ips:
-        print("  ✗ this Mac has no network address", file=sys.stderr)
-        return None
-    url = "http://%s:%d/%s" % (ips[0], srv.server_address[1], token)
-    line = pair_line(pub, url)
-    print("On the Mac to add, open Terminal and paste this one line:")
-    print("추가할 Mac 에서 터미널을 열고 이 한 줄을 붙여 넣으세요:\n")
-    print(line + "\n")
-    try:
-        subprocess.run(["pbcopy"], input=line, text=True, timeout=5)
-        print("(copied to the clipboard / 클립보드에 복사했습니다)")
-    except (OSError, subprocess.SubprocessError):
-        pass
-    print("waiting ... (Ctrl-C to stop)", flush=True)
-    end = time.time() + wait
-    try:
-        while not got and time.time() < end:
-            srv.handle_request()
-    except KeyboardInterrupt:
-        print()
-        return None
-    finally:
-        srv.server_close()
-    if not got:
-        print("  ✗ nothing came back in %d min" % (wait // 60), file=sys.stderr)
-        return None
-    user = got.get("a", "").split("@")[0]
-    if not re.match(r"^[A-Za-z0-9._-]+$", user):
-        return None
-    cands = [got["a"]] if re.match(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$", got.get("a", "")) else []
-    for ip in (got.get("ip"), got.get("peer")):
-        if ip and re.match(r"^[0-9.]+$", ip) and user + "@" + ip not in cands:
-            cands.append(user + "@" + ip)
-    print("  ✓ %s answered" % (cands[0] if cands else "?"))
-    return cands
-
-
 def cmd_add(argv):
     if argv and argv[0] in ("-h", "--help"):
-        print("usage: hivemux swarm add [HOST] [--name N] [--port P] [--identity FILE] [--root DIR] "
-              "[--docker auto|orbstack|docker]\n  without HOST: prints one line to paste on the new Mac",
-              file=sys.stderr)
+        print("usage: hivemux swarm add [HOST] [--airdrop] [--name N] [--port P] [--identity FILE] [--root DIR] "
+              "[--docker auto|orbstack|docker]\n  without HOST: waits for the new Mac (one line to paste there, "
+              "or  hivemux-swarm join  on it);\n  --airdrop sends the line to it with AirDrop", file=sys.stderr)
         return 2
+    use_airdrop = "--airdrop" in argv
+    argv = [a for a in argv if a != "--airdrop"]
     paired = None
     if not argv or argv[0].startswith("-"):
-        paired = pair()
+        paired = swarm_pair.pair(me=ME, use_airdrop=use_airdrop)
         if not paired:
             return 1
         w = {"host": paired[0], "identity": C.KEY}
@@ -1029,7 +953,7 @@ def main(argv):
     cmd, rest = argv[0], argv[1:]
     table = {"run": cmd_run, "add": cmd_add, "remove": cmd_remove, "status": cmd_status, "doctor": cmd_doctor,
              "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook,
-             "daemon": cmd_daemon}
+             "daemon": cmd_daemon, "join": swarm_pair.join}
     if cmd not in table:
         print("unknown command %s (hivemux swarm help)" % cmd, file=sys.stderr)
         return 2

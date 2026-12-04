@@ -55,6 +55,19 @@ touched), opens Sharing settings if **Remote Login** is off and waits until you 
 command line tools if they are missing, and tells the master its address. The master then checks the Mac and adds
 it. It runs nothing downloaded. If you already ssh in without a password, `hivemux swarm add me@pc2.local` works too.
 
+Copying the line to a Mac on another Apple account is the hard part, so there are two other ways:
+
+- **AirDrop**: `hivemux swarm add --airdrop` opens the AirDrop window with the line in a text file. Open it on the
+  worker and paste the line.
+- **join**: install swarm on the worker and run `join` there while the master waits in `hivemux swarm add`.
+  It finds the master on the network (Bonjour), both Macs show the same 6 digits, and you press `y` on each.
+  The digits come from the master's key and a number from each side, so nobody in between can make them match.
+
+  ```sh
+  brew install hivemux/tap/hivemux-swarm
+  hivemux-swarm join                  # or: hivemux-swarm join 192.168.0.10 when the network hides it
+  ```
+
 ```sh
 cd ~/project/shop && hivemux swarm on
 hivemux swarm hook install          # Claude sessions started from now on use it
@@ -89,6 +102,8 @@ Workers and the master tell each other where they are, so a new IP on either sid
 
 | Command | What it does |
 |---|---|
+| `hivemux swarm add [--airdrop]` | wait for a new Mac: one line to paste there, or `join` on it |
+| `hivemux-swarm join [MASTER]` | on the new Mac: find the master, match 6 digits, let it in |
 | `hivemux swarm add HOST [--name N] [--root DIR] [--docker auto\|orbstack\|docker]` | check a Mac over ssh (login, Python, sleep, disk, tools, session limit) and add it |
 | `hivemux swarm remove NAME` | drop a worker and the copies on it |
 | `hivemux swarm on [DIR]` / `off [DIR]` | let the hook send a project's commands out, or stop |
