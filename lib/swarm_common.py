@@ -7,6 +7,8 @@ Python 3.9, standard library only (macOS ships 3.9 with the command line tools).
 """
 import hashlib, json, os, re, shlex, socket, subprocess
 
+from swarm_i18n import _
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 AGENT = os.path.join(ROOT, "agent", "hivemux-swarm-agent")
@@ -86,7 +88,7 @@ def _value(s, where):
     try:
         return float(s)
     except ValueError:
-        raise ValueError("%s: cannot read value %r" % (where, s))
+        raise ValueError(_("%s: cannot read value %r", where, s))
 
 
 def _strip_comment(line):
@@ -134,7 +136,7 @@ def parse_toml(text, name="toml"):
         else:
             k, sep, v = line.partition("=")
             if not sep:
-                raise ValueError("%s: expected key = value" % where)
+                raise ValueError(_("%s: expected key = value", where))
             cur[k.strip().strip('"')] = _value(v, where)
     return root
 
@@ -581,9 +583,24 @@ def remote_path(w, path):
     return copy_root(w) + path
 
 
-def agent_hash():
+def agent_body():
+    """The agent as sent to workers: the file with every language's words filled in (share/lang/*.json).
+    일꾼에 보내는 에이전트: 파일에 모든 언어의 문구를 채워 넣은 것."""
+    import swarm_i18n
     with open(AGENT, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()[:16]
+        body = f.read()
+    mark = b"LANGS = {}  # filled in by the master when it sends this file"
+    return body.replace(mark, b"LANGS = " + json.dumps(swarm_i18n.all_tables(), ensure_ascii=True).encode(), 1)
+
+
+_agent_hash = None
+
+
+def agent_hash():
+    global _agent_hash
+    if _agent_hash is None:
+        _agent_hash = hashlib.sha256(agent_body()).hexdigest()[:16]
+    return _agent_hash
 
 
 def agent_remote(w):

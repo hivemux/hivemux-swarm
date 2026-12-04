@@ -69,14 +69,17 @@ Apple 계정이 다른 Mac에는 이 줄을 옮기기가 번거로우므로 방�
   hivemux-swarm join                  # 네트워크에서 안 보이면: hivemux-swarm join 192.168.0.10
   ```
 
-이 과정에서 나오는 문구는 Mac마다 그 Mac의 언어 설정을 따릅니다(영어나 한국어, 그 밖에는 영어).
-`HIVEMUX_SWARM_LANG=en`이나 `ko`로 고를 수도 있습니다.
-
 ```sh
 cd ~/project/shop && hivemux swarm on
 hivemux swarm hook install          # 이제부터 시작하는 Claude 세션이 씀
 hivemux swarm status
 ```
+
+## 언어
+
+swarm이 보여 주는 문구는 모두 그 Mac의 언어 설정을 따릅니다. 영어, 한국어, 일본어가 있고 그 밖의 언어는 영어로 나옵니다.
+마스터와 일꾼 Mac은 각자 자기 설정을 따릅니다. `HIVEMUX_SWARM_LANG=en`(또는 `ko`, `ja`)으로 고를 수도 있습니다.
+새 언어는 파일 하나면 됩니다. `share/lang/ko.json`을 `share/lang/XX.json`으로 복사해 값만 옮기면 되고, 빠진 문구는 영어로 나옵니다.
 
 ## 일꾼 Mac에서 보기
 

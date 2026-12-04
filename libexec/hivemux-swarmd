@@ -21,8 +21,22 @@ import asyncio, fcntl, hmac, json, os, re, secrets, shlex, signal, socket, sqlit
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
 import swarm_common as C  # noqa: E402
+import swarm_i18n  # noqa: E402
+from swarm_i18n import _  # noqa: E402
 
 ALL_TOOLS = sorted(set(C.TOOL_OF.values()))
+
+
+def copy_word(st):
+    """A copy's state as people read it; the state itself stays English for the code. / 사본 상태를 사람이 읽는 말로"""
+    if not st:
+        return _("starting")
+    if st.startswith("failed: "):
+        return _("failed: %s", st[8:])
+    return {"preparing": _("preparing"), "occupied": _("occupied"), "deps changed": _("deps changed"),
+            "ready": _("ready")}.get(st, st)
+
+
 EST_DEFAULT = {"cpu": 2.0, "mem": 2.0, "disk": 1.0}
 CONTROL_SESSIONS = 3          # sessions kept free on connection 0 for watch, sync, installs / 연결 0 에 남겨 둘 세션
 
@@ -141,7 +155,7 @@ class Node:
         return cpu, mem, sum(r.disk for r in self.reserved.values())
 
     def state(self, cfg):
-        cpu, mem, _ = self.used() if self.m else (0, 0, 0)
+        cpu, mem, _x = self.used() if self.m else (0, 0, 0)
         cc, mc = self.caps(cfg) if self.m else (0, 0)
         return {"name": self.name, "master": self.master, "connected": self.connected, "m": self.m,
                 "cpu_used": round(cpu, 2), "mem_used": round(mem, 2), "cpu_cap": cc, "mem_cap": round(mc, 2),
@@ -246,15 +260,15 @@ class Worker(Node):
             proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
                                                         stdout=asyncio.subprocess.DEVNULL,
                                                         stderr=asyncio.subprocess.PIPE)
-            for _ in range(100):
+            for _x in range(100):
                 if proc.returncode is not None:
                     err = (await proc.stderr.read()).decode(errors="replace").strip()
                     if "Host key verification failed" in err:
-                        err = ("its host key is not the one on file: another machine at %s? (if it was reinstalled: "
-                               "hivemux swarm remove %s, then add it again)" % (self.w["host"], self.name))
-                    raise ConnectionError(err or "ssh exited %s" % proc.returncode)
+                        err = _("its host key is not the one on file: another machine at %s? (if it was reinstalled: "
+                                "hivemux swarm remove %s, then add it again)", self.w["host"], self.name)
+                    raise ConnectionError(err or _("ssh exited %s", proc.returncode))
                 if os.path.exists(path):
-                    rc, _, _ = await run(C.ssh_base(self.w) + ["-S", path, "-O", "check", self.w["host"]], timeout=5)
+                    rc, _x, _x = await run(C.ssh_base(self.w) + ["-S", path, "-O", "check", self.w["host"]], timeout=5)
                     if rc == 0:
                         c = Conn(path, proc)
                         self.conns.append(c)
@@ -262,7 +276,7 @@ class Worker(Node):
                         return c
                 await asyncio.sleep(0.1)
             proc.kill()
-            raise ConnectionError("connection did not come up in 10 s")
+            raise ConnectionError(_("connection did not come up in 10 s"))
 
     def close_conns(self):
         for c in self.conns:
@@ -309,7 +323,8 @@ class Worker(Node):
         """Run the agent on the worker: (exit, parsed last JSON line or {}, stderr text) / 일꾼에서 에이전트 실행"""
         if not self.conns or not self.conns[0].alive():
             return 255, {}, "not connected"
-        rc, out, err = await run(self.ssh(conn) + ["python3", C.agent_remote(self.w)] + [str(a) for a in args],
+        rc, out, err = await run(self.ssh(conn) + ["HIVEMUX_SWARM_LANG=" + swarm_i18n.code(), "python3", C.agent_remote(self.w)]
+                                 + [str(a) for a in args],
                                  stdin=stdin, timeout=timeout)
         data = {}
         for line in reversed(out.decode(errors="replace").splitlines()):
@@ -322,17 +337,16 @@ class Worker(Node):
 
     async def push_agent(self):
         remote = C.agent_remote(self.w)
-        with open(C.AGENT, "rb") as f:
-            body = f.read()
+        body = C.agent_body()
         script = ("mkdir -p ~/.cache/hivemux-swarm && if [ -f {r} ]; then cat >/dev/null; else cat > {r}.tmp && "
                   "mv {r}.tmp {r}; fi; python3 -c 1 >/dev/null 2>&1 || {{ echo no-python3 >&2; exit 9; }}"
                   ).format(r=remote)
-        rc, _, err = await run(self.ssh() + [script], stdin=body, timeout=30)
+        rc, _x, err = await run(self.ssh() + [script], stdin=body, timeout=30)
         if rc == 9:
-            raise ConnectionError("python3 is missing on %s (install the Xcode command line tools there: "
-                                  "xcode-select --install)" % self.name)
+            raise ConnectionError(_("python3 is missing on %s (install the Xcode command line tools there: "
+                                    "xcode-select --install)", self.name))
         if rc != 0:
-            raise ConnectionError("could not send the agent: %s" % err.decode(errors="replace").strip())
+            raise ConnectionError(_("could not send the agent: %s", err.decode(errors="replace").strip()))
 
     async def refresh_tools(self):
         rc, data, err = await self.agent("tools", *ALL_TOOLS, timeout=90)
@@ -362,7 +376,7 @@ class Worker(Node):
         while True:
             watch = None
             try:
-                self.problem = "connecting"
+                self.problem = _("connecting")
                 await self.open_conn()
                 await self.push_agent()
                 await self.refresh_tools()
@@ -378,15 +392,15 @@ class Worker(Node):
                     try:
                         line = await asyncio.wait_for(watch.stdout.readline(), self.d.cfg["limits"]["stale_s"])
                     except asyncio.TimeoutError:
-                        raise ConnectionError("no measurements for %ss" % self.d.cfg["limits"]["stale_s"])
+                        raise ConnectionError(_("no measurements for %ss", self.d.cfg["limits"]["stale_s"]))
                     if not line:
-                        raise ConnectionError("watch ended")
+                        raise ConnectionError(_("watch ended"))
                     try:
                         self.m = json.loads(line)
                     except ValueError:
                         continue
                     if not self.conns or not self.conns[0].alive():
-                        raise ConnectionError("connection 0 closed")
+                        raise ConnectionError(_("connection 0 closed"))
                     self.conns = [c for c in self.conns if c.alive()]
                     self.d.kick()
             except asyncio.CancelledError:
@@ -434,7 +448,7 @@ class Worker(Node):
         await self.setup_beacon()
         if C.is_tailscale(C.addr_of(self.w["host"])):
             asyncio.ensure_future(self.prefer_lan())
-        for _ in range(self.d.cfg["limits"]["start_conns"] - 1):
+        for _x in range(self.d.cfg["limits"]["start_conns"] - 1):
             await self.grow()
         if self.d.cfg["install"]["mode"] == "eager":
             for t in ALL_TOOLS:
@@ -457,7 +471,7 @@ class Worker(Node):
                 old = self.expand(old)
             if old != self.rpath(root) and not any(j["root"] == root and j["node"] == self.name
                                                    for j in self.d.jobs.values()):
-                rc, data, _ = await self.agent("rmcopy", "--dir", old, timeout=300)
+                rc, data, _x = await self.agent("rmcopy", "--dir", old, timeout=300)
                 log(self.name, "old copy", old, (data or {}).get("rmcopy", rc))
                 self.moved.pop(root, None)
                 self.ready.pop(root, None)
@@ -467,7 +481,7 @@ class Worker(Node):
 
     # ---------------------------------------------------------- finding a worker that moved / 옮긴 일꾼 찾기
     async def learn_addrs(self):
-        rc, data, _ = await self.agent("addrs", timeout=15)
+        rc, data, _x = await self.agent("addrs", timeout=15)
         if rc == 0 and data and data != self.addrs:
             self.addrs = data
             self.save()
@@ -510,7 +524,7 @@ class Worker(Node):
 
     async def probe(self, addr):
         w = dict(self.w, host=C.user_of(self.w["host"]) + addr)
-        rc, out, _ = await run(C.ssh_base(w) + [w["host"], "echo ok"], timeout=10)
+        rc, out, _x = await run(C.ssh_base(w) + [w["host"], "echo ok"], timeout=10)
         return rc == 0 and b"ok" in out
 
     async def scan(self):
@@ -526,7 +540,7 @@ class Worker(Node):
 
         async def tcp(ip):
             try:
-                _, wr = await asyncio.wait_for(asyncio.open_connection(ip, port), 1.5)
+                _x, wr = await asyncio.wait_for(asyncio.open_connection(ip, port), 1.5)
                 wr.close()
                 return ip
             except (OSError, asyncio.TimeoutError):
@@ -603,15 +617,15 @@ class Worker(Node):
             if st == "done" and self.tools.get("_mise"):
                 return ""
             if st in ("queued", "installing"):
-                return "installing %s" % spec
+                return _("installing %s", spec)
             if not self.tools.get("_mise") and not self.tools.get("_brew"):
-                return "no mise, and no brew to install it with"
-            return "needs %s" % spec
+                return _("no mise, and no brew to install it with")
+            return _("needs %s", spec)
         if not theirs:
-            return "no %s" % tool
+            return _("no %s", tool)
         if mine and C.major(mine.get("version")) and C.major(theirs.get("version")) and \
                 C.major(mine.get("version")) != C.major(theirs.get("version")):
-            return "%s %s here, %s on master" % (tool, theirs.get("version"), mine.get("version"))
+            return _("%s %s here, %s on master", tool, theirs.get("version"), mine.get("version"))
         return ""
 
     def request_install(self, tool):
@@ -637,11 +651,11 @@ class Worker(Node):
                 # mise first, the way the master has it: with brew / mise 부터. 마스터처럼 brew 로
                 self.installing[spec] = "installing"
                 log(self.name, "install brew:mise (for %s)" % spec)
-                rc, _, err = await self.agent("install", "brew:mise", timeout=1800)
+                rc, _x, err = await self.agent("install", "brew:mise", timeout=1800)
                 await self.refresh_tools()
                 if not self.tools.get("_mise"):
-                    self.installing[spec] = "failed: could not install mise: %s" % \
-                        ((err.strip().splitlines() or ["exit %d" % rc])[-1][:200])
+                    self.installing[spec] = "failed: " + _("could not install mise: %s",
+                                                             (err.strip().splitlines() or ["exit %d" % rc])[-1][:200])
                     self.ready_t["install:" + spec] = time.time()
                     log(self.name, "install", spec, self.installing[spec])
                     self.d.kick()
@@ -650,7 +664,7 @@ class Worker(Node):
                 # already there? mise where answers without installing / 이미 있나
                 plugin_ver = spec[5:]
                 # one argument: ssh hands it to the worker's shell as it is / 인자 하나: ssh 가 일꾼 셸에 그대로 넘긴다
-                rc, _, _ = await run(self.ssh() + [
+                rc, _x, _x = await run(self.ssh() + [
                     "PATH=$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:$PATH; "
                     "command -v mise >/dev/null && mise where %s" % shlex.quote(plugin_ver)], timeout=30)
                 if rc == 0:
@@ -659,7 +673,7 @@ class Worker(Node):
                     continue
             self.installing[spec] = "installing"
             log(self.name, "install", spec)
-            rc, _, err = await self.agent("install", spec, timeout=1800)
+            rc, _x, err = await self.agent("install", spec, timeout=1800)
             self.installing[spec] = "done" if rc == 0 else "failed: %s" % (err.strip().splitlines() or ["exit %d" % rc])[-1][:200]
             self.ready_t["install:" + spec] = time.time()
             log(self.name, "install", spec, self.installing[spec])
@@ -707,11 +721,11 @@ class Worker(Node):
         if files is None:
             argv = base + ["--exclude=" + x for x in C.NEVER_SEND] + ["--exclude=.hivemux-swarm-copy",
                                                                       root + "/", "%s:%s/" % (self.w["host"], dest)]
-            rc, _, err = await run(argv, timeout=900)
+            rc, _x, err = await run(argv, timeout=900)
         else:
             fp = await asyncio.get_event_loop().run_in_executor(None, C.files_print, root, files)
             listing = "\0".join(files).encode("utf-8", "surrogateescape")
-            src, same, _ = await self.agent("same", "--dir", dest, stdin=fp.encode() + b"\n" + listing, timeout=60)
+            src, same, _x = await self.agent("same", "--dir", dest, stdin=fp.encode() + b"\n" + listing, timeout=60)
             if src == 0 and same.get("same"):
                 log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged")
                 return
@@ -720,18 +734,18 @@ class Worker(Node):
                 lst = f.name
             try:
                 argv = base + ["-0", "--files-from=" + lst, root + "/", "%s:%s/" % (self.w["host"], dest)]
-                rc, _, err = await run(argv, timeout=900)
+                rc, _x, err = await run(argv, timeout=900)
                 if rc != 0 and b"No such file" in err:
                     # a file went away between the list and the copy (a build, an editor): list again, once
                     # 목록과 복사 사이에 파일이 사라졌다 (빌드, 편집기): 한 번 다시 목록을 만든다
                     files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env)
                     with open(lst, "wb") as f:
                         f.write("\0".join(files).encode("utf-8", "surrogateescape"))
-                    rc, _, err = await run(argv, timeout=900)
+                    rc, _x, err = await run(argv, timeout=900)
             finally:
                 os.unlink(lst)
             if rc == 0:
-                prc, _, perr = await self.agent("prune", "--dir", dest,
+                prc, _x, perr = await self.agent("prune", "--dir", dest,
                                                 stdin="\0".join(files).encode("utf-8", "surrogateescape"),
                                                 timeout=120)
                 if prc != 0:
@@ -763,7 +777,7 @@ class Worker(Node):
                 log(self.name, root, "is occupied by files that are not a swarm copy; set root for this worker")
                 return
             if rc != 0:
-                raise RuntimeError(err.strip()[-300:] or "prep failed")
+                raise RuntimeError(err.strip()[-300:] or _("prep failed"))
             await self.sync(root, settings)
             await self.install_deps(root)
             self.ready[root] = "ready"
@@ -784,20 +798,20 @@ class Worker(Node):
                 if bad:
                     if self.d.cfg["install"]["mode"] in ("on-demand", "eager"):
                         self.request_install(t)
-                    raise RuntimeError("%s needs %s first (%s)" % (cmd.split()[0], t, bad))
+                    raise RuntimeError(_("%s needs %s first (%s)", cmd.split()[0], t, bad))
             env = ""
             for t in tool:
                 env += " ".join("%s=%s" % kv for kv in C.mise_env(self.d.specs.get(t)).items()) + " "
             rc, data, err = await self.agent("deps", "--dir", dest, "--hash", h, "--check", d, "--",
                                              (env + cmd).strip(), timeout=1800)
             if rc != 0:
-                raise RuntimeError("%s failed on %s: %s" % (cmd, self.name, err.strip()[-300:]))
+                raise RuntimeError(_("%s failed on %s: %s", cmd, self.name, err.strip()[-300:]))
             done[lock] = h
         self.save()
 
     def deps_current(self, root):
         have = self.deps.get(root, {})
-        return all(have.get(lock) == h for lock, _, _, h in C.deps_of(root))
+        return all(have.get(lock) == h for lock, _x, _x, h in C.deps_of(root))
 
     # ---------------------------------------------------------- forwards / 포워딩
     async def forward(self, spec):
@@ -813,7 +827,7 @@ class Worker(Node):
             except FileNotFoundError:
                 pass
             arg = ["-L", "%s:%s" % (spec[1], spec[2])]
-        rc, _, err = await run(C.ssh_base(self.w) + ["-S", self.conns[0].path, "-O", "forward"] + arg +
+        rc, _x, err = await run(C.ssh_base(self.w) + ["-S", self.conns[0].path, "-O", "forward"] + arg +
                                [self.w["host"]], timeout=15)
         if rc == 0:
             self.forwards.add(spec)
@@ -826,7 +840,7 @@ class Worker(Node):
         if self.docker_sock and os.path.exists(self.docker_sock):
             return self.docker_sock
         engine = self.w.get("docker", "auto")
-        rc, data, _ = await self.agent("docker-sock", engine, timeout=120)
+        rc, data, _x = await self.agent("docker-sock", engine, timeout=120)
         if not data.get("sock"):
             if self.d.cfg["install"]["mode"] in ("on-demand", "eager") and engine in ("auto", "orbstack") and \
                     not self.tools.get("_docker") and not self.tools.get("_orb"):
@@ -964,7 +978,7 @@ class Daemon:
                 h = await asyncio.wait_for(r.readline(), 5)
                 if h in (b"\r\n", b"\n", b""):
                     break
-                k, _, v = h.decode("latin-1").partition(":")
+                k, _x, v = h.decode("latin-1").partition(":")
                 if k.strip().lower() == "content-length":
                     n = int(v.strip())
             if line.startswith(b"POST /beacon ") and 0 < n <= 16384:
@@ -1032,10 +1046,10 @@ class Daemon:
                 why[n.name] = "excluded"
                 continue
             if not n.fresh(cfg["limits"]["stale_s"]):
-                why[n.name] = n.problem or "no measurements"
+                why[n.name] = n.problem or _("no measurements")
                 continue
             if n.m.get("disk_free", 0) - est["disk"] < cfg["limits"]["min_disk_gb"]:
-                why[n.name] = "disk below %s GB" % cfg["limits"]["min_disk_gb"]
+                why[n.name] = _("disk below %s GB", cfg["limits"]["min_disk_gb"])
                 continue
             if not n.master and root:
                 # start the copy now, whatever else keeps this worker out for the moment
@@ -1049,10 +1063,10 @@ class Daemon:
             if not n.master:
                 if req["kind"] == "docker":
                     if n.docker_ok is False and not req.get("on"):
-                        why[n.name] = "no Docker engine"
+                        why[n.name] = _("no Docker engine")
                         continue
                     if root and n.ready.get(root) != "ready":
-                        why[n.name] = "copy %s" % (n.ready.get(root) or "starting")
+                        why[n.name] = _("copy %s", copy_word(n.ready.get(root)))
                         continue
                 else:
                     bad = ""
@@ -1066,19 +1080,19 @@ class Daemon:
                         why[n.name] = bad
                         continue
                 if root and n.ready.get(root) != "ready":
-                    why[n.name] = "copy %s" % (n.ready.get(root) or "starting")
+                    why[n.name] = _("copy %s", copy_word(n.ready.get(root)))
                     continue
                 if not n.slot():
                     asyncio.ensure_future(n.grow())
-                    why[n.name] = "connections full"
+                    why[n.name] = _("connections full")
                     continue
             cc, mc = n.caps(cfg)
-            cpu, mem, _ = n.used()
+            cpu, mem, _x = n.used()
             if mem + est["mem"] > mc:
-                why[n.name] = "memory (%.1f + %.1f > %.1f GB)" % (mem, est["mem"], mc)
+                why[n.name] = _("memory (%.1f + %.1f > %.1f GB)", mem, est["mem"], mc)
                 continue
             if cpu + est["cpu"] > cc + 0.01:
-                why[n.name] = "cores busy (%.1f + %.1f > %.1f)" % (cpu, est["cpu"], cc)
+                why[n.name] = _("cores busy (%.1f + %.1f > %.1f)", cpu, est["cpu"], cc)
                 continue
             disk_room = max(n.m.get("disk_free", 0) - cfg["limits"]["min_disk_gb"], 0.1)
             score = max((cpu + est["cpu"]) / cc, (mem + est["mem"]) / mc, est["disk"] / disk_room)
@@ -1093,8 +1107,8 @@ class Daemon:
     def give_cores(self, n, est):
         """Cores a job may use: its estimate, more when the computer is idle (up to half of it).
         작업이 쓸 코어: 예상치, 컴퓨터가 한가하면 더 (최대 절반)."""
-        cc, _ = n.caps(self.cfg)
-        cpu, _, _ = n.used()
+        cc, _x = n.caps(self.cfg)
+        cpu, _x, _x = n.used()
         free = max(cc - cpu - est["cpu"], 0)
         return max(1.0, min(est["cpu"] + free * 0.5, max(est["cpu"], cc * 0.5)))
 
@@ -1131,7 +1145,7 @@ class Daemon:
             if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and not p.req.get("on"):
                 if "master" not in p.req.get("exclude", []) or not self.workers:
                     node = self.master
-                    why["note"] = "waited %.0fs: running on the master anyway" % waited
+                    why["note"] = _("waited %.0fs: running on the master anyway", waited)
             if node is None:
                 seen.add(proj)
                 p.why = why
@@ -1251,12 +1265,12 @@ class Daemon:
                 await node.sync(root, settings)
             for port in (settings.get("ports", {}) or {}).get("needs", []):
                 if not await node.forward(("R", int(port))):
-                    reply.setdefault("notes", []).append("port %s: %s has its own; the job uses that" %
-                                                         (port, node.name))
+                    reply.setdefault("notes", []).append(_("port %s: %s has its own; the job uses that",
+                                                           port, node.name))
             if msg["kind"] == "docker":
                 sock = await node.docker()
                 if not sock:
-                    raise RuntimeError("no Docker engine on %s" % node.name)
+                    raise RuntimeError(_("no Docker engine on %s", node.name))
                 reply["docker"] = "unix://" + sock
                 reply["engine"] = node.docker_ok
                 job["window"] = [time.time(), None]
@@ -1271,7 +1285,7 @@ class Daemon:
                 node.ready_t[root] = time.time()
             msg["exclude"] = list(msg.get("exclude", [])) + [node.name]
             msg["id"] = jid + "r"
-            await send(w, {"op": "note", "text": "%s: %s; choosing again" % (node.name, str(e)[:200])})
+            await send(w, {"op": "note", "text": _("%s: %s; choosing again", node.name, str(e)[:200])})
             return await self.place(msg, w)
         conn = node.slot() or node.conns[0]
         conn.sessions += 1
@@ -1363,7 +1377,7 @@ class Daemon:
                 live = {c["id"] for c in cs}
                 n.docker_owned &= live
                 ports = {p for c in cs if c["id"] in n.docker_owned for p in c["ports"]}
-                idle = idle + 3 if not ports and not any(t1 is None for _, t1 in n.docker_windows) else 0
+                idle = idle + 3 if not ports and not any(t1 is None for _x, t1 in n.docker_windows) else 0
                 for port in ports:
                     if port not in self.ports:
                         relay = Relay(n, port, "docker")
@@ -1387,7 +1401,7 @@ class Daemon:
     async def rmcopy(self, name, root):
         n = self.workers.get(name)
         if not n or not n.connected:
-            return {"op": "rmcopy", "ok": False, "why": "not connected"}
+            return {"op": "rmcopy", "ok": False, "why": _("not connected")}
         rc, data, err = await n.agent("rmcopy", "--dir", n.rpath(root), timeout=300)
         n.used_roots.pop(root, None)
         n.moved.pop(root, None)
@@ -1439,11 +1453,11 @@ async def docker_published(sock):
         w.close()
     except (OSError, asyncio.TimeoutError):
         return None
-    head, _, body = data.partition(b"\r\n\r\n")
+    head, _x, body = data.partition(b"\r\n\r\n")
     if b"chunked" in head.lower():
         out, rest = b"", body
         while rest:
-            size, _, rest = rest.partition(b"\r\n")
+            size, _x, rest = rest.partition(b"\r\n")
             try:
                 n = int(size.split(b";")[0], 16)
             except ValueError:

@@ -14,6 +14,8 @@ import hashlib, http.server, json, os, queue, re, secrets, shutil, socket, subpr
 import urllib.parse, urllib.request
 
 import swarm_common as C
+import swarm_i18n as I
+from swarm_i18n import _
 
 SERVICE = "_hivemux-swarm._tcp"
 PORT = int(os.environ.get("HIVEMUX_SWARM_PAIR_PORT") or 47821)  # tried first, so `join IP` needs no port
@@ -21,73 +23,6 @@ BREW = "brew install hivemux/tap/hivemux-swarm"
 KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+( [\w.@+-]*)?$")
 # Tests: authorized_keys elsewhere, no Remote Login wait, no xcode-select / 시험: 다른 authorized_keys, 기다림 없음
 TEST_DIR = os.environ.get("HIVEMUX_SWARM_TEST_JOIN_DIR")
-
-
-def lang():
-    """The Mac's first language when we have words for it, else English. HIVEMUX_SWARM_LANG overrides.
-    Mac 의 첫 번째 언어 (문구가 있을 때), 아니면 영어. HIVEMUX_SWARM_LANG 이 우선."""
-    v = os.environ.get("HIVEMUX_SWARM_LANG", "")
-    if not v:
-        r = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True, text=True)
-        lines = r.stdout.splitlines()
-        m = re.match(r"\W*([A-Za-z]+)", lines[1] if len(lines) > 1 else "")
-        v = m.group(1) if m else os.environ.get("LANG", "")
-    v = v.lower()[:2]
-    return v if v in MSG["waiting"] else "en"
-
-
-# Every line a person reads while adding a worker. Another language: add its column to each entry.
-# 일꾼을 추가하는 동안 사람이 읽는 문구. 다른 언어는 항목마다 그 언어를 더하면 된다.
-MSG = {
-    "intro": {"en": "On the Mac to add, open Terminal and do one of these:",
-              "ko": "추가할 Mac 에서 터미널을 열고 둘 중 하나를 하세요."},
-    "way_a": {"en": "  A. paste this one line:", "ko": "  A. 이 한 줄을 붙여 넣기:"},
-    "way_b": {"en": "  B. install swarm there and join:", "ko": "  B. 거기에 swarm 을 설치하고 join:"},
-    "other_range": {"en": "     (not found there? another network range: %s)",
-                    "ko": "     (거기서 마스터를 못 찾으면, 네트워크 대역이 다른 경우: %s)"},
-    "file": {"en": "Add this Mac to hivemux swarm on %s: open Terminal and paste the line below.\n\n%s\n\n"
-                   "Or:\n  %s\n  %s\n",
-             "ko": "이 Mac 을 %s 의 hivemux swarm 에 추가합니다. 터미널을 열고 아래 줄을 붙여 넣으세요.\n\n%s\n\n"
-                   "또는:\n  %s\n  %s\n"},
-    "file_name": {"en": "hivemux-swarm join.txt", "ko": "hivemux-swarm 추가.txt"},
-    "airdrop_open": {"en": "(AirDrop window opened: pick the Mac)", "ko": "(AirDrop 창이 열렸습니다. 그 Mac 을 고르세요)"},
-    "airdrop_fail": {"en": "  ✗ AirDrop did not open; the file is %s", "ko": "  ✗ AirDrop 창이 열리지 않았습니다. 파일: %s"},
-    "copied": {"en": "(line copied to the clipboard)", "ko": "(한 줄을 클립보드에 복사했습니다)"},
-    "hint_airdrop": {"en": "(a Mac on another Apple account? send it with AirDrop: %s add --airdrop)",
-                     "ko": "(Apple 계정이 다른 Mac 이면 AirDrop 으로 보내세요: %s add --airdrop)"},
-    "waiting": {"en": "waiting ... (Ctrl-C to stop)", "ko": "기다리는 중 ... (멈추려면 Ctrl-C)"},
-    "wants": {"en": "\n  %s (%s) wants to join. Code: %s", "ko": "\n  들어오려는 Mac: %s (%s). 숫자: %s"},
-    "same_there": {"en": "  Same digits on that Mac? [y/N] ", "ko": "  그 Mac 의 숫자와 같나요? [y/N] "},
-    "wait_that": {"en": "  waiting for that Mac ...", "ko": "  그 Mac 을 기다리는 중 ..."},
-    "refused": {"en": "  refused", "ko": "  거절했습니다"},
-    "nothing": {"en": "  ✗ nothing came back in %d min", "ko": "  ✗ %d분 동안 아무 답이 없었습니다"},
-    "answered": {"en": "  ✓ %s answered", "ko": "  ✓ %s 에서 답이 왔습니다"},
-    "looking": {"en": "looking for a master on this network ...", "ko": "이 네트워크에서 마스터를 찾는 중 ..."},
-    "none": {"en": "  ✗ none found. On the master run  hivemux swarm add  and try again; if it still is not found,\n"
-                   "    give its address:  hivemux-swarm join 192.168.x.x",
-             "ko": "  ✗ 찾지 못했습니다. 마스터에서  hivemux swarm add  를 실행하고 다시 해 보세요. 그래도 안 되면\n"
-                   "    주소를 적어 주세요:  hivemux-swarm join 192.168.x.x"},
-    "which": {"en": "which one? [1-%d] ", "ko": "어느 것인가요? [1-%d] "},
-    "no_talk": {"en": "  ✗ cannot talk to %s: %s", "ko": "  ✗ %s 에 연결할 수 없습니다: %s"},
-    "code": {"en": "\n  master: %s\n  Code: %s\n", "ko": "\n  마스터: %s\n  숫자: %s\n"},
-    "same_master": {"en": "  Does the master show the same digits? [y/N] ", "ko": "  마스터에도 같은 숫자가 나오나요? [y/N] "},
-    "stopped": {"en": "  stopped", "ko": "  멈췄습니다"},
-    "press_y": {"en": "  press y on the master too ...", "ko": "  마스터에서도 y 를 눌러 주세요 ..."},
-    "no_yes": {"en": "  ✗ the master did not say yes", "ko": "  ✗ 마스터가 받아들이지 않았습니다"},
-    "let_in": {"en": "  ✓ the master may log in here now", "ko": "  ✓ 이제 마스터가 이 Mac 에 들어올 수 있습니다"},
-    "remote_login": {"en": "Turn on Remote Login in the window that opens", "ko": "열리는 창에서 원격 로그인을 켜 주세요"},
-    "tell": {"en": "Tell the master: hivemux swarm add %s", "ko": "마스터에서 이렇게 실행하세요: hivemux swarm add %s"},
-    "done": {"en": "  Done. The master sets up the rest.", "ko": "  완료. 나머지는 마스터가 합니다."},
-    "line_done": {"en": "Done.", "ko": "완료."},
-}
-L = None
-
-
-def t(key, *args):
-    global L
-    L = L or lang()
-    text = MSG[key].get(L) or MSG[key]["en"]
-    return text % args if args else text
 
 
 def code_of(pub, nw, nm):
@@ -104,12 +39,12 @@ def pair_line(pub, url):
     """The one line to paste on the new worker: lets our key in, waits for Remote Login, tells us where it is.
     새 일꾼에 붙여 넣을 한 줄: 키 등록, 원격 로그인 대기, 주소 알림."""
     body = pub.split()[1]
-    q = lambda key, lg: MSG[key][lg].replace("'", "")  # noqa: E731
+    words = ("Turn on Remote Login in the window that opens", "Done.", "Tell the master: hivemux swarm add %s")
+    q = lambda lg, w: I.table(lg).get(w, w).replace("'", "").replace("%s", "")  # noqa: E731
     pick = ("L=$(defaults read -g AppleLanguages 2>/dev/null | sed -n '2s/[^a-zA-Z]*\\([a-zA-Z]*\\).*/\\1/p'); "
-            "R='%s'; D='%s'; X='%s'; " % (q("remote_login", "en"), q("line_done", "en"), q("tell", "en") % "")
-            + "".join("[ \"$L\" = %s ] && R='%s' && D='%s' && X='%s'; " % (
-                lg, q("remote_login", lg), q("line_done", lg), q("tell", lg) % "")
-                for lg in MSG["waiting"] if lg != "en"))
+            "R='%s'; D='%s'; X='%s'; " % tuple(q("en", w) for w in words)
+            + "".join("[ \"$L\" = %s ] && R='%s' && D='%s' && X='%s'; " % ((lg,) + tuple(q(lg, w) for w in words))
+                      for lg in I.available() if lg != "en"))
     return (pick + "mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -qF '%s' ~/.ssh/authorized_keys 2>/dev/null || "
             "echo '%s' >> ~/.ssh/authorized_keys; } && chmod 600 ~/.ssh/authorized_keys && "
             "{ nc -z -G 2 127.0.0.1 22 2>/dev/null || { echo \"$R\"; open x-apple.systempreferences:com.apple.Sharing-Settings.extension; "
@@ -211,7 +146,7 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
     port = srv.server_address[1]
     ips = C.local_ips()
     if not ips:
-        print("  ✗ this Mac has no network address", file=sys.stderr)
+        print(_("  ✗ this Mac has no network address"), file=sys.stderr)
         srv.server_close()
         return None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -229,33 +164,33 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     except OSError:
         pass
-    print(t("intro") + "\n")
-    print(t("way_a") + "\n")
+    print(_("On the Mac to add, open Terminal and do one of these:") + "\n")
+    print(_("  A. paste this one line:") + "\n")
     print(line + "\n")
-    print(t("way_b") + "\n")
+    print(_("  B. install swarm there and join:") + "\n")
     print("     %s\n     %s\n" % (BREW, join))
     if port == PORT:
-        print(t("other_range", "%s %s" % (join, ips[0])) + "\n")
+        print(_("     (not found there? another network range: %s)", "%s %s" % (join, ips[0])) + "\n")
     if use_airdrop:
         d = tempfile.mkdtemp(prefix="hivemux-swarm-")
-        path = os.path.join(d, t("file_name"))
+        path = os.path.join(d, _("hivemux-swarm join.txt"))
         with open(path, "w") as f:
-            f.write(t("file", mac_name(), line, BREW, join))
+            f.write(_("Add this Mac to hivemux swarm on %s: open Terminal and paste the line below.\n\n%s\n\nOr:\n  %s\n  %s\n", mac_name(), line, BREW, join))
         p = airdrop(path)
         if p:
             kids.append(p)
-            print(t("airdrop_open"))
+            print(_("(AirDrop window opened: pick the Mac)"))
         else:
-            print(t("airdrop_fail", path), file=sys.stderr)
+            print(_("  ✗ AirDrop did not open; the file is %s", path), file=sys.stderr)
     elif not TEST_DIR:
         try:
             subprocess.run(["pbcopy"], input=line, text=True, timeout=5)
-            print(t("copied"))
+            print(_("(line copied to the clipboard)"))
         except (OSError, subprocess.SubprocessError):
             pass
     if not use_airdrop:
-        print(t("hint_airdrop", me))
-    print(t("waiting"), flush=True)
+        print(_("(a Mac on another Apple account? send it with AirDrop: %s add --airdrop)", me))
+    print(_("waiting ... (Ctrl-C to stop)"), flush=True)
     end = time.time() + wait
     try:
         while not done.is_set() and time.time() < end:
@@ -265,14 +200,14 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
                 continue
             with lock:
                 s = dict(sessions[sid])
-            print(t("wants", s["who"], s["peer"], code_of(pub, s["nw"], s["nm"])))
+            print(_("\n  %s (%s) wants to join. Code: %s", s["who"], s["peer"], code_of(pub, s["nw"], s["nm"])))
             try:
-                yes = input(t("same_there")).strip().lower() in ("y", "yes")
+                yes = input(_("  Same digits on that Mac? [y/N] ")).strip().lower() in ("y", "yes")
             except EOFError:
                 yes = False
             with lock:
                 sessions[sid]["state"] = "ok" if yes else "no"
-            print(t("wait_that") if yes else t("refused"), flush=True)
+            print(_("  waiting for that Mac ...") if yes else _("  refused"), flush=True)
     except KeyboardInterrupt:
         print()
         return None
@@ -283,7 +218,7 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
         for k in kids:
             k.terminate()
     if not got:
-        print(t("nothing", wait // 60), file=sys.stderr)
+        print(_("  ✗ nothing came back in %d min", wait // 60), file=sys.stderr)
         return None
     user = got.get("a", "").split("@")[0]
     if not re.match(r"^[A-Za-z0-9._-]+$", user):
@@ -292,7 +227,7 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
     for ip in (got.get("ip"), got.get("peer")):
         if ip and re.match(r"^[0-9.]+$", ip) and user + "@" + ip not in cands:
             cands.append(user + "@" + ip)
-    print(t("answered", cands[0] if cands else "?"))
+    print(_("  ✓ %s answered", cands[0] if cands else "?"))
     return cands
 
 
@@ -363,45 +298,45 @@ def _remote_login_on():
 
 def join(argv):
     if argv and argv[0] in ("-h", "--help"):
-        print("usage: hivemux-swarm join [MASTER[:PORT]]\n  on the Mac to add, while the master runs"
-              "  hivemux swarm add ; without MASTER it looks for it on this network", file=sys.stderr)
+        print(_("usage: hivemux-swarm join [MASTER[:PORT]]\n  on the Mac to add, while the master runs"
+                "  hivemux swarm add ; without MASTER it looks for it on this network"), file=sys.stderr)
         return 2
     if argv:
-        host, _, port = argv[0].partition(":")
+        host, _sep, port = argv[0].partition(":")
         targets = [(host, host, int(port or PORT))]
     else:
-        print(t("looking"))
+        print(_("looking for a master on this network ..."))
         targets = browse()
         if not targets:
-            print(t("none"), file=sys.stderr)
+            print(_("  ✗ none found. On the master run  hivemux swarm add  and try again; if it still is not found,\n    give its address:  hivemux-swarm join 192.168.x.x"), file=sys.stderr)
             return 1
     if len(targets) > 1:
         for i, x in enumerate(targets, 1):
             print("  %d. %s" % (i, x[0]))
-        a = _ask(t("which", len(targets)))
+        a = _ask(_("which one? [1-%d] ", len(targets)))
         if not a.isdigit() or not 1 <= int(a) <= len(targets):
             return 1
         targets = [targets[int(a) - 1]]
-    _, host, port = targets[0]
+    _name, host, port = targets[0]
     base = "http://%s:%d" % (host, port)
     try:
         hello = _call(base, "/join/hello")
         pub, sid = hello.get("pub", ""), hello.get("sid", "")
         if not KEY_RE.match(pub) or not re.match(r"^[\w-]+$", sid):
-            raise ValueError("odd answer")
+            raise ValueError(_("odd answer"))
         nw = secrets.token_hex(16)
         nm = _call(base, "/join/%s/nonce" % sid, {"nonce": nw, "name": mac_name()}).get("nonce", "")
         if hashlib.sha256(nm.encode()).hexdigest() != hello.get("commit"):
-            raise ValueError("the master's answer does not match what it promised")
+            raise ValueError(_("the master's answer does not match what it promised"))
     except (OSError, ValueError) as e:
-        print(t("no_talk", host, e), file=sys.stderr)
+        print(_("  ✗ cannot talk to %s: %s", host, e), file=sys.stderr)
         return 1
     code = code_of(pub, nw, nm)
-    print(t("code", hello.get("name", host), code))
-    if _ask(t("same_master")) not in ("y", "yes"):
-        print(t("stopped"))
+    print(_("\n  master: %s\n  Code: %s\n", hello.get("name", host), code))
+    if _ask(_("  Does the master show the same digits? [y/N] ")) not in ("y", "yes"):
+        print(_("  stopped"))
         return 1
-    print(t("press_y"), flush=True)
+    print(_("  press y on the master too ..."), flush=True)
     state = "asked"
     end = time.time() + 600
     while state == "asked" and time.time() < end:
@@ -411,13 +346,13 @@ def join(argv):
         except (OSError, ValueError):
             state = ""
     if state != "ok":
-        print(t("no_yes"), file=sys.stderr)
+        print(_("  ✗ the master did not say yes"), file=sys.stderr)
         return 1
     _let_in(pub)
-    print(t("let_in"))
+    print(_("  ✓ the master may log in here now"))
     if not TEST_DIR:
         if not _remote_login_on():
-            print("  " + t("remote_login"), flush=True)
+            print("  " + _("Turn on Remote Login in the window that opens"), flush=True)
             subprocess.run(["open", "x-apple.systempreferences:com.apple.Sharing-Settings.extension"])
             while not _remote_login_on():
                 time.sleep(2)
@@ -434,7 +369,7 @@ def join(argv):
     try:
         _call(base, "/join/%s/done" % sid, {"a": a, "ip": ip})
     except (OSError, ValueError):
-        print("  " + t("tell", a))
+        print("  " + _("Tell the master: hivemux swarm add %s", a))
         return 1
-    print(t("done"))
+    print(_("  Done. The master sets up the rest."))
     return 0

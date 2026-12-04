@@ -48,6 +48,40 @@ Python 3.9 (macOS command line tools), standard library only.
 import fcntl, hashlib, json, os, platform, re, resource, select, shutil, signal, subprocess, sys, threading, time
 
 HOME = os.path.expanduser("~")
+
+# What people read, in this Mac's language: the English text is the key, LANGS[code] maps it (from the master's
+# share/lang/*.json). Anything missing shows in English. / 사람이 읽는 문구를 이 Mac 의 언어로. 없으면 영어.
+LANGS = {}  # filled in by the master when it sends this file
+
+
+def _lang():
+    v = os.environ.get("HIVEMUX_SWARM_LANG", "")
+    if not v:
+        try:
+            out = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True, text=True,
+                                 timeout=5).stdout.splitlines()
+            m = re.match(r"\W*([A-Za-z]+)", out[1] if len(out) > 1 else "")
+            v = m.group(1) if m else ""
+        except (OSError, subprocess.SubprocessError):
+            v = ""
+    v = (v or os.environ.get("LC_ALL") or os.environ.get("LANG") or "").lower()[:2]
+    return v if v in LANGS else "en"
+
+
+_WORDS = None
+
+
+def _(text, *args):
+    global _WORDS
+    if _WORDS is None:
+        _WORDS = LANGS.get(_lang(), {})
+    s = _WORDS.get(text, text)
+    if args:
+        try:
+            return s % args
+        except (TypeError, ValueError):
+            return text % args
+    return s
 STATE = os.path.join(HOME, ".cache", "hivemux-swarm")
 JOBS = os.path.join(STATE, "jobs")
 MANIFESTS = os.path.join(STATE, "manifests")
@@ -94,7 +128,7 @@ def stdin_closed_event():
         fd = sys.stdin.fileno()
         try:
             while True:
-                r, _, _ = select.select([fd], [], [], 1.0)
+                r, _x, _x = select.select([fd], [], [], 1.0)
                 if r and not os.read(fd, 4096):
                     break
         except (OSError, ValueError):
@@ -115,7 +149,7 @@ def mem():
         page = int(m.group(1)) if m else 4096
         pages = {}
         for line in out.splitlines()[1:]:
-            k, _, v = line.partition(":")
+            k, _x, v = line.partition(":")
             v = v.strip().rstrip(".")
             if v.isdigit():
                 pages[k.strip()] = int(v)
@@ -124,7 +158,7 @@ def mem():
     info = {}
     with open("/proc/meminfo") as f:
         for line in f:
-            k, _, v = line.partition(":")
+            k, _x, v = line.partition(":")
             info[k] = int(v.split()[0]) * 1024
     return info.get("MemTotal", 0) / 2**30, info.get("MemAvailable", info.get("MemFree", 0)) / 2**30
 
@@ -314,7 +348,7 @@ def cmd_exec(args):
     env = tool_env(json.loads(o["env"]) if o.get("env") else None)
     cwd = os.path.expanduser(o.get("cwd") or HOME)
     if not os.path.isdir(cwd):
-        sys.stderr.write("swarm: no folder %s on this worker\n" % cwd)
+        sys.stderr.write(_("swarm: no folder %s on this worker", cwd) + "\n")
         sys.stderr.write("%s exit=%d secs=0 cpu=0 rss=0 nodir=1\n" % (MARK, 127))
         return 127
     mkdirs(JOBS)
@@ -472,18 +506,18 @@ class Lock:
 
 def cmd_install(args):
     if not args or ":" not in args[0]:
-        sys.stderr.write("usage: install KIND:NAME\n")
+        sys.stderr.write(_("usage: install KIND:NAME") + "\n")
         return 2
     kind, name = args[0].split(":", 1)
     if kind not in INSTALLERS:
-        sys.stderr.write("swarm: cannot install with %s\n" % kind)
+        sys.stderr.write(_("swarm: cannot install with %s", kind) + "\n")
         return 2
     argv = INSTALLERS[kind](name)
     env = tool_env({"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "NONINTERACTIVE": "1"})
     if argv[0] != "sh" and not shutil.which(argv[0], path=env["PATH"]):
-        sys.stderr.write("swarm: %s is not on this worker\n" % argv[0])
+        sys.stderr.write(_("swarm: %s is not on this worker", argv[0]) + "\n")
         return 127
-    with Lock("install"), Activity("install " + args[0]):
+    with Lock("install"), Activity(_("install %s", args[0])):
         return subprocess.run(argv, env=env, stdin=subprocess.DEVNULL).returncode
 
 
@@ -498,7 +532,7 @@ def cmd_deps(args):
                 if f.read().strip() == h:
                     print(json.dumps({"deps": "same"}))
                     return 0
-        with Activity("%s in %s" % (cmd, d.replace(HOME, "~", 1))):
+        with Activity(_("%s in %s", cmd, d.replace(HOME, "~", 1))):
             p = subprocess.run([login_shell(), "-lc", cmd], cwd=d, env=tool_env(), stdin=subprocess.DEVNULL)
         if p.returncode == 0 and stamp:
             os.makedirs(os.path.dirname(stamp), exist_ok=True)
@@ -509,7 +543,7 @@ def cmd_deps(args):
 
 
 def cmd_prune(args):
-    o, _ = parse_opts(args, {"dir"})
+    o, _x = parse_opts(args, {"dir"})
     d = os.path.realpath(os.path.expanduser(o["dir"]))
     data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
     new = set(x for x in data.split("\0") if x)
@@ -546,10 +580,10 @@ def cmd_prune(args):
 def cmd_same(args):
     """stdin: fingerprint, newline, the file list (NUL separated). Is the copy in DIR already like that?
     표준 입력: 지문, 줄바꿈, 파일 목록. DIR 의 사본이 이미 그대로인가?"""
-    o, _ = parse_opts(args, {"dir"})
+    o, _x = parse_opts(args, {"dir"})
     d = os.path.expanduser(o["dir"])
     data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
-    want, _, rest = data.partition("\n")
+    want, _x, rest = data.partition("\n")
     files = [x for x in rest.split("\0") if x]
     # a file deleted on the master is in neither list: compare with the list of the last sync too
     # 마스터에서 지운 파일은 어느 목록에도 없다: 지난 맞추기의 목록과도 비교한다
@@ -577,7 +611,7 @@ COPY_MARK = ".hivemux-swarm-copy"
 
 
 def cmd_prep(args):
-    o, _ = parse_opts(args, {"dir"})
+    o, _x = parse_opts(args, {"dir"})
     d = os.path.expanduser(o["dir"])
     mark = os.path.join(d, COPY_MARK)
     if os.path.isdir(d) and not os.path.exists(mark):
@@ -667,25 +701,25 @@ def cmd_docker_sock(args):
     if "orbstack" in order and shutil.which("orb", path=env["PATH"]):
         subprocess.run(["orb", "start"], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
         p = DOCKER_SOCKS["orbstack"][0]
-        for _ in range(30):
+        for _x in range(30):
             if sock_answers(p):
                 print(json.dumps({"engine": "orbstack", "sock": os.path.realpath(p), "started": True}))
                 return 0
             time.sleep(1)
     if "docker" in order and sys.platform == "darwin" and os.path.isdir("/Applications/Docker.app"):
         subprocess.run(["open", "-g", "-a", "Docker"], stdin=subprocess.DEVNULL, capture_output=True)
-        for _ in range(60):
+        for _x in range(60):
             for p in DOCKER_SOCKS["docker"]:
                 if sock_answers(p):
                     print(json.dumps({"engine": "docker", "sock": os.path.realpath(p), "started": True}))
                     return 0
             time.sleep(1)
-    print(json.dumps({"engine": None, "found": [p for _, p in found]}))
+    print(json.dumps({"engine": None, "found": [p for _x, p in found]}))
     return 4
 
 
 def cmd_rmcopy(args):
-    o, _ = parse_opts(args, {"dir"})
+    o, _x = parse_opts(args, {"dir"})
     d = os.path.expanduser(o["dir"])
     if not os.path.exists(os.path.join(d, COPY_MARK)):
         print(json.dumps({"rmcopy": "not-a-copy"}))
@@ -762,7 +796,7 @@ def cmd_addrs(_args):
 
 
 def beacon_dir(args):
-    o, _ = parse_opts(args, {"dir"})
+    o, _x = parse_opts(args, {"dir"})
     return os.path.expanduser(o.get("dir") or BEACON_DIR)
 
 
@@ -974,7 +1008,7 @@ def sky(ui, width, t, h=5):
     right = d < span
     x = int(d if right else 2 * span - d)
     y = int(round(path(t)))
-    grid = [[" "] * width for _ in range(h)]
+    grid = [[" "] * width for _x in range(h)]
     for back in range(4, 40, 4):
         tt = t - back / speed
         dd = (tt * speed) % (2 * span)
@@ -1057,12 +1091,24 @@ def ago(t):
         return "-"
     d = max(0, time.time() - t)
     if d < 60:
-        return "%d s ago" % d
+        return _("%d s ago", d)
     if d < 3600:
-        return "%d min ago" % (d // 60)
+        return _("%d min ago", d // 60)
     if d < 86400:
-        return "%d h ago" % (d // 3600)
-    return "%d d ago" % (d // 86400)
+        return _("%d h ago", d // 3600)
+    return _("%d d ago", d // 86400)
+
+
+def span(t):
+    """How long since t, without "ago" / t 부터 지난 시간 ("전" 없이)"""
+    d = max(0, time.time() - t)
+    if d < 60:
+        return _("%d s", d)
+    if d < 3600:
+        return _("%d min", d // 60)
+    if d < 86400:
+        return _("%d h", d // 3600)
+    return _("%d d", d // 86400)
 
 
 def dur(secs):
@@ -1142,43 +1188,53 @@ def top_screen(width, ui):
         pass
     setting = len(acts) + (1 if rsyncs else 0)
     live = master.get("t") and time.time() - master["t"] < 10 and alive(master.get("pid", 0))
-    who = beacon.get("master") or "the master"
+    who = beacon.get("master") or _("the master")
     if live:
-        conn = ui.fg("green", "● %s connected" % who) + dim((" for " + ago(master["since"])[:-4])
-                                                           if master.get("since") else "")
+        conn = ui.fg("green", _("● %s connected", who))
+        extra = dim(_(" for %s", span(master["since"]))) if master.get("since") else ""
     else:
-        conn = ui.fg("red", "● %s not connected" % who) + \
-            dim(" (last seen %s)" % ago(master.get("t")) if master.get("t") else "")
-    head = "%s  %s   %s   %s%s" % (ui.fg("honey", "hivemux swarm worker", True), ui.fg("text", name, True), conn,
-                                   ui.fg("blue", "▸ %d running" % len(jobs)) if jobs else dim("0 running"),
-                                   ui.fg("honey", "   ↻ %d setting up" % setting) if setting else "")
+        conn = ui.fg("red", _("● %s not connected", who))
+        extra = dim(_(" (last seen %s)", ago(master.get("t")))) if master.get("t") else ""
     clock = dim(time.strftime("%H:%M:%S"))
-    L = [head + " " * max(2, width - twidth(head) - 9) + clock if ui.tty and twidth(head) + 10 <= width
-         else head + "  ·  " + clock]
+    # longer words in some languages: drop "for 3 min" first, then the clock / 말이 길면 "N분째" 부터, 그다음 시계를 뺀다
+    for ext, clk in ((extra, True), ("", True), ("", False)):
+        head = "%s  %s   %s   %s%s" % (ui.fg("honey", _("hivemux swarm worker"), True), ui.fg("text", name, True),
+                                       conn + ext,
+                                       ui.fg("blue", _("▸ %d running", len(jobs))) if jobs else dim(_("0 running")),
+                                       ui.fg("honey", _("   ↻ %d setting up", setting)) if setting else "")
+        if not ui.tty or twidth(head) + (10 if clk else 0) <= width:
+            break
+    L = [head + " " * max(2, width - twidth(head) - 9) + clock if ui.tty and clk else
+         head if ui.tty else head + "  ·  " + clock]
     # usage: swarm's share apart from the owner's / 사용량: swarm 몫과 주인 몫을 나눠서
     jc = sum(groups.get(j["pgid"], [0, 0])[0] for j in jobs) / 100
     jm = sum(groups.get(j["pgid"], [0, 0])[1] for j in jobs) / 1024
     used = total - free
     cells = 24 if width >= 100 else 12
-    lab = lambda t: ui.fg("muted", t.ljust(8))
-    L.append(ui.section("◉", "honey", "This Mac", "", width))
-    L.append(lab("CPU") + (ui.bar(jc, busy * cores - jc, cores, cells) + "  " +
-                           ui.fg("text", "%.1f/%d" % (busy * cores, cores)) + dim(" cores") +
-                           dim("   swarm %.1f" % jc) if busy is not None else "?"))
-    L.append(lab("Memory") + ui.bar(jm, used - jm, total, cells) + "  " + ui.fg("text", "%.1f/%.0f" % (used, total)) +
-             dim(" GB   swarm %.1f" % jm))
-    L.append(lab("Disk") + ui.fg("text", "%.0f GB free" % (du.free / 2 ** 30)))
+    # the label column fits the widest label in this language / 이름 칸은 이 언어의 가장 넓은 이름에 맞춘다
+    labels = {"cpu": _("CPU"), "mem": _("Memory"), "disk": _("Disk"), "addr": _("Address")}
+    lw = max(8, max(twidth(t) for t in labels.values()) + 2)
+    lab = lambda k: ui.fg("muted", tpad(labels[k], lw))
+    L.append(ui.section("◉", "honey", _("This Mac"), "", width))
+    L.append(lab("cpu") + (ui.bar(jc, busy * cores - jc, cores, cells) + "  " +
+                           ui.fg("text", "%.1f/%d" % (busy * cores, cores)) + dim(_(" cores")) +
+                           dim(_("   swarm %.1f", jc)) if busy is not None else "?"))
+    L.append(lab("mem") + ui.bar(jm, used - jm, total, cells) + "  " + ui.fg("text", "%.1f/%.0f" % (used, total)) +
+             dim(_(" GB   swarm %.1f", jm)))
+    L.append(lab("disk") + ui.fg("text", _("%.0f GB free", du.free / 2 ** 30)))
     me = host_addrs()
     sent = beacon.get("sent") or {}
     addr = ", ".join([me["name"]] + me["lan"] + me["ts"][:1])
-    note = ("told the master where it is %s" % ago(sent.get("t")) if sent else
-            ui.c("33", "has not told the master where it is yet") if beacon else "no beacon set up")
-    L.append(lab("Address") + (dim(tcut("%s  ·  %s" % (addr, note), width - 8)) if not (beacon and not sent) else
-                               dim(tcut(addr, max(10, width - 52))) + "  ·  " + note))
+    note = (_("told the master where it is %s", ago(sent.get("t"))) if sent else
+            _("has not told the master where it is yet") if beacon else _("no beacon set up"))
+    if beacon and not sent:
+        L.append(lab("addr") + dim(tcut(addr, max(10, width - lw - 5 - twidth(note)))) + "  ·  " + ui.c("33", note))
+    else:
+        L.append(lab("addr") + dim(tcut("%s  ·  %s" % (addr, note), width - lw)))
     L.append("")
     # running / 도는 작업
-    L.append(ui.section("▸", "blue", "Running", dim("(%d)" % len(jobs)) if jobs else dim("nothing"), width))
-    rows = [["", dim("PROJECT"), dim("TIME"), dim("CPU"), dim("MEM"), dim("COMMAND")]] if jobs else []
+    L.append(ui.section("▸", "blue", _("Running"), dim("(%d)" % len(jobs)) if jobs else dim(_("nothing")), width))
+    rows = [["", dim(_("PROJECT")), dim(_("TIME")), dim(_("CPU")), dim(_("MEM")), dim(_("COMMAND"))]] if jobs else []
     for j in jobs:
         g = groups.get(j["pgid"], [0, 0])
         rows.append([ui.glyph("busy"), tcut(project_of_cwd(j.get("cwd", ""), copies), 20, "middle"),
@@ -1187,19 +1243,26 @@ def top_screen(width, ui):
     # setting up / 준비
     if acts or rsyncs:
         L.append("")
-        L.append(ui.section("↻", "honey", "Setting up", dim("(%d)" % setting), width))
+        L.append(ui.section("↻", "honey", _("Setting up"), dim("(%d)" % setting), width))
         rows = [[ui.glyph("setup"), dur(time.time() - a["started"]), a["what"]]
                 for a in sorted(acts, key=lambda a: a["started"])]
         if rsyncs:
-            rows.append([ui.glyph("setup"), "", "receiving files from the master"])
+            rows.append([ui.glyph("setup"), "", _("receiving files from the master")])
         L += ["  " + x for x in ttable(rows, right=(1,), last_fill=width - 2)]
     # copies / 사본
     L.append("")
-    L.append(ui.section("▤", "muted", "Copies", dim("(%d)" % len(copies)) if copies else dim("none"), width))
-    rows = [["", dim("PROJECT"), dim("FILES"), dim("SYNCED"), dim("PATH")]] if copies else []
+    L.append(ui.section("▤", "muted", _("Copies"), dim("(%d)" % len(copies)) if copies else dim(_("none")), width))
+    rows = [["", dim(_("PROJECT")), dim(_("FILES")), dim(_("SYNCED"))]] if copies else []
+    paths = []
     for d, c in sorted(copies.items(), key=lambda kv: -kv[1].get("t", 0)):
-        rows.append(["", tcut(os.path.basename(d), 20, "middle"), "{:,}".format(c.get("files", 0)), ago(c.get("t")),
-                     dim(tcut(short(d), max(12, width - 52), "left"))])
+        rows.append(["", tcut(os.path.basename(d), 20, "middle"), "{:,}".format(c.get("files", 0)), ago(c.get("t"))])
+        paths.append(short(d))
+    if rows:
+        # the path gets what the other columns leave, cut at its start / 경로는 남은 너비만큼, 앞을 잘라서
+        room = max(12, width - 2 - sum(max(twidth(r[i]) for r in rows) + 2 for i in range(4)))
+        rows[0].append(dim(_("PATH")))
+        for r, pth in zip(rows[1:], paths):
+            r.append(dim(tcut(pth, room, "left")))
     L += ["  " + x for x in ttable(rows, right=(2,))]
     # finished / 끝난 작업
     hist = []
@@ -1213,22 +1276,23 @@ def top_screen(width, ui):
     except OSError:
         pass
     L.append("")
-    L.append(ui.section("✓", "green", "Finished", dim("(last %d)" % len(hist)) if hist else dim("nothing yet"), width))
+    L.append(ui.section("✓", "green", _("Finished"), dim(_("(last %d)", len(hist))) if hist else dim(_("nothing yet")),
+                        width))
     rows = []
     for h in reversed(hist):
         if h.get("exit") == 0:
-            k, word = "ok", ui.fg("green", "ok")
+            k, word = "ok", ui.fg("green", _("ok"))
         elif h.get("lost"):
-            k, word = "lost", ui.fg("amber", "lost")
+            k, word = "lost", ui.fg("amber", _("lost"))
         else:
-            k, word = "bad", ui.fg("red", "exit %d" % h.get("exit", -1))
+            k, word = "bad", ui.fg("red", _("exit %d", h.get("exit", -1)))
         rows.append([ui.glyph(k), tcut(project_of_cwd(h.get("cwd", ""), copies), 20, "middle"), word,
                      dur(h.get("secs", 0)), dim(ago(h.get("end"))), h.get("cmd", "")])
     L += ["  " + x for x in ttable(rows, right=(3,), last_fill=width - 2)]
     if ui.tty:
         full, part, free = ("█", "▓", "╱") if ui.uni else ("#", "=", ".")
-        L += ["", ui.fg("honey", full) + dim(" swarm  ") + ui.fg("muted", part) + dim(" the rest of this Mac  ") +
-              ui.fg("faint", free) + dim(" free  ·  q or Ctrl-C leaves (jobs keep running)  ·  every 2 s")]
+        L += ["", ui.fg("honey", full) + dim(_(" swarm  ")) + ui.fg("muted", part) + dim(_(" the rest of this Mac  ")) +
+              ui.fg("faint", free) + dim(_(" free  ·  q or Ctrl-C leaves (jobs keep running)  ·  every 2 s"))]
     return L
 
 
@@ -1290,7 +1354,7 @@ def cmd_top(args):
             out.write(frame.encode())
             out.flush()
             if keys is not None:
-                r, _, _ = select.select([keys], [], [], 0.08 if len(band) > 1 else 2)
+                r, _x, _x = select.select([keys], [], [], 0.08 if len(band) > 1 else 2)
                 if r and os.read(keys, 16)[:1] in (b"q", b"Q", b"\x1b", b"\x03"):
                     break
             else:
@@ -1320,7 +1384,7 @@ def main(argv):
             "addrs": cmd_addrs, "beacon-setup": cmd_beacon_setup, "beacon": cmd_beacon, "beacon-remove": cmd_beacon_remove,
             "top": cmd_top, "same": cmd_same, "version": lambda a: print(own_hash()) or 0}
     if argv[0] not in cmds:
-        sys.stderr.write("unknown: %s\n" % argv[0])
+        sys.stderr.write(_("unknown: %s", argv[0]) + "\n")
         return 2
     return cmds[argv[0]](argv[1:])
 
