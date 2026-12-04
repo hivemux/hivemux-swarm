@@ -1,0 +1,206 @@
+#!/bin/bash
+# End-to-end tests with fake workers: two sshd on 127.0.0.1 (pc2, pc3) and, when Docker answers, a Linux
+# container with its own network (lx) for port relays. Nothing outside the temp folder changes.
+# 가짜 일꾼으로 하는 처음부터 끝까지 시험: 127.0.0.1 의 sshd 둘 (pc2, pc3), Docker 가 있으면 네트워크가 따로인
+# Linux 컨테이너 (lx) 로 포트 중계까지. 임시 폴더 밖은 바꾸지 않는다.
+#   tests/run            all / 전부
+#   KEEP=1 tests/run     leave the workers and the scheduler running / 일꾼과 배정 담당을 남겨 둔다
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+S="$HERE/../bin/hivemux-swarm"
+T="${T:-$(mktemp -d /tmp/swarm-test.XXXX)}"
+export HIVEMUX_SWARM_HOME="$T/home"
+pass=0; fail=0
+ok() { echo "  ok    $1"; pass=$((pass+1)); }
+no() { echo "  FAIL  $1"; fail=$((fail+1)); }
+check() { if eval "$2"; then ok "$1"; else no "$1"; fi; }
+SSH_OPTS=(--ssh-opt StrictHostKeyChecking=no --ssh-opt UserKnownHostsFile=/dev/null)
+
+cleanup() {
+  [ -n "${KEEP:-}" ] && { echo "kept: $T (HIVEMUX_SWARM_HOME=$HIVEMUX_SWARM_HOME)"; return; }
+  "$S" daemon stop >/dev/null 2>&1
+  "$HERE/fake-workers" down "$T"
+  docker rm -f swarm-test-lx >/dev/null 2>&1
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
+echo "== setup ($T)"
+"$HERE/fake-workers" up "$T" 2 >/dev/null
+# beacon files under $T instead of ~/.config and no login item; its own beacon port
+# 알림 파일은 ~/.config 대신 $T 아래, 로그인 항목 없음, 알림 포트도 따로
+export HIVEMUX_SWARM_TEST_BEACON_DIR="$T/beacon"
+mkdir -p "$T/home/config" && printf '[master]\nbeacon_port = 47399\n' > "$T/home/config/config.toml"
+for i in 2 3; do
+  "$S" add 127.0.0.1 --name pc$i --port 230$((i-1)) --identity "$T/client_key" --root "$T/pc$i" "${SSH_OPTS[@]}" >/dev/null
+done
+LX=""
+if docker info >/dev/null 2>&1; then
+  mkdir -p "$T/lx" && cp "$T/client_key.pub" "$T/lx/authorized_keys"
+  cat > "$T/lx/Dockerfile" <<'EOF'
+FROM python:3.12-slim
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends openssh-server rsync lsof procps >/dev/null && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd /root/.ssh
+COPY authorized_keys /root/.ssh/authorized_keys
+RUN chmod 600 /root/.ssh/authorized_keys && ssh-keygen -A && printf 'PermitRootLogin prohibit-password\nMaxSessions 10\n' >> /etc/ssh/sshd_config
+CMD ["/usr/sbin/sshd","-D","-e"]
+EOF
+  docker build -q -t swarm-test-lx "$T/lx" >/dev/null && docker rm -f swarm-test-lx >/dev/null 2>&1
+  if docker run -d --name swarm-test-lx -p 127.0.0.1:2399:22 swarm-test-lx >/dev/null; then
+    sleep 2
+    "$S" add root@127.0.0.1 --name lx --port 2399 --identity "$T/client_key" --root /copies "${SSH_OPTS[@]}" >/dev/null && LX=1
+  fi
+fi
+check "workers added" "[ \$(grep -c '^\[\[worker' $T/home/config/config.toml) -ge 2 ]"
+
+P="$T/proj"; mkdir -p "$P/src" && cd "$P" && git init -q
+echo '{"name":"proj","version":"1.0.0","scripts":{"test":"node src/test.js","build":"node src/build.js"}}' > package.json
+cat > src/test.js <<'EOF'
+console.log('test in', process.cwd(), 'threads', process.env.VITEST_MAX_THREADS);
+if (process.env.FAIL) process.exit(3);
+if (process.env.SLOW) { const end = Date.now() + Number(process.env.SLOW) * 1000; while (Date.now() < end) {} }
+EOF
+echo "require('fs').mkdirSync('coverage',{recursive:true});require('fs').writeFileSync('coverage/r.txt','ok')" > src/build.js
+echo 'node_modules' > .gitignore; echo 'S=1' > .env
+printf '[results]\npaths = ["coverage"]\n' > .hivemux-swarm.toml
+npm install --package-lock-only -s >/dev/null 2>&1
+"$S" daemon start >/dev/null; sleep 5
+"$S" run -c 'npm test' >/dev/null 2>&1; sleep 3   # starts the copies / 사본을 시작한다
+
+echo "== run"
+out=$("$S" run --on pc2 -c 'npm test' 2>&1); rc=$?
+check "runs on a worker, exit 0" "[ $rc = 0 ]"
+check "worker paths shown as master paths" "echo \"\$out\" | grep -q \"test in $(cd $P && pwd -P)\""
+"$S" run --on pc3 -c 'FAIL=1 npm test' >/dev/null 2>&1; rc=$?
+check "exit code comes back (3)" "[ $rc = 3 ]"
+rm -rf coverage; "$S" run --on pc2 -c 'npm run build' >/dev/null 2>&1
+check "[results] paths come back" "[ -f coverage/r.txt ]"
+check ".env reached the worker" "[ -f $T/pc2$(pwd -P)/.env ]"
+echo 'x' > src/gone.txt; "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1; rm src/gone.txt
+"$S" run --on pc2 -c 'npm test' >/dev/null 2>&1
+check "deleted files go from the copy" "[ ! -e $T/pc2$(pwd -P)/src/gone.txt ]"
+"$S" run --on pc2 -c 'npm test' >/dev/null 2>&1
+check "nothing changed: rsync is skipped" "tail -3 $T/home/data/swarmd.log | grep -q 'unchanged'"
+echo "console.log('edited on the worker')" > "$T/pc2$(pwd -P)/src/test.js"
+out=$("$S" run --on pc2 -c 'npm test' 2>&1)
+check "a file changed on the worker is put back" "echo \"\$out\" | grep -q 'test in' && ! echo \"\$out\" | grep -q 'edited on the worker'"
+mkdir -p .hivemux/work && echo x > .hivemux/work/profile.txt
+"$S" run --on pc2 -c 'npm test' >/dev/null 2>&1
+check "hivemux's own work folder is not sent" "[ ! -e $T/pc2$(pwd -P)/.hivemux/work/profile.txt ]"
+rm -rf .hivemux
+
+echo "== the worker has its own files at the same path"
+O="$T/own"; mkdir -p "$O" && cd "$O" && git init -q && echo 'echo own-ok' > run.sh && touch .hivemux-swarm.toml
+mkdir -p "$T/pc3$(pwd -P)" && echo "mine" > "$T/pc3$(pwd -P)/notes.txt"
+for i in 1 2 3 4 5 6 7 8 9 10; do out=$("$S" run --on pc3 -c 'sh run.sh' 2>&1) && break; sleep 1; done
+check "runs anyway, from a copy elsewhere" "echo \"\$out\" | grep -q own-ok"
+check "the worker's own folder is untouched" "[ \"\$(ls $T/pc3$(pwd -P))\" = notes.txt ]"
+rm -rf "$HOME/hivemux-swarm.noindex$(pwd -P)"; find "$HOME/hivemux-swarm.noindex" -type d -empty -delete 2>/dev/null
+cd "$P"
+
+echo "== load: 30 jobs at once"
+for i in $(seq 1 30); do ( "$S" run -c 'SLOW=2 npm test' >"$T/o.$i" 2>&1; echo $? >"$T/r.$i" ) & done; wait
+check "30 of 30 succeed" "[ \$(cat $T/r.* | grep -c '^0$') = 30 ]"
+check "spread over 3 computers" "[ \$(grep ' place ' $T/home/data/swarmd.log | tail -30 | awk '{print \$6}' | sort -u | wc -l) -ge 2 ]"
+rm -f "$T"/o.* "$T"/r.*
+
+echo "== a worker dies mid-run"
+for i in $(seq 1 9); do ( HIVEMUX_SWARM_VERBOSE=1 "$S" run -c 'SLOW=5 npm test' >"$T/o.$i" 2>&1; echo $? >"$T/r.$i" ) & done
+sleep 2.5; pp=$(cat "$T/sshd_1.pid"); pkill -P "$pp"; kill "$pp"; wait
+check "every job still succeeds" "[ \$(cat $T/r.* | grep -c '^0$') = 9 ]"
+check "jobs on the lost worker ran again" "grep -q 'running it again elsewhere' $T/o.* || ! grep -q 'on pc2' $T/o.*"
+check "no orphaned processes" "! pgrep -f 'node src/test.js' >/dev/null"
+/usr/sbin/sshd -f "$T/sshd_1.conf" -E "$T/sshd_1.log"
+rm -f "$T"/o.* "$T"/r.*
+
+echo "== cancel"
+"$S" run --on pc3 -c 'SLOW=30 npm test' >/dev/null 2>&1 & c=$!; sleep 3; kill -TERM $c; wait $c; sleep 2
+check "cancelled job leaves nothing behind" "! pgrep -f 'node src/test.js' >/dev/null"
+
+echo "== scheduler trouble"
+pid=$("$S" status --json | python3 -c "import json,sys;print(json.load(sys.stdin)['pid'])")
+kill -STOP "$pid"; t0=$(date +%s)
+out=$("$S" run -c 'echo here' 2>&1); rc=$?
+kill -CONT "$pid"
+check "stuck scheduler: runs here instead" "[ $rc = 0 ] && echo \"\$out\" | grep -q 'running here'"
+check "  ...within 2 s" "[ \$(( \$(date +%s) - t0 )) -le 2 ]"
+
+echo "== hook"
+FH="$T/fakehome"; mkdir -p "$FH/.claude"
+echo '{"permissions":{"allow":["Bash(npm test:*)"]}}' > "$FH/.claude/settings.json"
+h() { printf '%s' "$1" | HOME="$FH" "$S" hook; }
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
+check "hook rewrites a test, allow when the rule allowed it" "echo \"\$out\" | grep -q 'run -c' && echo \"\$out\" | grep -q '\"allow\"'"
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm run build\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
+check "hook rewrites a build, no allow without a rule" "echo \"\$out\" | grep -q 'run -c' && ! echo \"\$out\" | grep -q '\"allow\"'"
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"cwd\":\"$P\"}")
+check "hook leaves other commands alone" "[ -z \"\$out\" ]"
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"/\"}")
+check "hook leaves projects that are not on alone" "[ -z \"\$out\" ]"
+
+if [ -n "$LX" ]; then
+  echo "== dev server on a Linux worker, port relayed"
+  W="$T/web"; mkdir -p "$W" && cd "$W" && git init -q && echo '<h1>from lx</h1>' > index.html && touch .hivemux-swarm.toml
+  "$S" run --on lx --kind long -c 'python3 -m http.server 8767' >"$T/long" 2>&1 & lp=$!
+  for i in $(seq 1 20); do curl -s -m 1 http://127.0.0.1:8767/ | grep -q 'from lx' && break; sleep 1; done
+  check "localhost:8767 here reaches the worker's server" "curl -s -m 3 http://127.0.0.1:8767/ | grep -q 'from lx'"
+  check "the listener is the scheduler, not ssh" "lsof -nP -iTCP:8767 -sTCP:LISTEN | tail -1 | grep -qi python"
+  kill -INT $lp; wait $lp 2>/dev/null; sleep 1
+  check "port closes with the job" "! curl -s -m 2 http://127.0.0.1:8767/ >/dev/null"
+  python3 -m http.server 8768 --bind 127.0.0.1 >/dev/null 2>&1 & hp=$!; disown $hp; sleep 1
+  "$S" run --on lx --kind long -c 'python3 -m http.server 8768' >"$T/long" 2>&1; rc=$?
+  kill $hp
+  check "a port in use here stops the job (exit 1)" "[ $rc = 1 ] && grep -q 'already in use' $T/long"
+fi
+
+if docker info >/dev/null 2>&1; then
+  echo "== Docker on a worker's engine"
+  cd "$P"
+  out=$("$S" run --on pc2 -c 'docker run --rm hello-world' 2>&1)
+  check "docker run goes to the worker's engine" "echo \"\$out\" | grep -q 'Hello from Docker' && echo \"\$out\" | grep -q 'Docker on pc2'"
+fi
+
+echo "== a worker that moves"
+AG="$T/beacon/pc2/agent.py"
+check "host key filed under the worker's name" "grep -q '^swarm-pc2 ' $T/home/data/known_hosts"
+check "the worker got the master's address" "grep -q '127.0.0.1:47399' $T/beacon/pc2/beacon.json"
+check "its beacon reaches the master" "python3 $AG beacon --dir $T/beacon/pc2 | grep -q sent"
+# pc2 moves: its address in the config goes stale / pc2 가 옮겨 간다: 설정의 주소가 낡는다
+"$S" daemon stop >/dev/null
+python3 - "$T/home/config/config.toml" <<'PY'
+import sys
+p = sys.argv[1]; out, blk = [], []
+for l in open(p).read().split("\n\n"):
+    out.append(l.replace('host = "127.0.0.1"', 'host = "127.0.0.9"') if 'name = "pc2"' in l else l)
+open(p, "w").write("\n\n".join(out))
+PY
+grep -q '"127.0.0.9"' "$T/home/config/config.toml" || no "test setup: could not move pc2"
+"$S" status >/dev/null 2>&1
+for i in $(seq 1 20); do nc -z 127.0.0.1 47399 2>/dev/null && break; sleep 0.3; done
+tok=$(python3 -c "import json;print(json.load(open('$T/home/data/workers/pc2.json'))['token'])")
+curl -fsS -m 3 -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "{\"token\":\"$tok\",\"addrs\":{\"name\":\"\",\"lan\":[\"127.0.0.1\"],\"ts\":[]}}" http://127.0.0.1:47399/beacon
+for i in $(seq 1 30); do grep -q 'pc2 moved' "$T/home/data/swarmd.log" && break; sleep 0.5; done
+check "the master hears the beacon" "grep -q 'pc2 beacon: now at' $T/home/data/swarmd.log"
+check "the master finds it at its new address" "grep -q 'pc2 moved: 127.0.0.9 -> 127.0.0.1' $T/home/data/swarmd.log"
+check "  ...and writes it down" "! grep -q '127.0.0.9' $T/home/config/config.toml"
+cd "$P"; "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1; rc=$?
+check "  ...and runs there" "[ $rc = 0 ]"
+code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{"token":"wrong","addrs":{}}' http://127.0.0.1:47399/beacon)
+check "a beacon with a wrong token is refused" "[ $code = 403 ]"
+# another machine at pc3's address: a different host key / pc3 주소에 다른 기계: 호스트 키가 다르다
+"$S" daemon stop >/dev/null
+cp "$T/home/data/known_hosts" "$T/known.bak"
+python3 - "$T/home/data/known_hosts" <<'PY'
+import sys
+p = sys.argv[1]; lines = open(p).read().splitlines()
+other = "AAAAC3NzaC1lZDI1NTE5AAAAIEp/vkm5Qr4oYn+xyIfhj7MkhpS0aORQHaKhIXj6AgoL"
+open(p, "w").write("\n".join(l.rsplit(" ", 1)[0] + " " + other if l.startswith("swarm-pc3 ") else l for l in lines) + "\n")
+PY
+"$S" status >/dev/null 2>&1; sleep 4
+pc3=$("$S" status --json | python3 -c "import json,sys;n=[x for x in json.load(sys.stdin)['nodes'] if x['name']=='pc3'][0];print(n['connected'], n['problem'])")
+check "a machine without its host key is refused" "echo \"\$pc3\" | grep -q '^False.*host key'"
+"$S" daemon stop >/dev/null; cp "$T/known.bak" "$T/home/data/known_hosts"; "$S" status >/dev/null 2>&1
+
+echo
+echo "$pass passed, $fail failed"
+[ "$fail" = 0 ]

@@ -1,0 +1,37 @@
+#!/bin/bash
+# Fake workers for tests: sshd processes on 127.0.0.1 with their own keys, no change to ~/.ssh.
+# 시험용 가짜 일꾼: 127.0.0.1 의 sshd 들. 자기 키를 쓰고 ~/.ssh 는 건드리지 않는다.
+#   tests/fake-workers up DIR N     start N (ports 2301..), write DIR/workers.txt
+#   tests/fake-workers down DIR     stop them
+set -euo pipefail
+cmd="$1"; dir="$2"; n="${3:-2}"
+case "$cmd" in
+  up)
+    mkdir -p "$dir"
+    [ -f "$dir/client_key" ] || ssh-keygen -q -t ed25519 -N '' -f "$dir/client_key"
+    [ -f "$dir/host_key" ] || ssh-keygen -q -t ed25519 -N '' -f "$dir/host_key"
+    cp "$dir/client_key.pub" "$dir/authorized_keys"; chmod 600 "$dir/authorized_keys"
+    : > "$dir/workers.txt"
+    for i in $(seq 1 "$n"); do
+      port=$((2300 + i))
+      cat > "$dir/sshd_$i.conf" <<C
+Port $port
+ListenAddress 127.0.0.1
+HostKey $dir/host_key
+AuthorizedKeysFile $dir/authorized_keys
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+StrictModes no
+PidFile $dir/sshd_$i.pid
+MaxSessions 10
+MaxStartups 30:30:100
+C
+      /usr/sbin/sshd -f "$dir/sshd_$i.conf" -E "$dir/sshd_$i.log"
+      echo "pc$((i+1)) $port" >> "$dir/workers.txt"
+    done
+    sleep 0.5
+    cat "$dir/workers.txt" ;;
+  down)
+    for p in "$dir"/sshd_*.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null || true; rm -f "$p"; done ;;
+esac

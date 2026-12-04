@@ -1,0 +1,1544 @@
+#!/usr/bin/env python3
+"""hivemux-swarmd: the scheduler on the master. One process, asyncio; `hivemux swarm` starts it when needed.
+hivemux-swarmd: 마스터의 배정 담당. 프로세스 하나 (asyncio). `hivemux swarm` 이 필요할 때 띄운다.
+
+What it keeps / 하는 일
+  - per worker: a pool of ssh connections (ControlMaster), the agent's measurements every 2 s, its tools,
+    copies of projects (rsync, then incremental before each run), dependency installs, a tool install queue
+    일꾼마다: ssh 연결 풀, 2초마다 측정값, 도구, 프로젝트 사본 (rsync, 실행 전 바뀐 것만), 의존성 설치, 도구 설치 줄
+  - placement: the least loaded computer that fits a job's estimate (p90 of its history), reserved at once,
+    a queue with projects taking turns, the master after queue_wait_s
+    배정: 작업 예상치 (기록의 90번째 백분위) 가 들어가는 가장 한가한 컴퓨터. 고르는 즉시 잡아 두고, 줄은 프로젝트마다
+    번갈아, queue_wait_s 가 지나면 마스터
+  - ports: a long-running job's ports and a worker's Docker ports open on the master's localhost (this process
+    listens, so hivemux's port finder sees an ordinary dev server); [ports] needs reach the master from workers
+    포트: 오래 도는 작업과 일꾼 Docker 의 포트를 마스터 localhost 에 연다 (이 프로세스가 들으므로 hivemux 포트 찾기가
+    평범한 개발 서버로 본다). [ports] needs 는 일꾼에서 마스터로 거꾸로 잇는다
+Workers never talk to each other, and every call to one has a time limit: one worker failing or slow holds up
+nothing else. 일꾼끼리는 연결이 없고, 일꾼마다 호출에 시간 제한이 있다: 하나가 죽거나 느려도 다른 것은 기다리지 않는다.
+"""
+import asyncio, fcntl, hmac, json, os, re, secrets, shlex, signal, socket, sqlite3, sys, tempfile, time, traceback
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import swarm_common as C  # noqa: E402
+
+ALL_TOOLS = sorted(set(C.TOOL_OF.values()))
+EST_DEFAULT = {"cpu": 2.0, "mem": 2.0, "disk": 1.0}
+CONTROL_SESSIONS = 3          # sessions kept free on connection 0 for watch, sync, installs / 연결 0 에 남겨 둘 세션
+
+
+def log(*a):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(x) for x in a)
+    try:
+        if os.path.exists(C.LOG) and os.path.getsize(C.LOG) > 2_000_000:
+            os.replace(C.LOG, C.LOG + ".1")
+        with open(C.LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    if os.environ.get("HIVEMUX_SWARM_DEBUG"):
+        print(line, file=sys.stderr, flush=True)
+
+
+async def run(argv, stdin=None, timeout=60, env=None):
+    """(exit code, stdout, stderr) of a command, never longer than timeout. / 시간 제한이 있는 명령 실행"""
+    try:
+        p = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE if stdin is not None else
+                                                 asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.PIPE, env=env)
+    except OSError as e:
+        return 127, b"", str(e).encode()
+    try:
+        out, err = await asyncio.wait_for(p.communicate(stdin), timeout)
+    except asyncio.TimeoutError:
+        try:
+            p.kill()
+        except ProcessLookupError:
+            pass
+        await p.wait()
+        return 124, b"", b"timed out"
+    return p.returncode, out, err
+
+
+def port_free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+# ====================================================================== history / 실행 기록
+class History:
+    def __init__(self):
+        self.db = sqlite3.connect(C.HISTORY)
+        self.db.execute("create table if not exists runs (project text, key text, node text, secs real, cpu real,"
+                        " rss real, disk real, exit int, t real)")
+        self.db.execute("create index if not exists runs_pk on runs (project, key, t)")
+        self.db.commit()
+
+    def add(self, project, key, node, r):
+        self.db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)",
+                        (project, key, node, r.get("secs", 0), r.get("cpu", 0), r.get("rss", 0), r.get("disk", 0),
+                         r.get("exit", 0), time.time()))
+        self.db.commit()
+
+    def estimate(self, project, key):
+        rows = self.db.execute("select cpu, rss, disk, secs from runs where project=? and key=? order by t desc "
+                               "limit 20", (project, key)).fetchall()
+        if not rows:
+            return dict(EST_DEFAULT, known=False)
+
+        def p90(xs):
+            xs = sorted(xs)
+            return xs[min(len(xs) - 1, int(round(0.9 * (len(xs) - 1))))]
+        return {"cpu": max(0.5, p90([r[0] for r in rows])), "mem": max(0.2, p90([r[1] for r in rows]) * 1.2),
+                "disk": max(0.1, p90([r[2] for r in rows])), "secs": p90([r[3] for r in rows]), "known": True}
+
+
+# ====================================================================== nodes / 컴퓨터
+class Res:
+    def __init__(self, job, cpu, mem, disk, conn=None):
+        self.job, self.cpu, self.mem, self.disk, self.conn, self.t = job, cpu, mem, disk, conn, time.time()
+
+
+class Node:
+    master = False
+
+    def __init__(self, name):
+        self.name = name
+        self.m = {}                  # last measurements / 마지막 측정값
+        self.connected = False
+        self.reserved = {}           # job id -> Res
+        self.tools = {}
+        self.last_project = {}       # project root -> last time a job ran here / 프로젝트를 마지막으로 돌린 때
+        self.docker_projects = {}    # project root -> time its Docker job ran here / Docker 작업을 돌린 때
+        self.problem = ""
+        self.docker_ok = None
+
+    def fresh(self, stale):
+        return self.connected and self.m and time.time() - self.m.get("t", 0) < stale
+
+    def caps(self, cfg):
+        cores, mem = self.m.get("cores", 1), self.m.get("mem_total", 1)
+        if self.master:
+            cores -= cfg["master"]["reserve_cores"]
+            mem -= cfg["master"]["reserve_mem_gb"]
+        return max(cores, 0.5), max(mem, 0.5)
+
+    def used(self):
+        now = time.time()
+        rcpu = sum(r.cpu for r in self.reserved.values())
+        # memory a job reserved shows in the measurements after a while; until then count the reservation
+        # 작업이 잡은 메모리는 조금 지나야 측정값에 나온다. 그때까지는 잡아 둔 값을 더한다
+        young = sum(r.mem for r in self.reserved.values() if now - r.t < 10)
+        busy = self.m.get("cpu_busy")
+        cpu = max(self.m.get("load1", 0) if busy is None else busy, rcpu)
+        mem = self.m.get("mem_total", 0) - self.m.get("mem_free", 0) + young
+        return cpu, mem, sum(r.disk for r in self.reserved.values())
+
+    def state(self, cfg):
+        cpu, mem, _ = self.used() if self.m else (0, 0, 0)
+        cc, mc = self.caps(cfg) if self.m else (0, 0)
+        return {"name": self.name, "master": self.master, "connected": self.connected, "m": self.m,
+                "cpu_used": round(cpu, 2), "mem_used": round(mem, 2), "cpu_cap": cc, "mem_cap": round(mc, 2),
+                "jobs": [{"id": r.job, "cpu": r.cpu, "mem": r.mem, "since": round(time.time() - r.t)}
+                         for r in self.reserved.values()],
+                "problem": self.problem}
+
+
+class Master(Node):
+    master = True
+
+    def __init__(self, d):
+        super().__init__("master")
+        self.d = d
+        self.connected = True
+
+    async def watch(self):
+        while True:
+            try:
+                p = await asyncio.create_subprocess_exec("/usr/bin/env", "python3", C.AGENT, "watch",
+                                                         stdin=asyncio.subprocess.PIPE,
+                                                         stdout=asyncio.subprocess.PIPE)
+                while True:
+                    line = await p.stdout.readline()
+                    if not line:
+                        break
+                    try:
+                        self.m = json.loads(line)
+                        self.d.kick()
+                    except ValueError:
+                        pass
+            except Exception as e:
+                log("master watch:", e)
+            await asyncio.sleep(2)
+
+
+class Conn:
+    def __init__(self, path, proc):
+        self.path, self.proc, self.sessions = path, proc, 0
+
+    def alive(self):
+        return self.proc.returncode is None
+
+
+class Worker(Node):
+    def __init__(self, d, w):
+        super().__init__(w["name"])
+        self.d, self.w = d, w
+        self.conns = []
+        self.home = ""
+        self.ready = {}              # project root -> "ready" | "preparing" | "failed: why" | "occupied"
+        self.ready_t = {}
+        self.deps = {}               # project root -> {lock: hash} installed / 설치한 잠금 파일 해시
+        self.syncing = {}            # project root -> (start time, future) / 진행 중인 sync
+        self.installing = {}         # spec -> "queued" | "installing" | "failed: why" | "done"
+        self.install_q = asyncio.Queue()
+        self.open_lock = asyncio.Lock()
+        self.forwards = set()        # ("R", port) / ("L", local, remote)
+        self.docker_sock = None
+        self.docker_owned = set()    # container ids swarm jobs made / swarm 작업이 만든 컨테이너
+        self.docker_windows = []     # [start, end or None] of Docker jobs / Docker 작업이 돈 구간
+        self.relays = {}             # port -> Relay
+        self.task = None
+        self.state_file = os.path.join(C.WORKERS, self.name + ".json")
+        st = C.read_json(self.state_file, {}) or {}
+        self.used_roots = st.get("used_roots", {})
+        # projects whose same path on the worker holds the worker's own files: their copy goes under
+        # ~/hivemux-swarm.noindex instead (when root is set) / 일꾼의 같은 경로에 일꾼 자신의 파일이 있는 프로젝트:
+        # 사본은 ~/hivemux-swarm.noindex 아래로 (root 를 정했을 때)
+        self.moved = st.get("moved", {})
+        self.layout = st.get("layout", 1)   # 2: copies under .noindex / 2: 사본은 .noindex 아래
+        self.limit = st.get("sessions_per_conn")
+        self.token = st.get("token") or secrets.token_urlsafe(16)  # the worker's beacon proves itself with it
+        self.addrs = st.get("addrs") or {}   # where the worker says it can be reached / 일꾼이 알려 준 주소들
+        self.wake = asyncio.Event()          # a beacon came: try again now / 알림이 왔다: 지금 다시 시도
+        self.scan_t = 0
+        self.beacon = ""
+
+    def save(self):
+        C.write_json(self.state_file, {"host": self.w["host"], "tools": self.tools, "used_roots": self.used_roots,
+                                       "moved": self.moved, "layout": self.layout,
+                                       "deps": self.deps, "home": self.home, "sessions_per_conn": self.limit,
+                                       "token": self.token, "addrs": self.addrs})
+
+    # ---------------------------------------------------------- connections / 연결
+    def ctl(self, n):
+        return os.path.join(C.CM, "%s-%d" % (self.name, n))
+
+    async def open_conn(self):
+        async with self.open_lock:
+            used = {c.path for c in self.conns if c.alive()}
+            n = next(i for i in range(64) if self.ctl(i) not in used)
+            path = self.ctl(n)
+            if os.path.exists(path):
+                # a connection left by an earlier scheduler that did not stop cleanly / 앞선 배정 담당이 남긴 연결
+                await run(C.ssh_base(self.w) + ["-S", path, "-O", "exit", self.w["host"]], timeout=5)
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            argv = C.ssh_base(self.w) + ["-M", "-N", "-S", path, "-o", "ControlPersist=no", self.w["host"]]
+            proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
+                                                        stdout=asyncio.subprocess.DEVNULL,
+                                                        stderr=asyncio.subprocess.PIPE)
+            for _ in range(100):
+                if proc.returncode is not None:
+                    err = (await proc.stderr.read()).decode(errors="replace").strip()
+                    if "Host key verification failed" in err:
+                        err = ("its host key is not the one on file: another machine at %s? (if it was reinstalled: "
+                               "hivemux swarm remove %s, then add it again)" % (self.w["host"], self.name))
+                    raise ConnectionError(err or "ssh exited %s" % proc.returncode)
+                if os.path.exists(path):
+                    rc, _, _ = await run(C.ssh_base(self.w) + ["-S", path, "-O", "check", self.w["host"]], timeout=5)
+                    if rc == 0:
+                        c = Conn(path, proc)
+                        self.conns.append(c)
+                        log(self.name, "connection", n, "open")
+                        return c
+                await asyncio.sleep(0.1)
+            proc.kill()
+            raise ConnectionError("connection did not come up in 10 s")
+
+    def close_conns(self):
+        for c in self.conns:
+            if c.alive():
+                try:
+                    c.proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                os.unlink(c.path)
+            except FileNotFoundError:
+                pass
+        self.conns = []
+        self.forwards = set()
+        self.docker_sock = None
+
+    def per_conn(self):
+        return min(self.d.cfg["limits"]["sessions_per_conn"], self.limit or 99)
+
+    def slot(self):
+        """A connection with room for one more job session, or None. / 작업 세션 하나 더 들어갈 연결"""
+        for i, c in enumerate(self.conns):
+            room = self.per_conn() - (CONTROL_SESSIONS if i == 0 else 0)
+            if c.alive() and c.sessions < room:
+                return c
+        return None
+
+    async def grow(self):
+        """Open one more connection when all are full, one at a time. / 모두 차면 연결 하나 더 (하나씩)."""
+        if self.slot() or len([c for c in self.conns if c.alive()]) >= self.d.cfg["limits"]["max_conns"]:
+            return
+        if self.open_lock.locked():
+            return
+        try:
+            await self.open_conn()
+            self.d.kick()
+        except Exception as e:
+            log(self.name, "grow failed:", e)
+
+    def ssh(self, conn=None):
+        return C.ssh_on(self.w, (conn or self.conns[0]).path) + [self.w["host"]]
+
+    async def agent(self, *args, stdin=None, timeout=60, conn=None):
+        """Run the agent on the worker: (exit, parsed last JSON line or {}, stderr text) / 일꾼에서 에이전트 실행"""
+        if not self.conns or not self.conns[0].alive():
+            return 255, {}, "not connected"
+        rc, out, err = await run(self.ssh(conn) + ["python3", C.agent_remote(self.w)] + [str(a) for a in args],
+                                 stdin=stdin, timeout=timeout)
+        data = {}
+        for line in reversed(out.decode(errors="replace").splitlines()):
+            try:
+                data = json.loads(line)
+                break
+            except ValueError:
+                continue
+        return rc, data, err.decode(errors="replace")
+
+    async def push_agent(self):
+        remote = C.agent_remote(self.w)
+        with open(C.AGENT, "rb") as f:
+            body = f.read()
+        script = ("mkdir -p ~/.cache/hivemux-swarm && if [ -f {r} ]; then cat >/dev/null; else cat > {r}.tmp && "
+                  "mv {r}.tmp {r}; fi; python3 -c 1 >/dev/null 2>&1 || {{ echo no-python3 >&2; exit 9; }}"
+                  ).format(r=remote)
+        rc, _, err = await run(self.ssh() + [script], stdin=body, timeout=30)
+        if rc == 9:
+            raise ConnectionError("python3 is missing on %s (install the Xcode command line tools there: "
+                                  "xcode-select --install)" % self.name)
+        if rc != 0:
+            raise ConnectionError("could not send the agent: %s" % err.decode(errors="replace").strip())
+
+    async def refresh_tools(self):
+        rc, data, err = await self.agent("tools", *ALL_TOOLS, timeout=90)
+        if rc == 0 and data:
+            self.tools = data
+            self.home = data.get("_home", self.home)
+            self.save()
+        return rc == 0
+
+    # ---------------------------------------------------------- lifecycle / 생애
+    async def clear_stale(self):
+        """Connections an earlier scheduler left behind (killed before it could close them).
+        앞선 배정 담당이 닫지 못하고 남긴 연결."""
+        prefix = self.name + "-"
+        for f in os.listdir(C.CM):
+            if f.startswith(prefix) and f[len(prefix):].isdigit():
+                path = os.path.join(C.CM, f)
+                await run(C.ssh_base(self.w) + ["-S", path, "-O", "exit", self.w["host"]], timeout=5)
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+
+    async def life(self):
+        backoff = 2
+        await self.clear_stale()
+        while True:
+            watch = None
+            try:
+                self.problem = "connecting"
+                await self.open_conn()
+                await self.push_agent()
+                await self.refresh_tools()
+                watch = await asyncio.create_subprocess_exec(
+                    *(self.ssh() + ["python3", C.agent_remote(self.w), "watch"]),
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                self.connected = True
+                self.problem = ""
+                backoff = 2
+                log(self.name, "connected")
+                asyncio.ensure_future(self.after_connect())
+                while True:
+                    try:
+                        line = await asyncio.wait_for(watch.stdout.readline(), self.d.cfg["limits"]["stale_s"])
+                    except asyncio.TimeoutError:
+                        raise ConnectionError("no measurements for %ss" % self.d.cfg["limits"]["stale_s"])
+                    if not line:
+                        raise ConnectionError("watch ended")
+                    try:
+                        self.m = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not self.conns or not self.conns[0].alive():
+                        raise ConnectionError("connection 0 closed")
+                    self.conns = [c for c in self.conns if c.alive()]
+                    self.d.kick()
+            except asyncio.CancelledError:
+                self.connected = False
+                if watch and watch.returncode is None:
+                    watch.kill()
+                self.close_conns()
+                raise
+            except Exception as e:
+                self.problem = str(e)[:300]
+                if self.connected:
+                    log(self.name, "lost:", e)
+                else:
+                    log(self.name, "cannot connect:", e)
+            self.connected = False
+            self.m = {}
+            if watch and watch.returncode is None:
+                watch.kill()
+            for r in list(self.relays.values()):
+                r.close()
+            self.relays = {}
+            self.close_conns()
+            self.d.kick()
+            try:
+                found = await self.rediscover()
+            except Exception as e:
+                log(self.name, "looking for it elsewhere failed:", e)
+                found = None
+            if found:
+                self.move(found)
+                backoff = 2
+                continue
+            self.wake.clear()
+            try:
+                await asyncio.wait_for(self.wake.wait(), backoff)
+                backoff = 2
+            except asyncio.TimeoutError:
+                backoff = min(backoff * 2, 60)
+
+    async def after_connect(self):
+        # orphans from before the drop, extra connections, eager installs / 끊기기 전 고아, 연결 더 열기, 미리 설치
+        await self.agent("reap", timeout=30)
+        await self.move_copies()
+        await self.learn_addrs()
+        await self.setup_beacon()
+        if C.is_tailscale(C.addr_of(self.w["host"])):
+            asyncio.ensure_future(self.prefer_lan())
+        for _ in range(self.d.cfg["limits"]["start_conns"] - 1):
+            await self.grow()
+        if self.d.cfg["install"]["mode"] == "eager":
+            for t in ALL_TOOLS:
+                if self.d.master.tools.get(t) and not self.tools.get(t):
+                    self.request_install(t)
+        asyncio.ensure_future(self.install_loop())
+
+    async def move_copies(self):
+        """Once: copies made before they went under ~/hivemux-swarm.noindex (the same path as on the master, or
+        ~/hivemux-swarm) are removed; the next job makes a fresh one where Spotlight leaves it alone. Only folders
+        carrying swarm's copy mark are removed.
+        한 번만: ~/hivemux-swarm.noindex 아래로 가기 전에 만든 사본 (마스터와 같은 경로, 또는 ~/hivemux-swarm) 을
+        지운다. 다음 작업이 Spotlight 가 건드리지 않는 곳에 새로 만든다. swarm 사본 표시가 있는 폴더만 지운다."""
+        if self.layout >= 2:
+            return
+        old_root = (self.w.get("root") or "").rstrip("/")
+        for root in sorted(set(self.used_roots) | set(self.moved)):
+            old = self.moved.get(root) or (old_root + root)
+            if old.startswith("~"):
+                old = self.expand(old)
+            if old != self.rpath(root) and not any(j["root"] == root and j["node"] == self.name
+                                                   for j in self.d.jobs.values()):
+                rc, data, _ = await self.agent("rmcopy", "--dir", old, timeout=300)
+                log(self.name, "old copy", old, (data or {}).get("rmcopy", rc))
+                self.moved.pop(root, None)
+                self.ready.pop(root, None)
+                self.deps.pop(root, None)
+        self.layout = 2
+        self.save()
+
+    # ---------------------------------------------------------- finding a worker that moved / 옮긴 일꾼 찾기
+    async def learn_addrs(self):
+        rc, data, _ = await self.agent("addrs", timeout=15)
+        if rc == 0 and data and data != self.addrs:
+            self.addrs = data
+            self.save()
+
+    async def setup_beacon(self):
+        """Tell the worker where the master is now, and keep its beacon running. Run on every connect and
+        whenever the master's addresses change. / 마스터의 지금 주소를 일꾼에 알리고 알림 항목을 유지한다."""
+        urls = self.d.beacon_urls()
+        if not urls or self.w.get("beacon") is False:
+            return
+        args = ["beacon-setup"]
+        test_dir = os.environ.get("HIVEMUX_SWARM_TEST_BEACON_DIR")
+        if test_dir:
+            args += ["--dir", os.path.join(test_dir, self.name), "--no-launchd"]
+        rc, data, err = await self.agent(*args, stdin=json.dumps({"token": self.token, "urls": urls,
+                                                                     "master": self.d.my.get("name", "")}).encode(),
+                                         timeout=30)
+        self.beacon = data.get("beacon") or ("failed: " + err.strip()[-200:])
+        if rc != 0 or self.beacon.startswith("failed"):
+            log(self.name, "beacon:", self.beacon)
+
+    def identity_known(self):
+        """Its host key is on file under its name, so another machine at an address is refused.
+        이름으로 호스트 키가 적혀 있다: 그 주소의 다른 기계는 거절된다."""
+        try:
+            with open(C.KNOWN) as f:
+                return any(line.split(" ", 1)[0] == C.host_alias(self.name) for line in f)
+        except OSError:
+            return False
+
+    def candidates(self):
+        """Addresses to try besides the current one: LAN first, Tailscale last. / 지금 주소 말고 시도할 곳"""
+        cur = C.addr_of(self.w["host"])
+        mine = self.d.my_flat()
+        lan, ts = [], []
+        for a in [self.addrs.get("name")] + list(self.addrs.get("lan") or []) + list(self.addrs.get("ts") or []):
+            if a and a != cur and a not in mine and a not in lan and a not in ts:
+                (ts if C.is_tailscale(a) else lan).append(a)
+        return lan, ts
+
+    async def probe(self, addr):
+        w = dict(self.w, host=C.user_of(self.w["host"]) + addr)
+        rc, out, _ = await run(C.ssh_base(w) + [w["host"], "echo ok"], timeout=10)
+        return rc == 0 and b"ok" in out
+
+    async def scan(self):
+        """Hosts on the worker's last LAN /24s that answer on its ssh port / 마지막 LAN 대역에서 ssh 포트가 열린 곳"""
+        port = int(self.w.get("port") or 22)
+        nets = []
+        for ip in [C.addr_of(self.w["host"])] + list(self.addrs.get("lan") or []):
+            if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip) and not C.is_tailscale(ip):
+                net = ip.rsplit(".", 1)[0]
+                if net not in nets:
+                    nets.append(net)
+        mine = self.d.my_flat()
+
+        async def tcp(ip):
+            try:
+                _, wr = await asyncio.wait_for(asyncio.open_connection(ip, port), 1.5)
+                wr.close()
+                return ip
+            except (OSError, asyncio.TimeoutError):
+                return None
+        found = []
+        for net in nets[:2]:
+            ips = ["%s.%d" % (net, i) for i in range(1, 255)]
+            found += [ip for ip in await asyncio.gather(*(tcp(ip) for ip in ips)) if ip and ip not in mine]
+        return found
+
+    async def rediscover(self):
+        """Where the worker is now, if it moved: LAN addresses it told us, then its old LAN /24s, then
+        Tailscale. Only a machine with its host key counts. / 일꾼이 옮겼으면 지금 있는 곳: 알려 준 LAN 주소,
+        옛 LAN 대역, 마지막으로 Tailscale. 호스트 키가 같은 기계만 인정한다."""
+        if not self.identity_known():
+            return None
+        lan, ts = self.candidates()
+        for a in lan:
+            if await self.probe(a):
+                return a
+        if time.time() - self.scan_t > 120:
+            self.scan_t = time.time()
+            cur = C.addr_of(self.w["host"])
+            for a in await self.scan():
+                if a != cur and a not in lan and await self.probe(a):
+                    return a
+        for a in ts:
+            if await self.probe(a):
+                return a
+        return None
+
+    def move(self, addr):
+        new = C.user_of(self.w["host"]) + addr
+        old = self.w["host"]
+        self.w["host"] = new  # the same dict as in the daemon's config / 배정 담당 설정의 것과 같은 dict
+        cfg = C.load_config()
+        for x in cfg["worker"]:
+            if x["name"] == self.name:
+                x["host"] = new
+        C.write_config(cfg)
+        self.save()
+        log(self.name, "moved:", old, "->", new)
+
+    async def prefer_lan(self):
+        """On Tailscale: move back to the LAN when it answers there and nothing is running.
+        Tailscale 로 붙어 있으면: LAN 에서 답하고 도는 작업이 없을 때 LAN 으로 돌아간다."""
+        while self.connected and C.is_tailscale(C.addr_of(self.w["host"])):
+            await asyncio.sleep(60)
+            if self.reserved or not self.connected:
+                continue
+            for a in self.candidates()[0]:
+                if await self.probe(a):
+                    self.move(a)
+                    self.close_conns()  # life() reconnects at the new address / life() 가 새 주소로 다시 붙는다
+                    return
+
+    def hear(self, addrs):
+        """A beacon from the worker: its addresses now. / 일꾼의 알림: 지금 주소들"""
+        if addrs != self.addrs:
+            log(self.name, "beacon: now at", addrs)
+            self.addrs = addrs
+            self.save()
+        if not self.connected:
+            self.wake.set()
+
+    # ---------------------------------------------------------- tools / 도구
+    def tool_ok(self, tool):
+        """'' when the worker can run this tool like the master, else why not. / 마스터처럼 쓸 수 있으면 ''"""
+        mine = self.d.master.tools.get(tool)
+        theirs = self.tools.get(tool)
+        spec = self.d.specs.get(tool)
+        if spec and spec.startswith("mise:"):
+            st = self.installing.get(spec)
+            if st == "done" and self.tools.get("_mise"):
+                return ""
+            if st in ("queued", "installing"):
+                return "installing %s" % spec
+            if not self.tools.get("_mise") and not self.tools.get("_brew"):
+                return "no mise, and no brew to install it with"
+            return "needs %s" % spec
+        if not theirs:
+            return "no %s" % tool
+        if mine and C.major(mine.get("version")) and C.major(theirs.get("version")) and \
+                C.major(mine.get("version")) != C.major(theirs.get("version")):
+            return "%s %s here, %s on master" % (tool, theirs.get("version"), mine.get("version"))
+        return ""
+
+    def request_install(self, tool):
+        spec = self.d.specs.get(tool)
+        if not spec:
+            return False
+        if self.installing.get(spec) in ("queued", "installing", "done"):
+            return True
+        if (self.installing.get(spec) or "").startswith("failed") and \
+                time.time() - self.ready_t.get("install:" + spec, 0) < 600:
+            return False
+        self.installing[spec] = "queued"
+        self.install_q.put_nowait(spec)
+        return True
+
+    async def install_loop(self):
+        while self.connected:
+            try:
+                spec = await asyncio.wait_for(self.install_q.get(), 5)
+            except asyncio.TimeoutError:
+                continue
+            if spec.startswith("mise:") and not self.tools.get("_mise"):
+                # mise first, the way the master has it: with brew / mise 부터. 마스터처럼 brew 로
+                self.installing[spec] = "installing"
+                log(self.name, "install brew:mise (for %s)" % spec)
+                rc, _, err = await self.agent("install", "brew:mise", timeout=1800)
+                await self.refresh_tools()
+                if not self.tools.get("_mise"):
+                    self.installing[spec] = "failed: could not install mise: %s" % \
+                        ((err.strip().splitlines() or ["exit %d" % rc])[-1][:200])
+                    self.ready_t["install:" + spec] = time.time()
+                    log(self.name, "install", spec, self.installing[spec])
+                    self.d.kick()
+                    continue
+            if spec.startswith("mise:"):
+                # already there? mise where answers without installing / 이미 있나
+                plugin_ver = spec[5:]
+                # one argument: ssh hands it to the worker's shell as it is / 인자 하나: ssh 가 일꾼 셸에 그대로 넘긴다
+                rc, _, _ = await run(self.ssh() + [
+                    "PATH=$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:$PATH; "
+                    "command -v mise >/dev/null && mise where %s" % shlex.quote(plugin_ver)], timeout=30)
+                if rc == 0:
+                    self.installing[spec] = "done"
+                    self.d.kick()
+                    continue
+            self.installing[spec] = "installing"
+            log(self.name, "install", spec)
+            rc, _, err = await self.agent("install", spec, timeout=1800)
+            self.installing[spec] = "done" if rc == 0 else "failed: %s" % (err.strip().splitlines() or ["exit %d" % rc])[-1][:200]
+            self.ready_t["install:" + spec] = time.time()
+            log(self.name, "install", spec, self.installing[spec])
+            await self.refresh_tools()
+            self.d.kick()
+
+    # ---------------------------------------------------------- copies / 사본
+    def rpath(self, path):
+        for proj, alt in self.moved.items():
+            if path == proj or path.startswith(proj.rstrip("/") + "/"):
+                return self.expand(alt) + path[len(proj):]
+        return self.expand(C.copy_root(self.w)) + path
+
+    def expand(self, p):
+        return (self.home or "~") + p[1:] if p.startswith("~") else p
+
+    async def sync(self, root, settings):
+        """Make the worker's copy match: the file list from git (or a walk), rsync over the pooled connection,
+        then the agent deletes what the last list had and this one does not. Concurrent calls share one run.
+        일꾼 사본을 맞춘다: git 의 파일 목록 (또는 폴더 훑기), 풀 연결로 rsync, 그다음 에이전트가 지난 목록에만 있던
+        파일을 지운다. 동시에 부르면 하나를 함께 쓴다."""
+        asked = time.time()
+        cur = self.syncing.get(root)
+        if cur and cur[0] >= asked - 0.05:
+            return await asyncio.shield(cur[1])
+        if cur:
+            try:
+                await asyncio.shield(cur[1])
+            except Exception:
+                pass
+            cur = self.syncing.get(root)
+            if cur and cur[0] >= asked:
+                return await asyncio.shield(cur[1])
+        fut = asyncio.ensure_future(self._sync(root, settings))
+        self.syncing[root] = (time.time(), fut)
+        return await asyncio.shield(fut)
+
+    async def _sync(self, root, settings):
+        t0 = time.time()
+        send_env = (settings.get("files", {}) or {}).get("env", True)
+        files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env)
+        dest = self.rpath(root)
+        rsh = " ".join(C.ssh_on(self.w, self.conns[0].path))
+        base = ["rsync", "-a", "--delete" if files is None else "-a", "-e", rsh]
+        if files is None:
+            argv = base + ["--exclude=" + x for x in C.NEVER_SEND] + ["--exclude=.hivemux-swarm-copy",
+                                                                      root + "/", "%s:%s/" % (self.w["host"], dest)]
+            rc, _, err = await run(argv, timeout=900)
+        else:
+            fp = await asyncio.get_event_loop().run_in_executor(None, C.files_print, root, files)
+            listing = "\0".join(files).encode("utf-8", "surrogateescape")
+            src, same, _ = await self.agent("same", "--dir", dest, stdin=fp.encode() + b"\n" + listing, timeout=60)
+            if src == 0 and same.get("same"):
+                log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged")
+                return
+            with tempfile.NamedTemporaryFile("wb", delete=False, dir=C.DATA, prefix="files-") as f:
+                f.write("\0".join(files).encode("utf-8", "surrogateescape"))
+                lst = f.name
+            try:
+                argv = base + ["-0", "--files-from=" + lst, root + "/", "%s:%s/" % (self.w["host"], dest)]
+                rc, _, err = await run(argv, timeout=900)
+                if rc != 0 and b"No such file" in err:
+                    # a file went away between the list and the copy (a build, an editor): list again, once
+                    # 목록과 복사 사이에 파일이 사라졌다 (빌드, 편집기): 한 번 다시 목록을 만든다
+                    files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env)
+                    with open(lst, "wb") as f:
+                        f.write("\0".join(files).encode("utf-8", "surrogateescape"))
+                    rc, _, err = await run(argv, timeout=900)
+            finally:
+                os.unlink(lst)
+            if rc == 0:
+                prc, _, perr = await self.agent("prune", "--dir", dest,
+                                                stdin="\0".join(files).encode("utf-8", "surrogateescape"),
+                                                timeout=120)
+                if prc != 0:
+                    rc, err = prc, perr.encode()
+        if rc != 0:
+            raise RuntimeError("sync failed: %s" % err.decode(errors="replace").strip()[-300:])
+        log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "%s files" % (len(files) if files else "walk"))
+
+    async def prepare(self, root, settings):
+        """First copy and dependency install, in the background: until both are done this worker gets no jobs
+        from the project. 첫 복사와 의존성 설치를 뒤에서. 둘 다 끝나기 전에는 이 일꾼에 그 프로젝트 일을 주지 않는다."""
+        if self.ready.get(root) == "preparing":
+            return
+        self.ready[root] = "preparing"
+        self.ready_t[root] = time.time()
+        try:
+            dest = self.rpath(root)
+            rc, data, err = await self.agent("prep", "--dir", dest, timeout=30)
+            if data.get("prep") == "occupied" and root not in self.moved and C.copy_root(self.w) != C.COPY_ROOT:
+                # the worker's own checkout at the same path stays untouched; the copy goes elsewhere
+                # 같은 경로의 일꾼 자신의 작업은 그대로 두고, 사본은 다른 곳에
+                self.moved[root] = C.COPY_ROOT + root
+                self.save()
+                log(self.name, root, "holds the worker's own files; the copy goes to", self.moved[root])
+                dest = self.rpath(root)
+                rc, data, err = await self.agent("prep", "--dir", dest, timeout=30)
+            if data.get("prep") == "occupied":
+                self.ready[root] = "occupied"
+                log(self.name, root, "is occupied by files that are not a swarm copy; set root for this worker")
+                return
+            if rc != 0:
+                raise RuntimeError(err.strip()[-300:] or "prep failed")
+            await self.sync(root, settings)
+            await self.install_deps(root)
+            self.ready[root] = "ready"
+            log(self.name, "ready for", root)
+        except Exception as e:
+            self.ready[root] = "failed: %s" % str(e)[:300]
+            log(self.name, "prepare", root, "failed:", e)
+        self.ready_t[root] = time.time()
+        self.d.kick()
+
+    async def install_deps(self, root):
+        dest = self.rpath(root)
+        done = self.deps.setdefault(root, {})
+        for lock, d, cmd, h in C.deps_of(root):
+            tool = C.tools_for(cmd.split()[0])
+            for t in tool:
+                bad = self.tool_ok(t)
+                if bad:
+                    if self.d.cfg["install"]["mode"] in ("on-demand", "eager"):
+                        self.request_install(t)
+                    raise RuntimeError("%s needs %s first (%s)" % (cmd.split()[0], t, bad))
+            env = ""
+            for t in tool:
+                env += " ".join("%s=%s" % kv for kv in C.mise_env(self.d.specs.get(t)).items()) + " "
+            rc, data, err = await self.agent("deps", "--dir", dest, "--hash", h, "--check", d, "--",
+                                             (env + cmd).strip(), timeout=1800)
+            if rc != 0:
+                raise RuntimeError("%s failed on %s: %s" % (cmd, self.name, err.strip()[-300:]))
+            done[lock] = h
+        self.save()
+
+    def deps_current(self, root):
+        have = self.deps.get(root, {})
+        return all(have.get(lock) == h for lock, _, _, h in C.deps_of(root))
+
+    # ---------------------------------------------------------- forwards / 포워딩
+    async def forward(self, spec):
+        """ssh -O forward on connection 0. spec: ("R", port) master port reachable on the worker, or
+        ("L", local socket, remote socket or host:port). / 연결 0 에 포워딩 더하기"""
+        if spec in self.forwards:
+            return True
+        if spec[0] == "R":
+            arg = ["-R", "127.0.0.1:%d:127.0.0.1:%d" % (spec[1], spec[1])]
+        else:
+            try:
+                os.unlink(spec[1])
+            except FileNotFoundError:
+                pass
+            arg = ["-L", "%s:%s" % (spec[1], spec[2])]
+        rc, _, err = await run(C.ssh_base(self.w) + ["-S", self.conns[0].path, "-O", "forward"] + arg +
+                               [self.w["host"]], timeout=15)
+        if rc == 0:
+            self.forwards.add(spec)
+            return True
+        log(self.name, "forward", spec, "failed:", err.decode(errors="replace").strip())
+        return False
+
+    async def docker(self):
+        """The worker's engine socket, forwarded to a socket on the master. / 일꾼 엔진 소켓을 마스터로"""
+        if self.docker_sock and os.path.exists(self.docker_sock):
+            return self.docker_sock
+        engine = self.w.get("docker", "auto")
+        rc, data, _ = await self.agent("docker-sock", engine, timeout=120)
+        if not data.get("sock"):
+            if self.d.cfg["install"]["mode"] in ("on-demand", "eager") and engine in ("auto", "orbstack") and \
+                    not self.tools.get("_docker") and not self.tools.get("_orb"):
+                # nothing there yet: OrbStack is the light one on a Mac / 아무것도 없으면 Mac 에서 가벼운 OrbStack
+                self.installing.setdefault("cask:orbstack", "queued")
+                self.install_q.put_nowait("cask:orbstack")
+            self.docker_ok = False
+            return None
+        local = os.path.join(C.DATA, "docker", "%s.sock" % self.name)
+        os.makedirs(os.path.dirname(local), exist_ok=True)
+        if await self.forward(("L", local, data["sock"])):
+            self.docker_sock = local
+            self.docker_ok = data.get("engine")
+            return local
+        return None
+
+
+# ====================================================================== port relays / 포트 중계
+class Relay:
+    """Listens on the master's 127.0.0.1:port and carries each connection to a unix socket that ssh forwards to
+    the worker's localhost:port. This process listens (not ssh), so hivemux's port finder takes it for a dev
+    server and forwards it on to the laptop.
+    마스터 127.0.0.1:port 에서 듣고, 연결마다 ssh 가 일꾼 localhost:port 로 이어 주는 유닉스 소켓으로 나른다.
+    ssh 가 아니라 이 프로세스가 들으므로 hivemux 포트 찾기가 개발 서버로 보고 노트북까지 잇는다."""
+
+    def __init__(self, worker, port, owner):
+        self.worker, self.port, self.owner = worker, port, owner
+        self.server = None
+        self.sock = os.path.join(C.DATA, "relay", "%s-%d.sock" % (worker.name, port))
+
+    async def open(self):
+        if not port_free(self.port):
+            return "in-use"
+        os.makedirs(os.path.dirname(self.sock), exist_ok=True)
+        if not await self.worker.forward(("L", self.sock, "127.0.0.1:%d" % self.port)):
+            return "failed"
+        try:
+            self.server = await asyncio.start_server(self.handle, "127.0.0.1", self.port)
+        except OSError:
+            return "in-use"
+        log("relay", self.port, "->", self.worker.name, "for", self.owner)
+        return "ok"
+
+    async def handle(self, r, w):
+        try:
+            ur, uw = await asyncio.open_unix_connection(self.sock)
+        except OSError:
+            w.close()
+            return
+
+        async def pump(a, b):
+            try:
+                while True:
+                    data = await a.read(65536)
+                    if not data:
+                        break
+                    b.write(data)
+                    await b.drain()
+            except (ConnectionError, OSError):
+                pass
+            finally:
+                try:
+                    b.close()
+                except Exception:
+                    pass
+        await asyncio.gather(pump(r, uw), pump(ur, w))
+
+    def close(self):
+        if self.server:
+            self.server.close()
+            self.server = None
+            log("relay", self.port, "closed")
+
+
+# ====================================================================== the scheduler / 배정 담당
+class Pending:
+    def __init__(self, req, writer):
+        self.req, self.writer, self.t = req, writer, time.time()
+        self.fut = asyncio.get_event_loop().create_future()
+
+
+class Daemon:
+    def __init__(self):
+        self.cfg = C.load_config()
+        self.hist = History()
+        self.master = Master(self)
+        self.workers = {}
+        self.queue = []              # Pending, in arrival order / 도착 순서
+        self.turn = []               # projects in the order they last got a turn / 마지막으로 차례를 받은 순서
+        self.specs = {}              # tool -> install spec on the master / 마스터에서 도구의 설치 방법
+        self.ports = {}              # master port -> (node name, job or "docker", Relay or None)
+        self.jobs = {}               # job id -> dict
+        self._kick = asyncio.Event()
+        self.started = time.time()
+        self.my = C.host_addrs()     # where this master can be reached / 이 마스터에 닿는 주소들
+
+    def kick(self):
+        self._kick.set()
+
+    # ---------------------------------------------------------- beacon / 알림
+    def my_flat(self):
+        return set([self.my.get("name")] + list(self.my.get("lan") or []) + list(self.my.get("ts") or []))
+
+    def beacon_urls(self):
+        port = int(self.cfg["master"].get("beacon_port") or 0)
+        if not port:
+            return []
+        hosts = list(self.my.get("lan") or []) + [self.my.get("name")] + list(self.my.get("ts") or [])[:1]
+        if os.environ.get("HIVEMUX_SWARM_TEST_BEACON_DIR"):
+            hosts = ["127.0.0.1"]
+        return ["http://%s:%d/beacon" % (h, port) for h in hosts if h]
+
+    async def watch_addrs(self):
+        """When the master's own addresses change, tell every worker. / 마스터 주소가 바뀌면 모든 일꾼에 알린다"""
+        loop = asyncio.get_event_loop()
+        while True:
+            await asyncio.sleep(30)
+            now = await loop.run_in_executor(None, C.host_addrs)
+            if now != self.my:
+                log("master addresses now", now)
+                self.my = now
+                for n in list(self.workers.values()):
+                    if n.connected:
+                        try:
+                            await n.setup_beacon()
+                        except Exception as e:
+                            log(n.name, "beacon:", e)
+
+    async def beacon_conn(self, r, w):
+        code = 400
+        try:
+            line = await asyncio.wait_for(r.readline(), 5)
+            n = 0
+            while True:
+                h = await asyncio.wait_for(r.readline(), 5)
+                if h in (b"\r\n", b"\n", b""):
+                    break
+                k, _, v = h.decode("latin-1").partition(":")
+                if k.strip().lower() == "content-length":
+                    n = int(v.strip())
+            if line.startswith(b"POST /beacon ") and 0 < n <= 16384:
+                msg = json.loads(await asyncio.wait_for(r.readexactly(n), 5))
+                code = 403
+                for wk in self.workers.values():
+                    if hmac.compare_digest(str(msg.get("token", "")), wk.token):
+                        a = msg.get("addrs") or {}
+                        clean = {"name": str(a.get("name") or "")[:255],
+                                 "lan": [str(x) for x in (a.get("lan") or [])][:8],
+                                 "ts": [str(x) for x in (a.get("ts") or [])][:4]}
+                        if all(re.match(r"^[A-Za-z0-9.-]*$", x) for x in [clean["name"]] + clean["lan"] + clean["ts"]):
+                            wk.hear(clean)
+                            code = 200
+                        break
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, OSError):
+            pass
+        try:
+            w.write(b"HTTP/1.0 %d %s\r\nContent-Length: 0\r\n\r\n" % (code, b"OK" if code == 200 else b"NO"))
+            await w.drain()
+            w.close()
+        except OSError:
+            pass
+
+    def nodes(self):
+        out = [self.master] if self.cfg["master"].get("use", True) else []
+        return out + list(self.workers.values())
+
+    async def load_workers(self):
+        self.cfg = C.load_config()
+        want = {w["name"]: w for w in self.cfg["worker"]}
+        for name in list(self.workers):
+            if name not in want or self.workers[name].w != want[name]:
+                wk = self.workers.pop(name)
+                wk.task.cancel()
+                log("worker", name, "removed or changed")
+        for name, w in want.items():
+            if name not in self.workers:
+                wk = Worker(self, w)
+                self.workers[name] = wk
+                wk.task = asyncio.ensure_future(wk.life())
+
+    async def master_tools(self):
+        loop = asyncio.get_event_loop()
+        self.master.tools = await loop.run_in_executor(None, C.master_tools, ALL_TOOLS)
+        self.specs = {}
+        for t in ALL_TOOLS:
+            if self.master.tools.get(t):
+                spec = await loop.run_in_executor(None, C.install_spec, t, self.master.tools[t])
+                if spec:
+                    self.specs[t] = spec
+
+    # ---------------------------------------------------------- choosing / 고르기
+    def choose(self, p):
+        """(node, why-not dict) for a pending request: the best that fits now, or None.
+        대기 요청에 맞는 가장 좋은 컴퓨터, 없으면 None. 왜 안 되는지도 돌려준다."""
+        req, cfg = p.req, self.cfg
+        est = req["est"]
+        root = req.get("root")
+        why, best = {}, None
+        for n in self.nodes():
+            if req.get("on") and n.name != req["on"]:
+                continue
+            if n.name in req.get("exclude", []):
+                why[n.name] = "excluded"
+                continue
+            if not n.fresh(cfg["limits"]["stale_s"]):
+                why[n.name] = n.problem or "no measurements"
+                continue
+            if n.m.get("disk_free", 0) - est["disk"] < cfg["limits"]["min_disk_gb"]:
+                why[n.name] = "disk below %s GB" % cfg["limits"]["min_disk_gb"]
+                continue
+            if not n.master and root:
+                # start the copy now, whatever else keeps this worker out for the moment
+                # 다른 이유로 지금은 못 쓰더라도 사본은 지금 시작한다
+                st = n.ready.get(root)
+                if st in (None, "deps changed") or (st == "ready" and not n.deps_current(root)) or \
+                        (st.startswith("failed") and time.time() - n.ready_t.get(root, 0) > 120):
+                    if st == "ready":
+                        n.ready[root] = "deps changed"
+                    asyncio.ensure_future(n.prepare(root, req.get("settings", {})))
+            if not n.master:
+                if req["kind"] == "docker":
+                    if n.docker_ok is False and not req.get("on"):
+                        why[n.name] = "no Docker engine"
+                        continue
+                    if root and n.ready.get(root) != "ready":
+                        why[n.name] = "copy %s" % (n.ready.get(root) or "starting")
+                        continue
+                else:
+                    bad = ""
+                    for t in req.get("tools", []):
+                        bad = n.tool_ok(t)
+                        if bad:
+                            if cfg["install"]["mode"] in ("on-demand", "eager"):
+                                n.request_install(t)
+                            break
+                    if bad:
+                        why[n.name] = bad
+                        continue
+                if root and n.ready.get(root) != "ready":
+                    why[n.name] = "copy %s" % (n.ready.get(root) or "starting")
+                    continue
+                if not n.slot():
+                    asyncio.ensure_future(n.grow())
+                    why[n.name] = "connections full"
+                    continue
+            cc, mc = n.caps(cfg)
+            cpu, mem, _ = n.used()
+            if mem + est["mem"] > mc:
+                why[n.name] = "memory (%.1f + %.1f > %.1f GB)" % (mem, est["mem"], mc)
+                continue
+            if cpu + est["cpu"] > cc + 0.01:
+                why[n.name] = "cores busy (%.1f + %.1f > %.1f)" % (cpu, est["cpu"], cc)
+                continue
+            disk_room = max(n.m.get("disk_free", 0) - cfg["limits"]["min_disk_gb"], 0.1)
+            score = max((cpu + est["cpu"]) / cc, (mem + est["mem"]) / mc, est["disk"] / disk_room)
+            if root and time.time() - n.last_project.get(root, 0) < 3600:
+                score -= 0.1
+            if req["kind"] == "docker" and root and time.time() - n.docker_projects.get(root, 0) < 12 * 3600:
+                score -= 10   # a compose project stays where its containers are / compose 는 컨테이너가 있는 곳에
+            if best is None or score < best[0]:
+                best = (score, n)
+        return (best[1] if best else None), why
+
+    def give_cores(self, n, est):
+        """Cores a job may use: its estimate, more when the computer is idle (up to half of it).
+        작업이 쓸 코어: 예상치, 컴퓨터가 한가하면 더 (최대 절반)."""
+        cc, _ = n.caps(self.cfg)
+        cpu, _, _ = n.used()
+        free = max(cc - cpu - est["cpu"], 0)
+        return max(1.0, min(est["cpu"] + free * 0.5, max(est["cpu"], cc * 0.5)))
+
+    async def dispatch(self):
+        """Hand out what fits, projects taking turns; past queue_wait_s, the master takes it anyway.
+        들어가는 것부터 내준다. 프로젝트는 번갈아. queue_wait_s 가 지나면 마스터가 어쨌든 맡는다."""
+        while True:
+            await self._kick.wait()
+            self._kick.clear()
+            try:
+                self._dispatch_once()
+            except Exception:
+                log("dispatch:", traceback.format_exc())
+
+    def _dispatch_once(self):
+        # passes until nothing more fits: each pass gives every project at most one turn
+        # 더 들어가는 것이 없을 때까지 돈다: 한 바퀴에 프로젝트마다 한 번씩
+        while self.queue and self._dispatch_pass():
+            pass
+
+    def _dispatch_pass(self):
+        placed_any = False
+        order = sorted(self.queue, key=lambda p: (self.turn.index(p.req["project"]) if p.req["project"] in self.turn
+                                                  else -1, p.t))
+        seen = set()
+        for p in order:
+            if p.fut.done():
+                continue
+            proj = p.req["project"]
+            if proj in seen:
+                continue
+            node, why = self.choose(p)
+            waited = time.time() - p.t
+            if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and not p.req.get("on"):
+                if "master" not in p.req.get("exclude", []) or not self.workers:
+                    node = self.master
+                    why["note"] = "waited %.0fs: running on the master anyway" % waited
+            if node is None:
+                seen.add(proj)
+                p.why = why
+                continue
+            seen.add(proj)
+            self.queue.remove(p)
+            if proj in self.turn:
+                self.turn.remove(proj)
+            self.turn.append(proj)
+            p.fut.set_result((node, why))
+            # reserve at once, before the next choice looks at this node / 다음 고르기 전에 바로 잡아 둔다
+            est = p.req["est"]
+            jid = p.req.get("id") or "j%d" % int(time.time() * 1000)
+            p.req["id"] = jid
+            # the reservation is the estimate; the job may use more threads while the computer is idle
+            # 잡아 두는 것은 예상치. 컴퓨터가 한가하면 작업은 스레드를 더 쓴다
+            res = Res(jid, est["cpu"], est["mem"], est["disk"])
+            res.give = self.give_cores(node, est)
+            node.reserved[jid] = res
+            placed_any = True
+        return placed_any
+
+    # ---------------------------------------------------------- serving / 응답
+    async def serve(self, r, w):
+        job = None
+        try:
+            while True:
+                line = await r.readline()
+                if not line:
+                    break
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                op = msg.get("op")
+                if op == "ping":
+                    await send(w, {"op": "pong", "pid": os.getpid()})
+                elif op == "status":
+                    await send(w, self.status())
+                elif op == "reload":
+                    await self.load_workers()
+                    await self.master_tools()
+                    await send(w, {"op": "reloaded", "workers": list(self.workers)})
+                elif op == "place":
+                    job = await self.place(msg, w)
+                elif op == "ports" and job:
+                    res = await self.job_ports(job, msg.get("listen", []))
+                    await send(w, {"op": "ports", "result": res})
+                elif op == "lost" and job:
+                    self.release(job)
+                    n = self.workers.get(job["node"])
+                    if n:
+                        log(n.name, "client says the connection was lost during", job["id"])
+                    job = None
+                elif op == "done" and job:
+                    self.done(job, msg)
+                    job = None
+                elif op == "install":
+                    n = self.workers.get(msg.get("node"))
+                    ok = bool(n and n.request_install(msg.get("tool")))
+                    await send(w, {"op": "install", "queued": ok, "spec": self.specs.get(msg.get("tool"))})
+                elif op == "rmcopy":
+                    await send(w, await self.rmcopy(msg.get("node"), msg.get("root")))
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        except Exception:
+            log("serve:", traceback.format_exc())
+        finally:
+            if job:
+                self.release(job)
+            try:
+                w.close()
+            except Exception:
+                pass
+
+    async def place(self, msg, w):
+        root = msg.get("root")
+        settings = msg.get("settings", {}) or {}
+        key = C.cmd_key(msg["cmd"])
+        est = self.hist.estimate(msg.get("project", ""), key)
+        msg["est"] = est
+        p = Pending(msg, w)
+        self.queue.append(p)
+        self.kick()
+        last_pos = None
+        while not p.fut.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(p.fut), 1.0)
+            except asyncio.TimeoutError:
+                pos = sum(1 for q in self.queue if q.t <= p.t)
+                if pos != last_pos and time.time() - p.t >= 1.0:
+                    await send(w, {"op": "queued", "pos": pos, "why": getattr(p, "why", {})})
+                    last_pos = pos
+                self.kick()
+        node, why = p.fut.result()
+        jid = msg["id"]
+        res = node.reserved[jid]
+        cores = getattr(res, "give", res.cpu)
+        job = {"id": jid, "node": node.name, "root": root, "project": msg.get("project", ""), "key": key,
+               "kind": msg["kind"], "t": time.time(), "ports": set(), "cmd": msg["cmd"][:200]}
+        self.jobs[jid] = job
+        if root:
+            node.last_project[root] = time.time()
+        log("place", jid, "->", node.name, "cores %.1f" % cores, "waited %.1fs" % (time.time() - p.t), msg["cmd"][:60])
+        reply = {"op": "placed", "id": jid, "node": node.name, "master": node.master, "cores": round(cores, 1),
+                 "env": C.parallel_env(msg["cmd"], cores), "why": why, "est": est}
+        if msg["kind"] == "docker" and root:
+            node.docker_projects[root] = time.time()
+        if node.master:
+            if msg["kind"] == "docker":
+                reply["docker"] = "local"
+            await send(w, reply)
+            return job
+        # a worker: sync, ports, then hand over the ssh command / 일꾼: 맞추고, 포트 잇고, ssh 명령을 넘긴다
+        try:
+            if root:
+                await node.sync(root, settings)
+            for port in (settings.get("ports", {}) or {}).get("needs", []):
+                if not await node.forward(("R", int(port))):
+                    reply.setdefault("notes", []).append("port %s: %s has its own; the job uses that" %
+                                                         (port, node.name))
+            if msg["kind"] == "docker":
+                sock = await node.docker()
+                if not sock:
+                    raise RuntimeError("no Docker engine on %s" % node.name)
+                reply["docker"] = "unix://" + sock
+                reply["engine"] = node.docker_ok
+                job["window"] = [time.time(), None]
+                node.docker_windows = [w_ for w_ in node.docker_windows if not w_[1] or time.time() - w_[1] < 3600]
+                node.docker_windows.append(job["window"])
+                asyncio.ensure_future(self.docker_ports(node))
+        except Exception as e:
+            log(node.name, "could not take", jid, ":", e)
+            self.release(job)
+            if root and "sync" in str(e):
+                node.ready[root] = "failed: %s" % str(e)[:200]
+                node.ready_t[root] = time.time()
+            msg["exclude"] = list(msg.get("exclude", [])) + [node.name]
+            msg["id"] = jid + "r"
+            await send(w, {"op": "note", "text": "%s: %s; choosing again" % (node.name, str(e)[:200])})
+            return await self.place(msg, w)
+        conn = node.slot() or node.conns[0]
+        conn.sessions += 1
+        res.conn = conn
+        env = reply["env"]
+        for t in msg.get("tools", []):
+            env.update(C.mise_env(self.specs.get(t)))
+        reply.update({"ssh": C.ssh_on(node.w, conn.path) + [node.w["host"]], "agent": C.agent_remote(node.w),
+                      "cwd": node.rpath(msg["cwd"]), "map": path_map(node.rpath(root), root) if root else None,
+                      "results": (settings.get("results", {}) or {}).get("paths", []),
+                      "remote_root": node.rpath(root) if root else None})
+        if root:
+            node.used_roots[root] = time.time()
+            node.save()
+        await send(w, reply)
+        return job
+
+    def release(self, job):
+        jid = job["id"]
+        if job.get("window"):
+            job["window"][1] = time.time()
+        self.jobs.pop(jid, None)
+        for n in self.nodes():
+            r = n.reserved.pop(jid, None)
+            if r and r.conn:
+                r.conn.sessions = max(0, r.conn.sessions - 1)
+        for port in list(job.get("ports", [])):
+            ent = self.ports.pop(port, None)
+            if ent and ent[2]:
+                ent[2].close()
+        self.kick()
+
+    def done(self, job, msg):
+        try:
+            if msg.get("record", True) and job["kind"] == "short":
+                self.hist.add(job["project"], job["key"], job["node"], msg)
+        except Exception as e:
+            log("history:", e)
+        self.release(job)
+
+    async def job_ports(self, job, listen):
+        """A long-running job listens on ports: open them on the master's localhost. / 포트를 마스터에 연다"""
+        out = {}
+        n = self.workers.get(job["node"])
+        for port in listen:
+            port = int(port)
+            if port in job["ports"]:
+                out[str(port)] = "ok"
+                continue
+            if n is None:
+                # on the master itself: only the ledger / 마스터에서 돌면 장부만
+                self.ports[port] = ("master", job["id"], None)
+                job["ports"].add(port)
+                out[str(port)] = "ok"
+                continue
+            if port in self.ports:
+                out[str(port)] = "in-use"
+                continue
+            relay = Relay(n, port, job["id"])
+            st = await relay.open()
+            out[str(port)] = st
+            if st == "ok":
+                self.ports[port] = (n.name, job["id"], relay)
+                n.relays[port] = relay
+                job["ports"].add(port)
+        return out
+
+    async def docker_ports(self, n):
+        """While a worker's engine has containers with published ports, open them on the master.
+        일꾼 엔진에 포트를 연 컨테이너가 있는 동안 그 포트를 마스터에 연다."""
+        if getattr(n, "_docker_watch", False):
+            return
+        n._docker_watch = True
+        idle = 0
+        try:
+            while n.connected and n.docker_sock and idle < 900:
+                cs = await docker_published(n.docker_sock)
+                if cs is None:
+                    await asyncio.sleep(3)
+                    continue
+                # only containers swarm's Docker jobs made: created while one ran; the worker's own stay put
+                # swarm 의 Docker 작업이 만든 컨테이너만: 작업이 도는 동안 만든 것. 일꾼 자신의 것은 그대로
+                now = time.time()
+                for c in cs:
+                    if c["id"] in n.docker_owned:
+                        continue
+                    if any(t0 - 2 <= c["created"] <= (t1 or now) + 2 for t0, t1 in n.docker_windows):
+                        n.docker_owned.add(c["id"])
+                live = {c["id"] for c in cs}
+                n.docker_owned &= live
+                ports = {p for c in cs if c["id"] in n.docker_owned for p in c["ports"]}
+                idle = idle + 3 if not ports and not any(t1 is None for _, t1 in n.docker_windows) else 0
+                for port in ports:
+                    if port not in self.ports:
+                        relay = Relay(n, port, "docker")
+                        st = await relay.open()
+                        if st == "ok":
+                            self.ports[port] = (n.name, "docker", relay)
+                            n.relays[port] = relay
+                        elif st == "in-use":
+                            self.ports[port] = (n.name, "docker-blocked", None)
+                            log(n.name, "docker port", port, "is in use on the master; not relayed")
+                for port, ent in list(self.ports.items()):
+                    if ent[0] == n.name and ent[1] in ("docker", "docker-blocked") and port not in ports:
+                        if ent[2]:
+                            ent[2].close()
+                        self.ports.pop(port, None)
+                        n.relays.pop(port, None)
+                await asyncio.sleep(3)
+        finally:
+            n._docker_watch = False
+
+    async def rmcopy(self, name, root):
+        n = self.workers.get(name)
+        if not n or not n.connected:
+            return {"op": "rmcopy", "ok": False, "why": "not connected"}
+        rc, data, err = await n.agent("rmcopy", "--dir", n.rpath(root), timeout=300)
+        n.used_roots.pop(root, None)
+        n.moved.pop(root, None)
+        n.ready.pop(root, None)
+        n.deps.pop(root, None)
+        n.save()
+        return {"op": "rmcopy", "ok": rc == 0, "data": data}
+
+    async def housekeeping(self):
+        """Every 10 minutes: orphans on workers, copies unused for copy_keep_days. / 10분마다: 고아, 오래된 사본"""
+        while True:
+            await asyncio.sleep(600)
+            keep = self.cfg["limits"]["copy_keep_days"] * 86400
+            for n in list(self.workers.values()):
+                if not n.connected:
+                    continue
+                try:
+                    await n.agent("reap", timeout=30)
+                    for root, t in list(n.used_roots.items()):
+                        if time.time() - t > keep and not any(j["root"] == root and j["node"] == n.name
+                                                              for j in self.jobs.values()):
+                            log(n.name, "dropping unused copy of", root)
+                            await self.rmcopy(n.name, root)
+                except Exception as e:
+                    log("housekeeping", n.name, e)
+
+    def status(self):
+        return {"op": "status", "pid": os.getpid(), "since": round(time.time() - self.started),
+                "nodes": [dict(n.state(self.cfg), **({} if n.master else {
+                    "host": n.w["host"], "conns": [{"path": os.path.basename(c.path), "sessions": c.sessions,
+                                                    "alive": c.alive()} for c in n.conns],
+                    "ready": n.ready, "installing": n.installing, "docker": n.docker_ok, "beacon": n.beacon,
+                    "missing": [t for t in ALL_TOOLS if self.master.tools.get(t) and n.tool_ok(t)]}))
+                    for n in self.nodes()],
+                "queue": [{"cmd": p.req["cmd"][:80], "project": p.req["project"], "wait": round(time.time() - p.t, 1),
+                           "why": getattr(p, "why", {})} for p in self.queue],
+                "ports": {str(k): {"node": v[0], "owner": v[1]} for k, v in self.ports.items()},
+                "specs": self.specs}
+
+
+async def docker_published(sock):
+    """Running containers (id, created, published TCP ports), from the engine API over the forwarded socket.
+    포워딩한 소켓으로 엔진 API 에 물어본 실행 중인 컨테이너 (id, 만든 때, 공개 TCP 포트)."""
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_unix_connection(sock), 5)
+        w.write(b"GET /containers/json HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+        await w.drain()
+        data = await asyncio.wait_for(r.read(), 10)
+        w.close()
+    except (OSError, asyncio.TimeoutError):
+        return None
+    head, _, body = data.partition(b"\r\n\r\n")
+    if b"chunked" in head.lower():
+        out, rest = b"", body
+        while rest:
+            size, _, rest = rest.partition(b"\r\n")
+            try:
+                n = int(size.split(b";")[0], 16)
+            except ValueError:
+                break
+            if n == 0:
+                break
+            out, rest = out + rest[:n], rest[n + 2:]
+        body = out
+    try:
+        cs = json.loads(body)
+    except ValueError:
+        return None
+    out = []
+    for c in cs:
+        ports = sorted({int(p["PublicPort"]) for p in c.get("Ports", []) or []
+                        if p.get("PublicPort") and p.get("Type") == "tcp"})
+        out.append({"id": c.get("Id", ""), "created": c.get("Created", 0), "ports": ports})
+    return out
+
+
+def path_map(remote, master):
+    """Worker path -> master path pairs for output, longest first; /tmp and /var are /private/... underneath.
+    출력에서 바꿀 일꾼 경로 -> 마스터 경로 쌍. /tmp 와 /var 는 실제로 /private/... 이다."""
+    if remote == master:
+        return None
+    pairs = [[remote, master]]
+    if remote.startswith(("/tmp/", "/var/")):
+        pairs.insert(0, ["/private" + remote, master])
+    return pairs
+
+
+async def send(w, obj):
+    try:
+        w.write((json.dumps(obj) + "\n").encode())
+        await w.drain()
+    except (ConnectionError, RuntimeError):
+        pass
+
+
+async def main():
+    C.ensure_dirs()
+    lockf = open(os.path.join(C.DATA, "swarmd.lock"), "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("hivemux-swarmd is already running", file=sys.stderr)
+        return 1
+    d = Daemon()
+    try:
+        os.unlink(C.SOCK)
+    except FileNotFoundError:
+        pass
+    server = await asyncio.start_unix_server(d.serve, C.SOCK)
+    os.chmod(C.SOCK, 0o600)
+    log("started, pid", os.getpid())
+    await d.master_tools()
+    await d.load_workers()
+    tasks = [asyncio.ensure_future(x) for x in (d.master.watch(), d.dispatch(), d.housekeeping(), d.watch_addrs())]
+    beacon_srv = None
+    port = int(d.cfg["master"].get("beacon_port") or 0)
+    if port:
+        try:
+            beacon_srv = await asyncio.start_server(d.beacon_conn, "0.0.0.0", port)
+        except OSError as e:
+            log("beacon port", port, "not open:", e)
+
+    async def ticker():
+        while True:
+            await asyncio.sleep(1)
+            if d.queue:
+                d.kick()
+    tasks.append(asyncio.ensure_future(ticker()))
+    stop = asyncio.Event()
+    loop = asyncio.get_event_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    loop.add_signal_handler(signal.SIGHUP, lambda: asyncio.ensure_future(d.load_workers()))
+    await stop.wait()
+    log("stopping")
+    server.close()
+    if beacon_srv:
+        beacon_srv.close()
+    for wk in d.workers.values():
+        wk.task.cancel()
+    for t in tasks:
+        t.cancel()
+    await asyncio.sleep(0.2)
+    for wk in d.workers.values():
+        wk.close_conns()
+    try:
+        os.unlink(C.SOCK)
+    except FileNotFoundError:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.get_event_loop().run_until_complete(main()))

@@ -1,0 +1,130 @@
+# hivemux swarm
+
+Claude Code가 돌리는 테스트, 빌드, 개발 서버, Docker를 여러 Mac 가운데 여유 있는 곳에서 돌립니다. 작업은 Mac 한
+대(마스터)에서 그대로 하고, Claude가 실행하는 무거운 명령만 다른 Mac(일꾼)으로 나갔다가 여기서 돈 것처럼 돌아옵니다.
+출력도, 종료 코드도 같고, `localhost` 포트도 그대로 열립니다.
+
+혼자서도 `hivemux-swarm` 으로 씁니다. Claude Code, macOS, 그리고 일꾼의 원격 로그인만 있으면 됩니다.
+[hivemux](https://hivemux.dev)가 있으면 `hivemux swarm` 으로도 부를 수 있고, 지우면 hivemux는 원래대로입니다.
+아래 예시는 `hivemux swarm` 으로 적었습니다. hivemux 없이 쓸 때는 `hivemux-swarm` 으로 입력하십시오.
+
+[English](README.md)
+
+## 동작 방식
+
+- **Claude Code 훅:** 켜 둔 프로젝트에서 `npm test`, `cargo build`, `npm run dev` 같은 Bash 명령을 보면
+  `hivemux swarm run`을 거쳐 실행하게 바꿉니다. Claude는 평소처럼 출력을 받습니다.
+- **배정 담당:** 마스터의 프로세스 하나(`hivemux-swarmd`)가 맡습니다.
+  - 2초마다 컴퓨터마다 코어, 메모리, 디스크를 재고, 작업이 보통 얼마나 쓰는지(실행 기록)를 보고 가장 잘 맞는 곳에 보냅니다.
+  - 마스터도 일꾼입니다. 다만 Claude와 사용자 몫으로 코어 2개와 메모리 4GB를 남깁니다.
+  - 모두 바쁘면 프로젝트마다 번갈아 줄을 세웁니다. 10초가 지나면 마스터가 어쨌든 맡으므로, 작업은 반드시 시작합니다.
+- **파일:**
+  - 실행 전에 일꾼의 사본을 맞춥니다. git이 추적하는 파일과 `.env*`를 rsync로 보내며, 보통 0.1초 안에 끝납니다.
+  - 잠금 파일이 바뀌면 일꾼에서 의존성을 다시 설치합니다.
+  - `node_modules`, `target`, `.venv` 같은 것은 복사하지 않고 컴퓨터마다 따로 둡니다.
+- **도구:** 일꾼에 없는 도구는 마스터에서 설치한 방법 그대로(Homebrew, mise, rustup, cargo, npm -g, uv, pipx) 뒤에서
+  설치합니다. 그동안 그 작업은 다른 곳에서 돕니다.
+- **개발 서버:** 시작한 컴퓨터에서 계속 돌고, 포트는 마스터의 `localhost`에 열립니다. hivemux connect로 붙어 있으면
+  노트북에서도 열립니다.
+- **Docker:** 일꾼의 엔진을 씁니다. 일꾼마다 OrbStack과 Docker Desktop 가운데 고를 수 있습니다. compose 한 묶음은 한
+  컴퓨터에 두고, 컨테이너가 연 포트는 마스터로 이어 옵니다.
+- **통신:** 모두 ssh입니다. 일꾼에는 설치할 것이 없습니다. 연결할 때 작은 에이전트(Python 파일 하나)를 보냅니다.
+
+## 장애는 그 자리에서 끝남
+
+- 일꾼끼리는 서로 연결하지 않습니다. 연결, 사본, 설치 줄, 시간 제한이 일꾼마다 따로입니다.
+- 실행 중에 일꾼이 사라지면, 그 일꾼의 테스트와 빌드는 다른 컴퓨터에서 저절로 처음부터 다시 돕니다. 컴퓨터가 사라진
+  경우에만 그렇고, 명령이 실패한 경우는 다시 돌리지 않습니다. 개발 서버는 끊겼다고 알립니다.
+- 배정 담당이 멈추거나 죽으면 명령은 마스터에서 돕니다. swarm이 없을 때와 같습니다.
+- 마스터가 사라지면 일꾼이 작업이 띄운 프로세스를 모두 끝냅니다.
+- 도구 설치가 실패하면 그 일꾼만 그 도구가 필요한 일에서 빠집니다.
+
+## 설치
+
+```sh
+brew install hivemux/tap/hivemux-swarm
+```
+
+일꾼 Mac은 한 줄을 붙여 넣으면 추가됩니다. 마스터에서:
+
+```sh
+hivemux swarm add                   # 한 줄을 보여 주고(클립보드에도 복사) 기다림
+```
+
+그 줄을 일꾼 Mac의 터미널에 붙여 넣습니다. swarm 전용 키를 등록하고(마스터의 `~/.ssh`는 건드리지 않음),
+**원격 로그인**이 꺼져 있으면 공유 설정을 열어 켤 때까지 기다리고, Xcode 명령행 도구가 없으면 설치 창을 띄우고,
+마스터에 자기 주소를 알립니다. 그러면 마스터가 Mac을 점검하고 일꾼으로 더합니다. 내려받은 코드는 실행하지 않습니다.
+이미 비밀번호 없이 ssh가 되면 `hivemux swarm add me@pc2.local`도 됩니다.
+
+```sh
+cd ~/project/shop && hivemux swarm on
+hivemux swarm hook install          # 이제부터 시작하는 Claude 세션이 씀
+hivemux swarm status
+```
+
+## 일꾼 Mac에서 보기
+
+일꾼 Mac마다 `~/.local/bin`에 `hivemux-swarm-worker`가 생깁니다. 이 명령은 swarm이 그 Mac에서 하는 일을
+실시간으로 보여 줍니다: 마스터와 연결 상태, 주소와 마지막 알림, CPU·메모리·디스크, 도는 작업(프로젝트, 시간,
+CPU, 메모리, 명령), 진행 중인 설치, 사본과 마지막으로 맞춘 때, 최근에 끝난 작업. `--once`는 한 번만 출력합니다.
+
+## 주소가 바뀔 때
+
+일꾼과 마스터가 서로 자기 주소를 알려 주므로, 어느 쪽 IP가 바뀌어도 따로 할 일이 없습니다.
+
+- **일꾼 → 마스터:** 일꾼마다 작은 로그인 항목(`~/Library/LaunchAgents/dev.hivemux.swarm.beacon.plist`)이 있어서,
+  망이 바뀌면 마스터에 자기 주소를 알립니다. 확인 삼아 1분마다도 알립니다.
+- **마스터 → 일꾼:** 연결할 때마다, 그리고 마스터 주소가 바뀔 때마다 마스터가 일꾼에 자기 주소를 적어 둡니다.
+  로그인 항목은 그 주소로 알립니다.
+- **일꾼 다시 찾기:** 일꾼이 답하지 않으면 마스터는 마지막으로 들은 주소, 일꾼이 있던 LAN 대역(/24)의 ssh 포트,
+  Tailscale 순서로 찾습니다. LAN이 더 빨라서 먼저 쓰고, Tailscale은 LAN에서 못 찾을 때와 밖에서 들어올 때 씁니다.
+  Tailscale로 붙어 있어도 LAN에서 답하고 도는 작업이 없으면 LAN으로 돌아갑니다.
+- **같은 기계만:** 일꾼 호스트 키를 주소가 아니라 이름으로 swarm 전용 `known_hosts`에 적어 둡니다. 옛 주소에 있는
+  다른 기계는 거절합니다. 마스터의 `~/.ssh`는 건드리지 않습니다.
+- 마스터는 이 알림을 47321번 포트로 받습니다(`[master] beacon_port`, 0이면 끔). `hivemux swarm remove`는 일꾼의
+  로그인 항목과 swarm 키를 지웁니다.
+
+## 명령
+
+| 명령 | 하는 일 |
+|---|---|
+| `hivemux swarm add HOST [--name N] [--root DIR] [--docker auto\|orbstack\|docker]` | ssh로 Mac을 점검(로그인, Python, 잠자기, 디스크, 도구, 세션 한도)하고 더함 |
+| `hivemux swarm remove NAME` | 일꾼과 그 안의 사본을 정리 |
+| `hivemux swarm on [DIR]` / `off [DIR]` | 훅이 그 프로젝트의 명령을 내보내게 하거나 멈춤 |
+| `hivemux swarm run -c 'CMD'` | 명령 하나를 여유 있는 곳에서 실행(`--on NAME`으로 컴퓨터 지정) |
+| `hivemux swarm status` | 컴퓨터마다 부하, 메모리, 디스크, 작업, 줄, 사본, 설치, 포트 |
+| `hivemux swarm doctor` | 연결, 도구, 사본, 훅, 배정 담당 점검 |
+| `hivemux swarm install NAME TOOL` | 일꾼에 도구를 여기서 설치한 방법 그대로 설치 |
+| `hivemux swarm hook install\|uninstall` | `~/.claude/settings.json`의 PreToolUse 훅 |
+| `hivemux swarm daemon start\|stop\|restart\|log\|install` | 배정 담당(필요할 때 저절로 뜸, `install`은 로그인 때) |
+
+명령 하나만 끄기: `HIVEMUX_SWARM=0`. 실행마다 어느 컴퓨터인지 한 줄 보기: `HIVEMUX_SWARM_VERBOSE=1`.
+
+## 설정
+
+전체 설정은 `~/.config/hivemux-swarm/config.toml`(일꾼 목록은 `add`와 `remove`가 고침), 프로젝트 설정은
+`.hivemux-swarm.toml`(없어도 되며, 있으면 그 프로젝트가 켜짐)입니다. 형식은 [README.md](README.md#settings)와 같습니다.
+기본으로 내보내는 명령은 [share/commands.toml](share/commands.toml)에 있습니다.
+
+## 권한
+
+Claude Code는 훅이 돌려준 명령으로 권한 규칙을 따집니다. 그래서 훅은 원래 명령이 사용자의 허용 규칙에 맞을 때만
+"허용"이라고 답합니다. 그렇지 않으면 Claude Code가 평소처럼, 바뀐 명령을 보여 주며 묻습니다. 거부 규칙에 걸리는 명령은
+바꾸지 않습니다. auto 모드에서는 auto 모드가 정하게 둡니다.
+
+## 일꾼의 사본
+
+일꾼은 사본을 `~/hivemux-swarm.noindex/` 아래(그 아래에 마스터 경로 그대로)에 둡니다. 그래서 그 Mac 의 작업 폴더와
+섞이지 않고, Spotlight 도 색인하지 않습니다. 이름이 `.noindex` 로 끝나는 폴더는 색인하지 않으므로 첫 복사와
+`node_modules` 때문에 `mds` 가 바빠지지 않습니다. 출력의 경로는 마스터 경로로 바꿔 돌려줍니다. 일꾼 설정에
+`root = "/"` 를 두면 마스터와 같은 경로를 쓰고, 그 경로에 일꾼 자신의 파일이 있으면 그 사본만 `~/hivemux-swarm.noindex/`
+아래에 둡니다. 일꾼 자신의 파일은 건드리지 않습니다. 14일 동안 쓰지 않은 사본은 지웁니다.
+
+## 시험
+
+`tests/run`은 가짜 일꾼(127.0.0.1의 sshd, Docker가 있으면 Linux 컨테이너)을 띄우고 위의 모든 경우를 돌립니다. 배정,
+종료 코드, 결과 가져오기, 실행 중 일꾼 사라짐, 취소, 멈춘 배정 담당, 훅, 포트 중계, Docker입니다.
+
+## 라이선스
+
+MIT

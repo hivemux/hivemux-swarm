@@ -1,0 +1,168 @@
+# hivemux swarm
+
+Run Claude Code's tests, builds, dev servers and Docker on whichever of your Macs has room. You keep working on
+one Mac (the master); the heavy commands Claude starts go out to the others (workers) and come back as if they
+had run here: the same output, the same exit code, `localhost` ports that just work.
+
+Works on its own as `hivemux-swarm`; it needs only Claude Code, macOS and Remote Login on the workers. With
+[hivemux](https://hivemux.dev) installed it is also `hivemux swarm`; remove it and hivemux is as it was. The
+examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
+
+[한국어](README.ko.md)
+
+## How it works
+
+- **A Claude Code hook** sees a Bash command such as `npm test`, `cargo build` or `npm run dev` in a project you
+  turned on, and runs it through `hivemux swarm run`. Claude reads the output as usual.
+- **The scheduler** (`hivemux-swarmd`, one process on the master) knows every computer's cores, memory and disk
+  (measured every 2 s), what each job usually takes (its history), and puts the job where it fits best. The
+  master is a worker too, minus 2 cores and 4 GB kept for Claude and you. When everything is busy, jobs wait in
+  line with projects taking turns; after 10 s the master takes it anyway, so a job always starts.
+- **Files**: before a run the worker's copy of the project is brought up to date (what git tracks plus `.env*`,
+  over rsync, usually under 0.1 s). Dependencies are installed on the worker when the lock file changes.
+  `node_modules`, `target`, `.venv` and the like are never copied; each computer has its own.
+- **Tools**: a tool missing on a worker is installed there the way it is installed on the master (Homebrew,
+  mise, rustup, cargo, npm -g, uv, pipx), in the background; meanwhile the job runs elsewhere.
+- **Dev servers** stay on the computer they started on; their ports open on the master's `localhost` (and with
+  hivemux connect, on your laptop).
+- **Docker** jobs use a worker's engine: OrbStack or Docker Desktop, your choice per worker. A compose project
+  stays on one computer, and the ports its containers publish come back to the master.
+- Everything goes over ssh. Nothing is installed on workers: a small agent (one Python file) is sent on connect.
+
+## Failures stay where they happen
+
+- Workers never talk to each other. Each has its own connections, copy, install queue and time limits.
+- A worker that goes away mid-run: its tests and builds start again on another computer by themselves (only when
+  the computer went away, not when the command failed). Dev servers report it.
+- The scheduler stuck or gone: commands run on the master, as if swarm were not installed.
+- The master gone: workers end every process the jobs started.
+- A failed tool install keeps that worker out of jobs that need the tool, nothing more.
+
+## Install
+
+```sh
+brew install hivemux/tap/hivemux-swarm
+```
+
+Adding a worker Mac takes one pasted line. On the master:
+
+```sh
+hivemux swarm add                   # prints one line (also on the clipboard) and waits
+```
+
+Paste that line in Terminal on the worker Mac. It lets swarm's own key in (`~/.ssh` on the master is not
+touched), opens Sharing settings if **Remote Login** is off and waits until you turn it on, asks for the Xcode
+command line tools if they are missing, and tells the master its address. The master then checks the Mac and adds
+it. It runs nothing downloaded. If you already ssh in without a password, `hivemux swarm add me@pc2.local` works too.
+
+```sh
+cd ~/project/shop && hivemux swarm on
+hivemux swarm hook install          # Claude sessions started from now on use it
+hivemux swarm status
+```
+
+## On a worker
+
+`hivemux-swarm-worker` (put in `~/.local/bin` on each worker) shows, live, what swarm is doing on that Mac:
+the master and whether it is connected, its addresses and the last beacon, CPU, memory and disk, the jobs running
+(project, time, CPU, memory, command), installs in progress, copies and when they were synced, and the last jobs
+that finished. `--once` prints it one time.
+
+## When addresses change
+
+Workers and the master tell each other where they are, so a new IP on either side needs nothing from you.
+
+- **Worker → master:** a small login item on each worker (`~/Library/LaunchAgents/dev.hivemux.swarm.beacon.plist`)
+  tells the master its addresses when its network changes, and every minute as a check.
+- **Master → workers:** on every connect, and whenever its own addresses change, the master writes them on each
+  worker, so the login item knows where to send.
+- **Finding a worker:** when a worker stops answering, the master tries the addresses it last heard, then scans
+  the worker's last LAN /24 for its ssh port, then Tailscale. The LAN comes first because it is faster;
+  Tailscale is the fallback (and the way in from outside), and the master moves back to the LAN when it answers
+  there and nothing is running.
+- **Only the same machine:** workers' host keys are filed under their names in swarm's own `known_hosts`, so a
+  different machine at an old address is refused. `~/.ssh` on the master is not touched.
+- The master listens for these messages on port 47321 (`[master] beacon_port`, 0 = off). `hivemux swarm remove`
+  takes the login item and swarm's key off the worker.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `hivemux swarm add HOST [--name N] [--root DIR] [--docker auto\|orbstack\|docker]` | check a Mac over ssh (login, Python, sleep, disk, tools, session limit) and add it |
+| `hivemux swarm remove NAME` | drop a worker and the copies on it |
+| `hivemux swarm on [DIR]` / `off [DIR]` | let the hook send a project's commands out, or stop |
+| `hivemux swarm run -c 'CMD'` | run one command where there is room (`--on NAME` to pick the computer) |
+| `hivemux swarm status` | every computer: load, memory, disk, jobs, queue, copies, installs, ports |
+| `hivemux swarm doctor` | check connections, tools, copies, the hook and the scheduler |
+| `hivemux swarm install NAME TOOL` | install a tool on a worker the way it is installed here |
+| `hivemux swarm hook install\|uninstall` | the PreToolUse hook in `~/.claude/settings.json` |
+| `hivemux swarm daemon start\|stop\|restart\|log\|install` | the scheduler (starts on demand; `install` = at login) |
+
+Off for one command: `HIVEMUX_SWARM=0`. One line naming the computer for each run: `HIVEMUX_SWARM_VERBOSE=1`.
+
+## Settings
+
+`~/.config/hivemux-swarm/config.toml` (`add` and `remove` edit the worker list):
+
+```toml
+[master]
+reserve_cores = 2
+reserve_mem_gb = 4
+
+[limits]
+min_disk_gb = 10
+queue_wait_s = 10
+copy_keep_days = 14
+
+[install]
+mode = "on-demand"          # on-demand | eager | ask | off
+
+[[worker]]
+host = "me@pc2.local"
+docker = "auto"             # auto (OrbStack when there, else Docker Desktop) | orbstack | docker
+```
+
+In a project, `.hivemux-swarm.toml` (optional; having one also turns the project on):
+
+```toml
+[commands]
+add = ["make e2e"]          # more commands to send out
+remove = ["npm run dev"]    # keep these here
+
+[results]
+paths = ["coverage", "test-results"]   # brought back after a run
+
+[ports]
+needs = [5432, 6379]        # master ports a worker must reach as localhost (your database)
+
+[files]
+env = true                  # send .env* files to workers
+```
+
+The commands sent out by default are in [share/commands.toml](share/commands.toml).
+
+## Permissions
+
+Claude Code checks its permission rules against the command a hook returns. The hook therefore says "allow" only
+when your rules allowed the original command; otherwise Claude Code asks as it always does, showing the wrapped
+command. A command your deny rules match is never rewritten. In auto mode the hook leaves the decision to auto
+mode.
+
+## Copies on workers
+
+A worker keeps copies under `~/hivemux-swarm.noindex/` (the master's path below it), so they stay out of that
+Mac's own folders, and Spotlight skips them: a folder whose name ends in `.noindex` is not indexed, so a first copy
+and its `node_modules` do not keep `mds` busy. Paths in the output are mapped back to the master's. `root = "/"`
+for a worker keeps the master's paths as they are; if the same path there holds the worker's own files, that
+copy goes under `~/hivemux-swarm.noindex/` after all. The worker's own files are never touched. Copies unused for 14 days are removed.
+
+## Tests
+
+`tests/run` starts fake workers (sshd on 127.0.0.1, and a Linux container when Docker answers) and runs every
+scenario above: placement, exit codes, results, a worker dying mid-run, cancel, a stuck scheduler, the hook,
+port relays and Docker.
+
+## License
+
+MIT

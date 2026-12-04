@@ -1,0 +1,1137 @@
+#!/usr/bin/env python3
+"""hivemux swarm: run Claude's tests, builds, dev servers and Docker on whichever Mac has room.
+hivemux swarm: Claude 가 돌리는 테스트, 빌드, 개발 서버, Docker 를 여유 있는 Mac 에서 돌린다.
+
+Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works with or without it):
+  run [--on NODE] [--kind short|long|docker] -c 'CMD'   run a command where there is room (the hook uses this)
+  run [--on NODE] -- CMD ARGS...
+  add [HOST] [--name N] [--port P] [--identity FILE] [--root DIR] [--docker auto|orbstack|docker]
+           [--ssh-opt OPTION]...  check a Mac over ssh and add it as a worker; without HOST it prints
+                                  one line to paste on the new Mac, which sets everything up
+  remove NAME|HOST                drop a worker and its copies
+  status [--json]                 every computer: load, memory, disk, jobs, queue, copies, installs, ports
+  doctor                          check connections, tools, copies, the hook and the scheduler
+  on [DIR] / off [DIR]            let the hook send this project's commands out (or stop)
+  install NODE TOOL               install a tool on a worker the way it is installed here
+  hook install|uninstall|status   the Claude Code PreToolUse hook in ~/.claude/settings.json
+  daemon start|stop|restart|install|uninstall|log
+                                  the scheduler (started on demand; install = launchd at login)
+Off for one command: HIVEMUX_SWARM=0.
+"""
+import fcntl, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
+import swarm_common as C  # noqa: E402
+import swarm_tui as T  # noqa: E402
+from swarm_tui import cut_middle, table  # noqa: E402
+
+# How the user reaches this command: `hivemux swarm` when hivemux is installed, else `hivemux-swarm` on its own.
+# Messages name it that way. / 사용자가 이 명령을 부르는 이름: hivemux 가 있으면 `hivemux swarm`, 없으면 `hivemux-swarm`.
+ME = "hivemux swarm" if shutil.which("hivemux") else "hivemux-swarm"
+_print = print
+
+
+def print(*args, **kw):  # noqa: A001
+    _print(*(re.sub(r"\bhivemux swarm(?= [a-z]|`| command)", ME, a)
+             if isinstance(a, str) and ME != "hivemux swarm" else a for a in args), **kw)
+
+DAEMON = os.path.join(os.path.dirname(HERE), "libexec", "hivemux-swarmd")
+MARK = b"\x1eswarm"
+
+
+def note(text):
+    sys.stderr.write("[swarm] %s\n" % text)
+    sys.stderr.flush()
+
+
+# ====================================================================== talking to the scheduler / 배정 담당과
+class Link:
+    def __init__(self, s):
+        self.s = s
+        self.f = s.makefile("rb")
+        self.lock = threading.Lock()
+
+    def send(self, obj):
+        with self.lock:
+            self.s.sendall((json.dumps(obj) + "\n").encode())
+
+    def recv(self):
+        line = self.f.readline()
+        if not line:
+            return None
+        return json.loads(line)
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+def connect(timeout=None, start=True):
+    """A Link to the scheduler, starting it when it is not running; None when it does not answer in time.
+    배정 담당과의 Link. 꺼져 있으면 띄운다. 제때 답이 없으면 None."""
+    cfg = C.load_config()
+    timeout = timeout or float(cfg["limits"]["answer_s"])
+
+    hung = []
+
+    def attempt():
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect(C.SOCK)
+        except OSError:
+            s.close()
+            return None
+        try:
+            link = Link(s)
+            link.send({"op": "ping"})
+            if (link.recv() or {}).get("op") == "pong":
+                s.settimeout(None)
+                return link
+        except (OSError, ValueError):
+            pass
+        # it took the connection and did not answer: running but stuck; a new one could not start anyway
+        # 연결은 받고 답이 없다: 떠 있지만 멈춘 것. 새로 띄워도 뜨지 못한다
+        hung.append(1)
+        s.close()
+        return None
+
+    link = attempt()
+    if link or not start or hung:
+        return link
+    start_daemon()
+    deadline = time.time() + max(timeout, 1.0)
+    while time.time() < deadline:
+        time.sleep(0.1)
+        link = attempt()
+        if link:
+            return link
+    return None
+
+
+def start_daemon():
+    C.ensure_dirs()
+    subprocess.Popen([sys.executable, DAEMON], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=open(C.LOG + ".err", "a"), start_new_session=True, cwd="/")
+
+
+def ask(op, **kw):
+    link = connect(timeout=3)
+    if not link:
+        return None
+    link.send(dict(op=op, **kw))
+    r = link.recv()
+    link.close()
+    return r
+
+
+# ====================================================================== run / 실행
+def login_shell():
+    sh = os.environ.get("SHELL") or "/bin/sh"
+    return sh if os.path.exists(sh) else "/bin/sh"
+
+
+def run_local(cmd, env=None, why=None):
+    if why:
+        note(why)
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    e["HIVEMUX_SWARM"] = "0"
+    p = subprocess.Popen([login_shell(), "-c", cmd], env=e)
+    return wait_child(p)
+
+
+class Stopped(Exception):
+    pass
+
+
+STOP = {"sig": None}
+
+
+def on_signal(sig, _frame):
+    STOP["sig"] = sig
+    raise Stopped()
+
+
+def wait_child(p, on_stop=None):
+    try:
+        return p.wait()
+    except Stopped:
+        try:
+            p.send_signal(STOP["sig"] or signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if on_stop:
+            on_stop()
+        try:
+            p.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        return 128 + (STOP["sig"] or signal.SIGTERM)
+
+
+class Filter:
+    """Carries a worker's output to ours: worker paths become master paths, and swarm's own lines
+    (exit code, ports) are taken out of stderr.
+    일꾼의 출력을 이쪽으로 나른다: 일꾼 경로는 마스터 경로로, swarm 자신의 줄 (종료 코드, 포트) 은 표준 에러에서 뺀다."""
+
+    def __init__(self, src, dst, mapping, marks):
+        self.src, self.dst, self.marks = src, dst, marks
+        self.map = [(a.encode(), b.encode()) for a, b in mapping] if mapping else None
+        self.on_mark = None
+        self.t = threading.Thread(target=self.pump, daemon=True)
+        self.t.start()
+
+    def out(self, data):
+        if self.map:
+            for a, b in self.map:
+                data = data.replace(a, b)
+        try:
+            self.dst.write(data)
+            self.dst.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+
+    def pump(self):
+        buf = b""
+        while True:
+            try:
+                chunk = os.read(self.src.fileno(), 65536)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            if not self.marks:
+                self.out(chunk)
+                continue
+            buf += chunk
+            while True:
+                i = buf.find(b"\x1e")
+                if i < 0:
+                    self.out(buf)
+                    buf = b""
+                    break
+                if i > 0:
+                    self.out(buf[:i])
+                    buf = buf[i:]
+                j = buf.find(b"\n")
+                if j < 0:
+                    if not buf.startswith(MARK[:len(buf)]) and not buf.startswith(MARK):
+                        self.out(buf[:1])
+                        buf = buf[1:]
+                        continue
+                    break
+                line, buf = buf[:j], buf[j + 1:]
+                if line.startswith(MARK):
+                    if self.on_mark:
+                        self.on_mark(line[len(MARK):].decode(errors="replace").strip())
+                else:
+                    self.out(line + b"\n")
+        if buf:
+            self.out(buf)
+
+
+def parse_mark(text):
+    out = {}
+    for kv in text.split():
+        k, _, v = kv.partition("=")
+        out[k] = v
+    return out
+
+
+def run_remote(link, placed, cmd, kind):
+    """Run on a worker over the pooled connection; ('exit', code, stats) or ('lost', None, None).
+    풀 연결로 일꾼에서 실행. ('exit', 코드, 통계) 또는 ('lost', None, None)."""
+    env = dict(placed.get("env") or {})
+    args = ["python3", placed["agent"], "exec", "--job", placed["id"], "--cwd", placed["cwd"], "--env",
+            json.dumps(env)]
+    if kind == "long":
+        args += ["--ports", "1"]
+    args += ["--", cmd]
+    argv = placed["ssh"] + [" ".join(shlex.quote(a) for a in args)]
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result = {}
+    blocked = []
+
+    def mark(text):
+        m = parse_mark(text)
+        if "exit" in m:
+            result.update(m)
+        elif "ports" in m:
+            ports = [int(x) for x in m["ports"].split(",") if x]
+            if ports:
+                link.send({"op": "ports", "listen": ports})
+
+    def replies():
+        while True:
+            try:
+                r = link.recv()
+            except (OSError, ValueError):
+                return
+            if r is None:
+                return
+            if r.get("op") == "ports":
+                for port, st in r.get("result", {}).items():
+                    if st == "ok":
+                        note("localhost:%s on this computer now reaches the dev server on %s" % (port, placed["node"]))
+                    else:
+                        note("port %s is already in use on this computer (%s); stopping the job, as it would "
+                             "fail here" % (port, st))
+                        blocked.append(port)
+                        try:
+                            p.terminate()
+                        except ProcessLookupError:
+                            pass
+
+    out = Filter(p.stdout, sys.stdout.buffer, placed.get("map"), marks=False)
+    err = Filter(p.stderr, sys.stderr.buffer, placed.get("map"), marks=True)
+    err.on_mark = mark
+    if kind == "long":
+        threading.Thread(target=replies, daemon=True).start()
+    rc = wait_child(p)
+    out.t.join(5)
+    err.t.join(5)
+    if "exit" in result:
+        code = int(result["exit"])
+        if blocked:
+            code = 1
+        return "exit", code, {"secs": float(result.get("secs", 0)), "cpu": float(result.get("cpu", 0)),
+                              "rss": float(result.get("rss", 0)), "exit": code}
+    if STOP["sig"]:
+        return "exit", rc, None
+    if blocked:
+        return "exit", 1, None
+    return "lost", None, None
+
+
+def fetch_results(placed, root):
+    """Bring the project's [results] paths back: into a temp folder, then swapped in at once, one path at a time.
+    [results] 경로를 가져온다: 임시 폴더로 받은 뒤 한 번에 바꿔 끼운다. 경로마다 하나씩."""
+    for rel in placed.get("results") or []:
+        rel = rel.strip("/")
+        if not rel or ".." in rel.split("/"):
+            continue
+        dest = os.path.join(root, rel)
+        os.makedirs(C.LOCKS, exist_ok=True)
+        lockf = open(os.path.join(C.LOCKS, "results-" + C.project_id(dest)), "w")
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        try:
+            tmp = tempfile.mkdtemp(prefix=".swarm-", dir=os.path.dirname(dest) or root)
+            ssh = placed["ssh"]
+            rsh = " ".join(shlex.quote(x) for x in ssh[:-1])
+            src = "%s:%s/%s/" % (ssh[-1], placed["remote_root"], rel)
+            r = subprocess.run(["rsync", "-a", "-e", rsh, src, tmp + "/"], capture_output=True, text=True)
+            if r.returncode != 0:
+                shutil.rmtree(tmp, ignore_errors=True)
+                if "No such file" not in r.stderr and "does not exist" not in r.stderr:
+                    note("could not bring back %s: %s" % (rel, r.stderr.strip()[-200:]))
+                continue
+            old = None
+            if os.path.lexists(dest):
+                old = dest + ".swarm-old-%d" % os.getpid()
+                os.rename(dest, old)
+            os.rename(tmp, dest)
+            if old:
+                shutil.rmtree(old, ignore_errors=True) if os.path.isdir(old) else os.unlink(old)
+        finally:
+            fcntl.flock(lockf, fcntl.LOCK_UN)
+            lockf.close()
+
+
+def cmd_run(argv):
+    on, kind, cmd = None, None, None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--on":
+            on, i = argv[i + 1], i + 2
+        elif a == "--kind":
+            kind, i = argv[i + 1], i + 2
+        elif a == "-c":
+            cmd, i = argv[i + 1], i + 2
+        elif a == "--":
+            cmd = " ".join(shlex.quote(x) for x in argv[i + 1:]) if len(argv[i + 1:]) != 1 else argv[i + 1]
+            break
+        else:
+            cmd = " ".join(shlex.quote(x) for x in argv[i:])
+            break
+    if not cmd:
+        print("usage: hivemux swarm run [--on NODE] -c 'CMD'  |  -- CMD ARGS...", file=sys.stderr)
+        return 2
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+    if os.environ.get("HIVEMUX_SWARM") == "0":
+        return run_local(cmd)
+    cwd = os.getcwd()
+    root, settings = C.project_of(cwd)
+    kind = kind or C.kind_of(cmd, settings)
+    link = connect()
+    if not link:
+        return run_local(cmd, why="the scheduler did not answer; running here")
+    req = {"op": "place", "id": "j%x%04x" % (int(time.time() * 1000), os.getpid() & 0xFFFF), "cwd": cwd,
+           "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd) if kind != "docker" else [],
+           "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": []}
+    tries = 0
+    while True:
+        try:
+            link.send(req)
+            placed = None
+            while True:
+                r = link.recv()
+                if r is None:
+                    break
+                if r.get("op") == "queued":
+                    why = r.get("why") or {}
+                    if on:
+                        note("waiting for %s: %s" % (on, why.get(on, "not ready")))
+                    else:
+                        reasons = "; ".join("%s %s" % kv for kv in sorted(why.items()) if kv[0] != "note")
+                        note("waiting: every computer is busy (%s in line%s)" % (r.get("pos"),
+                                                                             "; " + reasons if reasons else ""))
+                elif r.get("op") == "note":
+                    note(r.get("text", ""))
+                elif r.get("op") == "placed":
+                    placed = r
+                    break
+        except Stopped:
+            link.close()
+            return 128 + (STOP["sig"] or signal.SIGTERM)
+        except (OSError, ValueError):
+            placed = None
+        if not placed:
+            link.close()
+            return run_local(cmd, why="lost the scheduler; running here")
+        if os.environ.get("HIVEMUX_SWARM_VERBOSE"):
+            note("on %s (%s cores)" % (placed["node"], placed.get("cores")))
+        for n in placed.get("notes", []):
+            note(n)
+        if placed.get("why", {}).get("note"):
+            note(placed["why"]["note"])
+        t0 = time.time()
+        if placed["master"]:
+            env = dict(placed.get("env") or {})
+            p = subprocess.Popen([login_shell(), "-c", cmd], env=dict(os.environ, HIVEMUX_SWARM="0", **env))
+            rc = wait_child(p)
+            ru = __import__("resource").getrusage(__import__("resource").RUSAGE_CHILDREN)
+            secs = max(time.time() - t0, 0.01)
+            rss = ru.ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20)
+            send_quiet(link, {"op": "done", "exit": rc, "secs": secs, "cpu": (ru.ru_utime + ru.ru_stime) / secs,
+                              "rss": rss, "record": not STOP["sig"]})
+            link.close()
+            return rc
+        if kind == "docker":
+            # the docker CLI runs here and talks to the worker's engine / docker CLI 는 여기서, 엔진은 일꾼
+            note("Docker on %s (%s)" % (placed["node"], placed.get("engine") or "engine"))
+            env = dict(os.environ, HIVEMUX_SWARM="0", DOCKER_HOST=placed["docker"])
+            env.pop("DOCKER_CONTEXT", None)
+            p = subprocess.Popen([login_shell(), "-c", cmd], env=env)
+            rc = wait_child(p)
+            send_quiet(link, {"op": "done", "exit": rc, "record": False})
+            link.close()
+            return rc
+        state, code, stats = run_remote(link, placed, cmd, kind)
+        if state == "exit":
+            if root and placed.get("results") and not STOP["sig"]:
+                fetch_results(placed, root)
+            send_quiet(link, dict(stats or {"exit": code}, op="done", record=bool(stats)))
+            link.close()
+            return code
+        # the worker went away mid-run: a test or build starts again elsewhere; anything else reports it
+        # 실행 중에 일꾼이 사라짐: 테스트·빌드는 다른 곳에서 처음부터, 나머지는 알린다
+        send_quiet(link, {"op": "lost"})
+        tries += 1
+        if kind != "short" or on or tries > 2:
+            note("lost %s during the run" % placed["node"])
+            link.close()
+            return 255
+        note("lost %s during the run: running it again elsewhere" % placed["node"])
+        req = dict(req, exclude=req["exclude"] + [placed["node"]], id=req["id"] + "r%d" % tries)
+
+
+def send_quiet(link, obj):
+    try:
+        link.send(obj)
+    except OSError:
+        pass
+
+
+# ====================================================================== add / remove 일꾼 등록
+def ssh_check(w, script, timeout=30):
+    r = subprocess.run(C.ssh_base(w) + [w["host"], script], capture_output=True, text=True, timeout=timeout,
+                       stdin=subprocess.DEVNULL)
+    return r.returncode, r.stdout, r.stderr
+
+
+def measure_sessions(w):
+    """How many sessions one connection takes before sshd refuses (MaxSessions). / 연결 하나가 받는 세션 수"""
+    d = tempfile.mkdtemp(prefix="swarm-cm-", dir="/tmp")
+    path = os.path.join(d, "m")
+    master = subprocess.Popen(C.ssh_base(w) + ["-M", "-N", "-S", path, "-o", "ControlPersist=no", w["host"]],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            if os.path.exists(path):
+                break
+            time.sleep(0.1)
+        ps = [subprocess.Popen(C.ssh_on(w, path) + [w["host"], "sleep 2; echo ok"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) for _ in range(14)]
+        ok = sum(1 for p in ps if (p.communicate()[0] or b"").strip() == b"ok")
+        return ok
+    finally:
+        master.kill()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def pair_line(pub, url):
+    """The one line to paste on the new worker: lets our key in, waits for Remote Login, tells us where it is.
+    It runs nothing fetched from the network. / 새 일꾼에 붙여 넣을 한 줄: 키 등록, 원격 로그인 대기, 주소 알림.
+    네트워크에서 받은 코드는 실행하지 않는다."""
+    body = pub.split()[1]
+    return ("mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -qF '%s' ~/.ssh/authorized_keys 2>/dev/null || "
+            "echo '%s' >> ~/.ssh/authorized_keys; } && chmod 600 ~/.ssh/authorized_keys && "
+            "{ nc -z -G 2 127.0.0.1 22 2>/dev/null || { echo 'Turn on Remote Login in the window that opens "
+            "(원격 로그인을 켜 주세요)'; open x-apple.systempreferences:com.apple.Sharing-Settings.extension; "
+            "until nc -z -G 2 127.0.0.1 22 2>/dev/null; do sleep 2; done; }; } && "
+            "{ xcode-select -p >/dev/null 2>&1 || xcode-select --install 2>/dev/null; true; } && "
+            "A=\"$(whoami)@$(scutil --get LocalHostName).local\" && "
+            "curl -fsS -m 5 --data-urlencode \"a=$A\" --data-urlencode \"ip=$(ipconfig getifaddr en0 || "
+            "ipconfig getifaddr en1)\" %s >/dev/null && echo 'Done. (완료)' || echo \"Tell the other Mac: "
+            "hivemux-swarm add $A\"" % (body, pub, url))
+
+
+def pair(wait=900):
+    """Wait for a new worker to run the pairing line; returns its candidate addresses, best first.
+    새 일꾼이 한 줄을 실행하기를 기다린다. 쓸 만한 주소를 좋은 순서로 돌려준다."""
+    import http.server, secrets, urllib.parse
+    pub = C.ensure_key()
+    token = secrets.token_urlsafe(12)
+    got = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/" + token:
+                self.send_response(404)
+                self.end_headers()
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            q = urllib.parse.parse_qs(self.rfile.read(min(n, 4096)).decode("utf-8", "replace"))
+            got.update({k: v[0] for k, v in q.items()}, peer=self.client_address[0])
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("0.0.0.0", 0), H)
+    srv.timeout = 1
+    ips = C.local_ips()
+    if not ips:
+        print("  ✗ this Mac has no network address", file=sys.stderr)
+        return None
+    url = "http://%s:%d/%s" % (ips[0], srv.server_address[1], token)
+    line = pair_line(pub, url)
+    print("On the Mac to add, open Terminal and paste this one line:")
+    print("추가할 Mac 에서 터미널을 열고 이 한 줄을 붙여 넣으세요:\n")
+    print(line + "\n")
+    try:
+        subprocess.run(["pbcopy"], input=line, text=True, timeout=5)
+        print("(copied to the clipboard / 클립보드에 복사했습니다)")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    print("waiting ... (Ctrl-C to stop)", flush=True)
+    end = time.time() + wait
+    try:
+        while not got and time.time() < end:
+            srv.handle_request()
+    except KeyboardInterrupt:
+        print()
+        return None
+    finally:
+        srv.server_close()
+    if not got:
+        print("  ✗ nothing came back in %d min" % (wait // 60), file=sys.stderr)
+        return None
+    user = got.get("a", "").split("@")[0]
+    if not re.match(r"^[A-Za-z0-9._-]+$", user):
+        return None
+    cands = [got["a"]] if re.match(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$", got.get("a", "")) else []
+    for ip in (got.get("ip"), got.get("peer")):
+        if ip and re.match(r"^[0-9.]+$", ip) and user + "@" + ip not in cands:
+            cands.append(user + "@" + ip)
+    print("  ✓ %s answered" % (cands[0] if cands else "?"))
+    return cands
+
+
+def cmd_add(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print("usage: hivemux swarm add [HOST] [--name N] [--port P] [--identity FILE] [--root DIR] "
+              "[--docker auto|orbstack|docker]\n  without HOST: prints one line to paste on the new Mac",
+              file=sys.stderr)
+        return 2
+    paired = None
+    if not argv or argv[0].startswith("-"):
+        paired = pair()
+        if not paired:
+            return 1
+        w = {"host": paired[0], "identity": C.KEY}
+        i = 0
+    else:
+        w = {"host": argv[0]}
+        i = 1
+    while i < len(argv):
+        k = argv[i].lstrip("-")
+        if k in ("name", "port", "identity", "root", "docker") and i + 1 < len(argv):
+            w[k] = int(argv[i + 1]) if k == "port" else argv[i + 1]
+            i += 2
+        elif k == "ssh-opt" and i + 1 < len(argv):
+            w.setdefault("ssh_opts", []).append(argv[i + 1])
+            i += 2
+        else:
+            print("unknown option %s" % argv[i], file=sys.stderr)
+            return 2
+    w.setdefault("name", C.worker_name(w["host"]))
+    cfg = C.load_config()
+    if any(x["name"] == w["name"] for x in cfg["worker"]):
+        print("%s is already a worker (hivemux swarm remove %s first)" % (w["name"], w["name"]), file=sys.stderr)
+        return 1
+    print("checking %s ..." % w["host"])
+    try:
+        rc, out, err = ssh_check(w, "echo ok", timeout=20)
+    except subprocess.TimeoutExpired:
+        rc, out, err = 255, "", "timed out"
+    tries = [dict(w, host=h) for h in (paired or [])[1:]]
+    if not paired and "identity" not in w and os.path.exists(C.KEY):
+        tries.append(dict(w, identity=C.KEY))  # paired before, but the answer never came back / 전에 한 줄을 실행함
+    while (rc != 0 or "ok" not in out) and tries:
+        w = tries.pop(0)
+        try:
+            rc, out, err = ssh_check(w, "echo ok", timeout=20)
+        except subprocess.TimeoutExpired:
+            rc, out, err = 255, "", "timed out"
+    if rc != 0 or "ok" not in out:
+        print("  ✗ cannot log in without a password: %s" % (err.strip() or "ssh failed"))
+        if paired:
+            print("    On that Mac: System Settings → General → Sharing → Remote Login → (i) →"
+                  " Allow access for: All users")
+        else:
+            print("    Run  hivemux swarm add  with no host: it prints one line to paste on %s" % w["host"])
+        return 1
+    print("  ✓ ssh login")
+    probe = ("echo HOME=$HOME; python3 -c \"import sys; sys.exit(sys.version_info < (3, 8))\" 2>/dev/null && echo PY=1; uname -s | sed 's/^/OS=/'; "
+             "sysctl -n hw.ncpu 2>/dev/null | sed 's/^/CPU=/'; pmset -g 2>/dev/null | awk '$1==\"sleep\"{print \"SLEEP=\"$2}'; "
+             "df -g ~ 2>/dev/null | awk 'NR==2{print \"DISK=\"$4}'; "
+             "for t in brew mise docker orb rsync git; do PATH=$HOME/.local/share/mise/shims:/opt/homebrew/bin:"
+             "/usr/local/bin:$PATH command -v $t >/dev/null && echo HAS=$t; done; "
+             "test -S $HOME/.orbstack/run/docker.sock && echo SOCK=orbstack; "
+             "test -S $HOME/.docker/run/docker.sock && echo SOCK=docker; true")
+    rc, out, err = ssh_check(w, probe)
+    info, has = {}, set()
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        if k == "HAS":
+            has.add(v)
+        else:
+            info[k] = v
+    if not info.get("PY"):
+        print("  ✗ python3 is missing there: run  xcode-select --install  on %s" % w["host"])
+        return 1
+    print("  ✓ python3, %s cores, %s GB free disk" % (info.get("CPU", "?"), info.get("DISK", "?")))
+    if info.get("SLEEP") not in (None, "0"):
+        print("  ! it sleeps after %s min idle; jobs move elsewhere while it sleeps "
+              "(System Settings → Energy: prevent automatic sleeping)" % info["SLEEP"])
+    if "rsync" not in has:
+        print("  ✗ rsync is missing there")
+        return 1
+    print("  ✓ tools there: %s" % (", ".join(sorted(has)) or "none of brew, mise, docker"))
+    if "orb" in has or info.get("SOCK") == "orbstack":
+        print("  ✓ Docker engine: OrbStack" + (" (docker = %s)" % w["docker"] if w.get("docker") else ""))
+    elif "docker" in has:
+        print("  ✓ Docker engine: Docker Desktop")
+    else:
+        print("  · no Docker engine; with install on-demand, OrbStack is installed when a Docker job needs it")
+    print("  · copies go under %s/ there (Spotlight skips it; output paths are mapped back)" % C.copy_root(w))
+    n = measure_sessions(w)
+    if n:
+        w_limit = max(2, min(8, n - 2))
+        print("  ✓ one connection takes %d sessions; using %d" % (n, w_limit))
+        st_path = os.path.join(C.WORKERS, w["name"] + ".json")
+        st = C.read_json(st_path, {}) or {}
+        st["sessions_per_conn"] = w_limit
+        C.ensure_dirs()
+        C.write_json(st_path, st)
+    print("  · files sent there: what git tracks, plus .env* files (secrets land on its disk; turn off per "
+          "project with [files] env = false in .hivemux-swarm.toml)")
+    cfg["worker"].append(w)
+    C.write_config(cfg)
+    r = ask("reload")
+    print("added %s%s" % (w["name"], "" if r else " (the scheduler starts with the next command)"))
+    print("next: hivemux swarm on   (in a project folder), then  hivemux swarm hook install")
+    return 0
+
+
+def cmd_remove(argv):
+    if not argv:
+        print("usage: hivemux swarm remove NAME|HOST", file=sys.stderr)
+        return 2
+    cfg = C.load_config()
+    keep, gone = [], None
+    for w in cfg["worker"]:
+        if argv[0] in (w["name"], w["host"]):
+            gone = w
+        else:
+            keep.append(w)
+    if not gone:
+        print("no worker %s" % argv[0], file=sys.stderr)
+        return 1
+    st = C.read_json(os.path.join(C.WORKERS, gone["name"] + ".json"), {}) or {}
+    for root in list((st.get("used_roots") or {}).keys()):
+        r = ask("rmcopy", node=gone["name"], root=root)
+        print("  %s copy of %s" % ("removed" if r and r.get("ok") else "could not remove", root))
+    # its beacon login item, and the key pairing let in / 알림 로그인 항목과, 한 줄 붙여 넣기가 등록한 키
+    script = ("python3 %s beacon-remove >/dev/null 2>&1; " % C.agent_remote(gone))
+    if gone.get("identity") == C.KEY and os.path.exists(C.KEY + ".pub"):
+        with open(C.KEY + ".pub") as f:
+            body = f.read().split()[1]
+        script += ("f=~/.ssh/authorized_keys; [ -f $f ] && grep -vF %s $f > $f.swarm-tmp; "
+                   "[ -f $f.swarm-tmp ] && chmod 600 $f.swarm-tmp && mv $f.swarm-tmp $f; " % shlex.quote(body))
+    try:
+        rc, _, _ = ssh_check(gone, script + "echo ok", timeout=20)
+        print("  %s its beacon and swarm's key there" % ("removed" if rc == 0 else "could not remove"))
+    except subprocess.TimeoutExpired:
+        print("  could not reach it to remove its beacon and swarm's key")
+    subprocess.run(["ssh-keygen", "-R", C.host_alias(gone["name"]), "-f", C.KNOWN],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    cfg["worker"] = keep
+    C.write_config(cfg)
+    try:
+        os.unlink(os.path.join(C.WORKERS, gone["name"] + ".json"))
+    except FileNotFoundError:
+        pass
+    ask("reload")
+    print("removed %s" % gone["name"])
+    return 0
+
+
+# ====================================================================== status / doctor 상태와 점검
+def node_state(n):
+    """A computer's state for the status glyph, and the word for it / 상태 기호에 쓸 컴퓨터 상태와 그 낱말"""
+    m = n.get("m") or {}
+    if not n["connected"] or not m:
+        return "bad", n.get("problem") or "not connected"
+    bad = [s for s in list((n.get("ready") or {}).values()) + list((n.get("installing") or {}).values())
+           if s.startswith("failed") or s == "occupied"]
+    if bad:
+        return "warn", bad[0]
+    if any(s not in ("ready", "done") for s in list((n.get("ready") or {}).values()) +
+           list((n.get("installing") or {}).values())):
+        return "setup", "setting up"
+    if n["jobs"]:
+        return "busy", "running"
+    return "ok", "ready"
+
+
+def status_lines(st, ui):
+    """The status screen: one summary line, the computers (problems first), what each is setting up, the queue and
+    the forwarded ports. / 상태 화면: 요약 한 줄, 컴퓨터 (문제 있는 것 먼저), 준비 중인 것, 대기열, 포워딩한 포트."""
+    nodes = st["nodes"]
+    order = {"bad": 1, "warn": 2, "setup": 3, "busy": 4, "ok": 4}
+    states = {n["name"]: node_state(n) for n in nodes}
+    nodes = sorted(nodes, key=lambda n: (not n.get("master"), order[states[n["name"]][0]],
+                                         -(n["cpu_cap"] - n["cpu_used"])))
+    running = sum(len(n["jobs"]) for n in nodes)
+    counts = {}
+    for k, _ in states.values():
+        counts[k] = counts.get(k, 0) + 1
+    words = [("%d %s" % (counts[k], w)) for k, w in (("ok", "ready"), ("busy", "busy"), ("setup", "setting up"),
+                                                     ("warn", "need a look"), ("bad", "unreachable")) if counts.get(k)]
+    L = [ui.bold("swarm") + "  %d computer%s: %s · %d running · %d waiting · %d port%s" % (
+        len(nodes), "" if len(nodes) == 1 else "s", ", ".join(words), running, len(st["queue"]),
+        len(st["ports"]), "" if len(st["ports"]) == 1 else "s"), ""]
+    cells = 12 if ui.width >= 110 else 8
+    name_w = max(12, min(28, ui.width // 4))
+    rows = [["", ui.dim("COMPUTER"), ui.dim("CPU"), ui.dim("cores"), ui.dim("MEMORY"), "",
+             ui.dim("DISK FREE"), ui.dim("JOBS"), ui.dim("SSH"), ui.dim("DOCKER")]]
+    subs = {}
+    for n in nodes:
+        m = n.get("m") or {}
+        k, word = states[n["name"]]
+        name = cut_middle(n["name"], name_w) if ui.tty else n["name"]
+        if k == "bad":
+            rows.append([ui.glyph(k), name, ui.red(word)])
+            continue
+        busy = m.get("cpu_busy", n["cpu_used"])
+        mem_seen = m.get("mem_total", 0) - m.get("mem_free", 0)
+        cores, mem_t = m.get("cores", n["cpu_cap"]), m.get("mem_total", n["mem_cap"])
+        of = lambda cap, tot: "" if cap >= tot else ui.dim(" of %s" % T.num(tot))
+        conns = [c for c in (n.get("conns") or []) if c["alive"]]
+        rows.append([ui.glyph(k), name,
+                     ui.bar(busy, n["cpu_used"] - busy, n["cpu_cap"], cores, cells),
+                     "%.1f/%s%s" % (n["cpu_used"], T.num(n["cpu_cap"]), of(n["cpu_cap"], cores)),
+                     ui.bar(mem_seen, n["mem_used"] - mem_seen, n["mem_cap"], mem_t, cells),
+                     "%.1f/%s GB%s" % (n["mem_used"], T.num(round(n["mem_cap"], 1)), of(n["mem_cap"], mem_t)),
+                     "%.0f GB" % m.get("disk_free", 0), str(len(n["jobs"])),
+                     ui.dim("-") if n.get("master") else str(len(conns)),
+                     n["docker"] if n.get("docker") else ui.dim("-")])
+        sub = []
+        for root, s in sorted((n.get("ready") or {}).items()):
+            if s != "ready":
+                g = "warn" if s.startswith("failed") or s == "occupied" else "setup"
+                sub.append([ui.glyph(g), "copy", os.path.basename(root), ui.yellow(s) if g == "warn" else s])
+        for spec, s in sorted((n.get("installing") or {}).items()):
+            if s != "done":
+                g = "warn" if s.startswith("failed") else "setup"
+                sub.append([ui.glyph(g), "install", spec, ui.yellow(s) if g == "warn" else s])
+        if n.get("missing"):
+            sub.append([ui.glyph("idle"), ui.dim("installs when needed"), ui.dim(" ".join(n["missing"]))])
+        subs[len(rows) - 1] = sub
+    # too wide: drop DOCKER, then SSH, then DISK FREE / 너무 넓으면 DOCKER, SSH, DISK FREE 순으로 뺀다
+    keep = list(range(10))
+    while keep[-1] >= 6 and max(T.width(x) for x in table([[r[i] for i in keep if i < len(r)] for r in rows])) > ui.width:
+        keep.pop()
+    rows = [[r[i] for i in keep if i < len(r)] for r in rows]
+    lines = table(rows, right=(6, 7))
+    for i, line in enumerate(lines):
+        L.append(line)
+        for sl in table(subs.get(i, [])):
+            L.append("    " + sl)
+    L.append("")
+    L.append(ui.bold("WAITING") + (" (%d)" % len(st["queue"]) if st["queue"] else "  " + ui.dim("none")))
+    q = []
+    for i, w in enumerate(st["queue"], 1):
+        why = "; ".join("%s: %s" % (k, v) for k, v in (w.get("why") or {}).items() if v != "excluded")
+        q.append([str(i), os.path.basename(w.get("project") or "") or "-", T.dur(w["wait"]),
+                  cut_middle(w["cmd"], 40) if ui.tty else w["cmd"], ui.dim(why)])
+    L += ["  " + x for x in table(q, right=(0, 2))]
+    L.append(ui.bold("PORTS") + (" (%d)" % len(st["ports"]) if st["ports"] else "  " + ui.dim("none")))
+    L += ["  " + x for x in table([["localhost:%s" % k, "→", v["node"]] for k, v in
+                                   sorted(st["ports"].items(), key=lambda kv: int(kv[0]))])]
+    if ui.tty:
+        full, part, free, mark = ("█", "▒", "·", "│") if ui.uni else ("#", "=", ".", "|")
+        L += ["", ui.dim("%s in use  %s held for jobs starting  %s free  %s limit (the rest stays with that Mac)" %
+                         (full, part, free, mark))]
+    if ui.width < 10 ** 6:
+        L = [l if T.width(l) <= ui.width else cut_end(l, ui.width) for l in L]
+    return L
+
+
+def cut_end(line, w):
+    """Shorten a line that may hold colour codes to w columns / 색 코드가 든 줄을 w 칸으로"""
+    out, n, i = "", 0, 0
+    while i < len(line):
+        mm = T.ANSI.match(line, i)
+        if mm:
+            out += mm.group(0)
+            i = mm.end()
+            continue
+        cw = T.width(line[i])
+        if n + cw > w - 1:
+            return out + "…\033[0m" if "\033[" in out else out + "…"
+        out += line[i]
+        n += cw
+        i += 1
+    return out
+
+
+def cmd_status(argv):
+    st = ask("status")
+    if not st:
+        print("the scheduler is not running (it starts with the next hivemux swarm command)")
+        return 1
+    if "--json" in argv:
+        print(json.dumps(st, indent=1))
+        return 0
+    ui = T.Style()
+    print("\n".join(status_lines(st, ui) if ui.tty else status_plain(st)))
+    return 0
+
+
+def status_plain(st):
+    """Piped: one tab-separated row per thing, every row saying what it is; no colour, no bars, nothing cut.
+    파이프: 한 줄에 하나씩 탭으로 나누고, 줄마다 무엇인지 적는다. 색, 막대 없이, 자르지 않고."""
+    out = []
+    for n in st["nodes"]:
+        m = n.get("m") or {}
+        k, word = node_state(n)
+        if k == "bad":
+            out.append("\t".join(["computer", n["name"], word]))
+            continue
+        conns = [c for c in (n.get("conns") or []) if c["alive"]]
+        out.append("\t".join(["computer", n["name"], word,
+                              "cpu %.1f/%s of %s" % (n["cpu_used"], T.num(n["cpu_cap"]), m.get("cores", "?")),
+                              "mem %.1f/%s of %s GB" % (n["mem_used"], T.num(round(n["mem_cap"], 1)),
+                                                        T.num(m.get("mem_total", 0))),
+                              "disk %.0f GB free" % m.get("disk_free", 0), "jobs %d" % len(n["jobs"]),
+                              "ssh %d" % len(conns) if not n.get("master") else "ssh -",
+                              "docker %s" % (n.get("docker") or "-")]))
+        for root, s in sorted((n.get("ready") or {}).items()):
+            if s != "ready":
+                out.append("\t".join(["copy", n["name"], root, s]))
+        for spec, s in sorted((n.get("installing") or {}).items()):
+            if s != "done":
+                out.append("\t".join(["install", n["name"], spec, s]))
+        if n.get("missing"):
+            out.append("\t".join(["on-demand", n["name"], " ".join(n["missing"])]))
+    for i, w in enumerate(st["queue"], 1):
+        why = "; ".join("%s: %s" % (k, v) for k, v in (w.get("why") or {}).items() if v != "excluded")
+        out.append("\t".join(["waiting", str(i), w.get("project") or "-", "%.0fs" % w["wait"], w["cmd"], why]))
+    for k, v in sorted(st["ports"].items(), key=lambda kv: int(kv[0])):
+        out.append("\t".join(["port", "localhost:%s" % k, v["node"]]))
+    return out
+
+
+def hook_installed():
+    s = C.read_json(os.path.expanduser("~/.claude/settings.json"), {}) or {}
+    for ent in (s.get("hooks", {}) or {}).get("PreToolUse", []) or []:
+        for h in ent.get("hooks", []) or []:
+            if "hivemux-swarm" in h.get("command", "") and " hook" in h.get("command", ""):
+                return True
+    return False
+
+
+def cmd_doctor(_argv):
+    ok = True
+
+    def line(good, text):
+        nonlocal ok
+        ok = ok and good is not False
+        print("  %s %s" % ({True: "ok    ", False: "✗     ", None: "!     "}[good], text))
+    cfg = C.load_config()
+    line(True if cfg["worker"] else None, "%d worker(s) in %s" % (len(cfg["worker"]), C.CONF))
+    line(bool(shutil.which("rsync")), "rsync here")
+    line(hook_installed() or None, "Claude Code hook %s" % ("installed" if hook_installed() else
+                                                          "not installed (hivemux swarm hook install)"))
+    reg = C.registered()
+    line(True if reg.get("on") else None, "projects on: %s" % (", ".join(reg.get("on", [])) or
+                                                             "none (hivemux swarm on, or a .hivemux-swarm.toml)"))
+    st = ask("status")
+    line(bool(st), "scheduler %s" % ("running, pid %s" % st["pid"] if st else "not answering"))
+    if not st:
+        return 1
+    for n in st["nodes"]:
+        if n["master"]:
+            continue
+        if not n["connected"]:
+            line(False, "%s (%s): %s" % (n["name"], n.get("host"), n.get("problem") or "not connected"))
+            continue
+        line(True, "%s connected, %d connection(s)" % (n["name"], len([c for c in n["conns"] if c["alive"]])))
+        if n.get("missing"):
+            line(None, "%s cannot run yet: %s" % (n["name"], ", ".join(n["missing"])))
+        for root, s in (n.get("ready") or {}).items():
+            if s == "occupied":
+                line(False, "%s: %s already holds files that are not a swarm copy (your own checkout?). Set "
+                            "root for this worker in %s" % (n["name"], root, C.CONF))
+            elif s.startswith("failed"):
+                line(False, "%s copy of %s: %s" % (n["name"], root, s))
+        for spec, s in (n.get("installing") or {}).items():
+            if s.startswith("failed"):
+                line(False, "%s install %s: %s" % (n["name"], spec, s))
+        if (n.get("m") or {}).get("disk_free", 99) < cfg["limits"]["min_disk_gb"]:
+            line(False, "%s disk below %s GB" % (n["name"], cfg["limits"]["min_disk_gb"]))
+    return 0 if ok else 1
+
+
+# ====================================================================== projects / 프로젝트
+def cmd_on(argv, on=True):
+    d = os.path.realpath(argv[0] if argv else (C.git_root(os.getcwd()) or os.getcwd()))
+    reg = C.registered()
+    reg.setdefault("on", [])
+    reg.setdefault("off", [])
+    for k in ("on", "off"):
+        if d in reg[k]:
+            reg[k].remove(d)
+    reg["on" if on else "off"].append(d)
+    C.ensure_dirs()
+    C.write_json(C.PROJECTS, reg)
+    print("%s: %s" % (d, "commands go to the swarm" if on else "commands stay here"))
+    return 0
+
+
+def cmd_install(argv):
+    if len(argv) != 2:
+        print("usage: hivemux swarm install NODE TOOL", file=sys.stderr)
+        return 2
+    r = ask("install", node=argv[0], tool=argv[1])
+    if not r:
+        print("the scheduler is not running", file=sys.stderr)
+        return 1
+    if r.get("queued"):
+        print("installing %s on %s (%s); watch with hivemux swarm status" % (argv[1], argv[0], r.get("spec")))
+        return 0
+    print("cannot install %s on %s: %s" % (argv[1], argv[0], "unknown worker or install method" if r.get("spec")
+                                           is None else "recent install failed; see hivemux swarm doctor"))
+    return 1
+
+
+# ====================================================================== the Claude Code hook / 훅
+def stable_path():
+    """This script's path without a Homebrew version in it, so the hook survives upgrades.
+    Homebrew 버전이 들어가지 않은 이 스크립트의 경로. 업그레이드해도 훅이 그대로 동작한다."""
+    p = os.path.realpath(__file__)
+    m = re.match(r"^(.*)/Cellar/hivemux-swarm/[^/]+/(.*)$", p)
+    if m:
+        opt = "%s/opt/hivemux-swarm/%s" % (m.group(1), m.group(2))
+        if os.path.exists(opt):
+            return opt
+    return p
+
+
+def self_command():
+    on_path = shutil.which("hivemux-swarm")
+    if on_path and os.path.realpath(on_path) == os.path.realpath(__file__):
+        return "hivemux-swarm"
+    return shlex.quote(stable_path())
+
+
+def cmd_hook(argv):
+    if argv and argv[0] in ("install", "uninstall", "status"):
+        return hook_settings(argv[0])
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    out = decide(data)
+    if out:
+        print(json.dumps(out))
+    return 0
+
+
+def decide(data):
+    """The PreToolUse answer for a Bash call, or None to leave it alone.
+    Permission rules are checked against what the hook returns, so it says "allow" only when the original
+    command was allowed by the user's rules; otherwise Claude Code asks as usual (or auto mode decides).
+    Bash 호출에 대한 PreToolUse 답. 손대지 않으면 None. 권한 규칙은 훅이 돌려준 명령으로 따지므로, 원래 명령이
+    사용자의 규칙으로 허용될 때만 "allow" 라고 한다. 아니면 평소처럼 묻는다 (auto 모드는 스스로 정한다)."""
+    if data.get("tool_name") != "Bash" or os.environ.get("HIVEMUX_SWARM") == "0":
+        return None
+    ti = data.get("tool_input") or {}
+    cmd = (ti.get("command") or "").strip()
+    cwd = data.get("cwd") or os.getcwd()
+    if not cmd or re.match(r"^(\S*/)?hivemux(-swarm| swarm)\b", cmd) or "HIVEMUX_SWARM=0" in cmd:
+        return None
+    if not C.load_config()["worker"]:
+        return None
+    root, settings = C.project_of(cwd)
+    if not root or not C.heavy(cmd, settings):
+        return None
+    if C.denied_by_rules(cmd, cwd):
+        return None
+    new = dict(ti, command="%s run -c %s" % (self_command(), shlex.quote(cmd)))
+    out = {"hookEventName": "PreToolUse", "updatedInput": new}
+    mode = data.get("permission_mode") or ""
+    if mode == "bypassPermissions" or (mode != "auto" and C.allowed_by_rules(cmd, cwd)):
+        out["permissionDecision"] = "allow"
+        out["permissionDecisionReason"] = "hivemux swarm: same command, run where there is room"
+    return {"hookSpecificOutput": out}
+
+
+def hook_settings(what):
+    path = os.path.expanduser("~/.claude/settings.json")
+    s = C.read_json(path, {}) or {}
+    hooks = s.setdefault("hooks", {})
+    pre = hooks.setdefault("PreToolUse", [])
+    mine = lambda h: "hivemux-swarm" in h.get("command", "") and h.get("command", "").rstrip().endswith(" hook")
+    if what == "status":
+        print("installed" if hook_installed() else "not installed")
+        return 0
+    for ent in pre:
+        ent["hooks"] = [h for h in ent.get("hooks", []) if not mine(h)]
+    pre[:] = [e for e in pre if e.get("hooks")]
+    if what == "install":
+        pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": "%s hook" %
+                                                  shlex.quote(stable_path()), "timeout": 10}]})
+    if not pre:
+        hooks.pop("PreToolUse")
+    if not hooks:
+        s.pop("hooks")
+    if os.path.exists(path):
+        bdir = os.path.join(C.DATA, "backups")
+        os.makedirs(bdir, exist_ok=True)
+        shutil.copy2(path, os.path.join(bdir, "settings.json.%s" % time.strftime("%Y%m%d-%H%M%S")))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    C.write_json(path, s)
+    print("hook %s (%s); Claude sessions started from now on use it" % ("installed" if what == "install" else
+                                                                       "removed", path))
+    return 0
+
+
+# ====================================================================== daemon / 배정 담당 관리
+PLIST = os.path.expanduser("~/Library/LaunchAgents/dev.hivemux.swarmd.plist")
+
+
+def cmd_daemon(argv):
+    what = argv[0] if argv else "status"
+    if what == "start":
+        for _ in range(3):
+            if connect(timeout=3):
+                print("running")
+                return 0
+        print("did not start; see %s" % C.LOG)
+        return 1
+    if what in ("stop", "restart"):
+        st = ask("status")
+        if st:
+            os.kill(st["pid"], signal.SIGTERM)
+            for _ in range(100):
+                try:
+                    os.kill(st["pid"], 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+        if what == "restart":
+            return cmd_daemon(["start"])
+        print("stopped")
+        return 0
+    if what == "log":
+        os.execvp("tail", ["tail", "-n", "60", C.LOG])
+    if what == "install":
+        os.makedirs(os.path.dirname(PLIST), exist_ok=True)
+        with open(PLIST, "w") as f:
+            f.write("""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.hivemux.swarmd</string>
+  <key>ProgramArguments</key><array><string>%s</string><string>%s</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict></plist>
+""" % (sys.executable, DAEMON, C.LOG + ".err"))
+        cmd_daemon(["stop"])
+        subprocess.run(["launchctl", "bootstrap", "gui/%d" % os.getuid(), PLIST], capture_output=True)
+        print("the scheduler now starts at login (%s)" % PLIST)
+        return 0
+    if what == "uninstall":
+        subprocess.run(["launchctl", "bootout", "gui/%d/dev.hivemux.swarmd" % os.getuid()], capture_output=True)
+        try:
+            os.unlink(PLIST)
+        except FileNotFoundError:
+            pass
+        print("removed %s" % PLIST)
+        return 0
+    st = ask("status")
+    print("running, pid %s, up %ss" % (st["pid"], st["since"]) if st else "not running")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    table = {"run": cmd_run, "add": cmd_add, "remove": cmd_remove, "status": cmd_status, "doctor": cmd_doctor,
+             "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook,
+             "daemon": cmd_daemon}
+    if cmd not in table:
+        print("unknown command %s (hivemux swarm help)" % cmd, file=sys.stderr)
+        return 2
+    return table[cmd](rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

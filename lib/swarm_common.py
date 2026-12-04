@@ -1,0 +1,757 @@
+"""Shared by hivemux-swarm (the command) and hivemux-swarmd (the scheduler): paths, settings, which commands go out,
+which tools they need, how many cores a tool may take.
+hivemux-swarm (명령) 과 hivemux-swarmd (배정 담당) 가 함께 쓴다: 경로, 설정, 어떤 명령을 보낼지, 명령에 필요한 도구,
+도구가 쓸 코어 수.
+
+Python 3.9, standard library only (macOS ships 3.9 with the command line tools).
+"""
+import hashlib, json, os, re, shlex, socket, subprocess
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+AGENT = os.path.join(ROOT, "agent", "hivemux-swarm-agent")
+SHARE = os.path.join(ROOT, "share")
+
+# HIVEMUX_SWARM_HOME puts settings and state in one folder (tests, a second cluster)
+# HIVEMUX_SWARM_HOME 은 설정과 상태를 한 폴더에 둔다 (시험, 두 번째 클러스터)
+_home = os.environ.get("HIVEMUX_SWARM_HOME")
+CONF_DIR = os.path.join(_home, "config") if _home else os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "hivemux-swarm")
+DATA = os.path.join(_home, "data") if _home else os.path.join(
+    os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "hivemux-swarm")
+CONF = os.path.join(CONF_DIR, "config.toml")
+SOCK = os.path.join(DATA, "sock")
+CM = os.path.join(DATA, "cm")
+LOG = os.path.join(DATA, "swarmd.log")
+HISTORY = os.path.join(DATA, "history.sqlite")
+WORKERS = os.path.join(DATA, "workers")
+PROJECTS = os.path.join(DATA, "projects.json")
+LOCKS = os.path.join(DATA, "locks")
+KEY = os.path.join(DATA, "id_ed25519")  # swarm's own ssh key / swarm 전용 ssh 키
+# workers' host keys, filed under their names (not addresses), so a worker that moves is still known and a
+# different machine at its old address is refused / 일꾼 호스트 키. 주소가 아니라 이름으로 적어 둔다: 주소가 바뀌어도
+# 알아보고, 옛 주소에 있는 다른 기계는 거절한다
+KNOWN = os.path.join(DATA, "known_hosts")
+PROJECT_FILE = ".hivemux-swarm.toml"
+
+
+def ensure_dirs():
+    for d in (CONF_DIR, DATA, CM, WORKERS, LOCKS):
+        os.makedirs(d, exist_ok=True)
+    os.chmod(CM, 0o700)
+
+
+# ------------------------------------------------------------------ a small TOML reader / 작은 TOML 읽기
+# Enough for these files: [table], [[array.of.tables]], key = string | number | bool | [array], # comments.
+# 이 파일들에 필요한 만큼: [표], [[표 배열]], 키 = 문자열 | 숫자 | 참거짓 | [배열], # 주석.
+def _value(s, where):
+    s = s.strip()
+    if s.startswith('"') or s.startswith("'"):
+        q = s[0]
+        if q == '"':
+            return json.loads(s)
+        return s[1:-1]
+    if s in ("true", "false"):
+        return s == "true"
+    if s.startswith("["):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        items, buf, depth, quote = [], "", 0, None
+        for ch in inner:
+            if quote:
+                buf += ch
+                if ch == quote:
+                    quote = None
+                continue
+            if ch in "\"'":
+                quote = ch
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                if buf.strip():
+                    items.append(_value(buf, where))
+                buf = ""
+                continue
+            buf += ch
+        if buf.strip():
+            items.append(_value(buf, where))
+        return items
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        raise ValueError("%s: cannot read value %r" % (where, s))
+
+
+def _strip_comment(line):
+    out, quote = "", None
+    for ch in line:
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            break
+        out += ch
+    return out.strip()
+
+
+def parse_toml(text, name="toml"):
+    root, cur = {}, None
+    cur = root
+    pending = ""
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = _strip_comment(raw)
+        if pending:
+            line = pending + " " + line
+            pending = ""
+        if not line:
+            continue
+        if line.count("[") > line.count("]") and "=" in line:
+            pending = line
+            continue
+        where = "%s:%d" % (name, n)
+        if line.startswith("[["):
+            path = line.strip("[] ").split(".")
+            t = root
+            for p in path[:-1]:
+                t = t.setdefault(p, {})
+            arr = t.setdefault(path[-1], [])
+            cur = {}
+            arr.append(cur)
+        elif line.startswith("["):
+            t = root
+            for p in line.strip("[] ").split("."):
+                t = t.setdefault(p.strip(), {})
+            cur = t
+        else:
+            k, sep, v = line.partition("=")
+            if not sep:
+                raise ValueError("%s: expected key = value" % where)
+            cur[k.strip().strip('"')] = _value(v, where)
+    return root
+
+
+def read_toml(path):
+    try:
+        with open(path) as f:
+            return parse_toml(f.read(), path)
+    except FileNotFoundError:
+        return {}
+
+
+# ------------------------------------------------------------------ settings / 설정
+DEFAULTS = {
+    "master": {"reserve_cores": 2, "reserve_mem_gb": 4, "use": True, "beacon_port": 47321},
+    "limits": {"min_disk_gb": 10, "sessions_per_conn": 8, "max_conns": 6, "start_conns": 2, "queue_wait_s": 10,
+               "copy_keep_days": 14, "stale_s": 10, "answer_s": 1.0},
+    "install": {"mode": "on-demand"},
+    "worker": [],
+}
+
+
+def load_config():
+    c = read_toml(CONF)
+    out = {}
+    for k, v in DEFAULTS.items():
+        if isinstance(v, dict):
+            out[k] = dict(v)
+            out[k].update(c.get(k, {}) or {})
+        else:
+            out[k] = c.get(k, v)
+    for w in out["worker"]:
+        w.setdefault("name", worker_name(w["host"]))
+    return out
+
+
+def worker_name(host):
+    h = host.split("@")[-1]
+    return re.sub(r"[^A-Za-z0-9_-]", "-", h.split(".")[0]) or "worker"
+
+
+def toml_str(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(toml_str(x) for x in v) + "]"
+    return json.dumps(str(v), ensure_ascii=False)
+
+
+def write_config(c):
+    """Writes the whole file back (comments are not kept). / 파일 전체를 다시 쓴다 (주석은 남지 않는다)."""
+    ensure_dirs()
+    lines = ["# hivemux swarm settings. hivemux swarm add/remove edit the [[worker]] list.",
+             "# hivemux swarm 설정. hivemux swarm add/remove 가 [[worker]] 목록을 고친다.", ""]
+    for sect in ("master", "limits", "install"):
+        lines.append("[%s]" % sect)
+        for k, v in c.get(sect, {}).items():
+            if DEFAULTS.get(sect, {}).get(k) != v:
+                lines.append("%s = %s" % (k, toml_str(v)))
+        lines.append("")
+    for w in c.get("worker", []):
+        lines.append("[[worker]]")
+        for k, v in w.items():
+            lines.append("%s = %s" % (k, toml_str(v)))
+        lines.append("")
+    tmp = CONF + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines))
+    os.replace(tmp, CONF)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------------ projects / 프로젝트
+def git_root(d):
+    try:
+        r = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def registered():
+    return read_json(PROJECTS, {"on": [], "off": []})
+
+
+def project_of(cwd):
+    """(project root, its settings) when cwd is in a project hivemux swarm may send out, else (None, {}).
+    A project is on when it has a .hivemux-swarm.toml, or `hivemux swarm on` listed it; `off` wins.
+    cwd 가 내보내도 되는 프로젝트 안이면 (루트, 설정), 아니면 (None, {}).
+    .hivemux-swarm.toml 이 있거나 `hivemux swarm on` 으로 등록하면 켜진다. `off` 가 이긴다."""
+    cwd = os.path.realpath(cwd)
+    reg = registered()
+    for off in reg.get("off", []):
+        if cwd == off or cwd.startswith(off.rstrip("/") + "/"):
+            return None, {}
+    d = cwd
+    while True:
+        f = os.path.join(d, PROJECT_FILE)
+        if os.path.isfile(f):
+            return d, read_toml(f)
+        if d in reg.get("on", []):
+            return d, {}
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return None, {}
+
+
+def project_id(root):
+    return os.path.basename(root) + "-" + hashlib.sha1(root.encode()).hexdigest()[:6]
+
+
+# ------------------------------------------------------------------ commands / 명령
+DEFAULT_COMMANDS = os.path.join(SHARE, "commands.toml")
+
+
+def command_patterns(project_settings=None):
+    c = read_toml(DEFAULT_COMMANDS)
+    pats = list(c.get("commands", {}).get("send", []))
+    ps = (project_settings or {}).get("commands", {})
+    pats += list(ps.get("add", []))
+    remove = set(ps.get("remove", []))
+    return [p for p in pats if p not in remove], list(ps.get("remove", []))
+
+
+SHELL_SEP = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+
+
+def _simple_parts(cmd):
+    """The commands of a line, split at && || ; | (rough: enough to spot a test or a build).
+    줄의 명령들을 && || ; | 에서 나눈다 (대충: 테스트나 빌드를 알아볼 만큼)."""
+    return [p for p in SHELL_SEP.split(cmd.strip()) if p]
+
+
+def _words(part):
+    try:
+        w = shlex.split(part)
+    except ValueError:
+        w = part.split()
+    while w and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0]):
+        w = w[1:]
+    return w
+
+
+def matches(pattern, part):
+    """A pattern like "npm test" or "cargo build*" against one command: its words begin with the pattern's words;
+    a trailing * on the last word matches any word that starts with it.
+    "npm test" 나 "cargo build*" 같은 패턴을 명령 하나에: 명령의 단어가 패턴의 단어로 시작하면 맞다."""
+    pw, w = pattern.split(), _words(part)
+    if len(w) < len(pw):
+        return False
+    for i, p in enumerate(pw):
+        if p.endswith("*") and i == len(pw) - 1:
+            if not w[i].startswith(p[:-1]):
+                return False
+        elif w[i] != p:
+            return False
+    return True
+
+
+def heavy(cmd, project_settings=None):
+    """The pattern that makes this line worth sending out, or None. / 이 줄을 보낼 만하게 만드는 패턴, 없으면 None."""
+    send, remove = command_patterns(project_settings)
+    parts = _simple_parts(cmd)
+    for part in parts:
+        if any(matches(r, part) for r in remove):
+            return None
+    for part in parts:
+        for p in send:
+            if matches(p, part):
+                return p
+    return None
+
+
+# the tool a command needs on the worker, by its first word / 첫 단어로 본 일꾼에 필요한 도구
+TOOL_OF = {
+    "npm": "node", "npx": "node", "node": "node", "jest": "node", "vitest": "node", "tsc": "node", "next": "node",
+    "vite": "node", "pnpm": "pnpm", "yarn": "yarn", "bun": "bun", "deno": "deno",
+    "pytest": "python3", "python": "python3", "python3": "python3", "uv": "uv", "poetry": "poetry", "tox": "tox",
+    "cargo": "cargo", "rustc": "cargo", "go": "go", "make": "make", "cmake": "cmake", "ninja": "ninja",
+    "gradle": "gradle", "./gradlew": "java", "mvn": "mvn", "swift": "swift", "xcodebuild": "xcodebuild",
+    "bundle": "bundle", "rake": "rake", "rspec": "bundle", "mix": "mix", "dotnet": "dotnet",
+}
+# a tool that needs another tool too / 다른 도구도 필요한 도구
+TOOL_NEEDS = {"pnpm": ["node"], "yarn": ["node"]}
+SKIP_WORDS = {"cd", "env", "time", "nice", "sudo", "exec", "command", "echo", "export", "set", "true", "test", "["}
+
+
+def tools_for(cmd):
+    out = []
+    for part in _simple_parts(cmd):
+        w = _words(part)
+        if not w or w[0] in SKIP_WORDS:
+            continue
+        t = TOOL_OF.get(w[0])
+        if t:
+            for x in TOOL_NEEDS.get(t, []) + [t]:
+                if x not in out:
+                    out.append(x)
+    return out
+
+
+def parallel_env(cmd, cores):
+    """Environment that keeps test and build tools to the cores they were given.
+    테스트·빌드 도구가 받은 코어만 쓰게 하는 환경 변수."""
+    n = str(max(1, int(round(cores))))
+    env = {"CARGO_BUILD_JOBS": n, "MAKEFLAGS": "-j" + n, "CMAKE_BUILD_PARALLEL_LEVEL": n,
+           "VITEST_MAX_THREADS": n, "VITEST_MIN_THREADS": "1", "PYTEST_XDIST_AUTO_NUM_WORKERS": n,
+           "GOMAXPROCS": n, "GOFLAGS": "-p=" + n, "JEST_WORKERS": n}
+    return env
+
+
+# dependency installs, by lock file: (lock file, folder it fills, command) / 잠금 파일로 본 의존성 설치
+DEPS = [
+    ("pnpm-lock.yaml", "node_modules", "pnpm install --frozen-lockfile"),
+    ("yarn.lock", "node_modules", "yarn install --frozen-lockfile"),
+    ("bun.lockb", "node_modules", "bun install --frozen-lockfile"),
+    ("bun.lock", "node_modules", "bun install --frozen-lockfile"),
+    ("package-lock.json", "node_modules", "npm ci --no-audit --no-fund"),
+    ("uv.lock", ".venv", "uv sync --frozen"),
+    ("poetry.lock", ".venv", "poetry install --no-interaction"),
+]
+
+
+def deps_of(root):
+    """[(lock file, folder, command, hash)] for the dependency installs a project needs on a worker.
+    프로젝트가 일꾼에서 필요한 의존성 설치들."""
+    out, seen_dirs = [], set()
+    for lock, d, cmd in DEPS:
+        p = os.path.join(root, lock)
+        if os.path.isfile(p) and d not in seen_dirs:
+            with open(p, "rb") as f:
+                h = hashlib.sha256(f.read()).hexdigest()[:16]
+            out.append((lock, d, cmd, h))
+            seen_dirs.add(d)
+    return out
+
+
+# folders never sent: each computer makes its own / 보내지 않는 폴더: 컴퓨터마다 따로 만든다
+NEVER_SEND = [".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".next", ".nuxt", ".turbo",
+              ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".gradle", "DerivedData", "coverage"]
+# never sent even when git would list them: hivemux's and Claude's own working folders (browser profiles, other
+# branches' worktrees) / git 이 목록에 넣어도 보내지 않는다: hivemux 와 Claude 의 작업 폴더 (브라우저 프로필, 다른 브랜치 워크트리)
+NEVER_SEND_PATHS = (".hivemux/", ".claude/worktrees/")
+
+
+def file_list(root, send_env=True):
+    """Relative paths to send: what git tracks or would track (.gitignore respected) and the .env* files.
+    None when root is not a git work tree (then rsync walks it with NEVER_SEND).
+    보낼 상대 경로: git 이 추적하거나 추적할 파일 (.gitignore 를 따름) 과 .env* 파일. git 이 아니면 None."""
+    try:
+        r = subprocess.run(["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                           capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    files = [f for f in r.stdout.decode("utf-8", "surrogateescape").split("\0") if f]
+    # deleted but not yet committed files are still listed by --cached / 지웠지만 커밋 전인 파일도 나온다
+    files = [f for f in files if not f.startswith(NEVER_SEND_PATHS) and os.path.lexists(os.path.join(root, f))]
+    if send_env:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in NEVER_SEND]
+            for fn in filenames:
+                if fn.startswith(".env"):
+                    rel = os.path.relpath(os.path.join(dirpath, fn), root)
+                    if rel not in files:
+                        files.append(rel)
+            if dirpath.count(os.sep) - root.count(os.sep) >= 3:
+                dirnames[:] = []
+    return files
+
+
+# ------------------------------------------------------------------ ssh / ssh
+def host_alias(name):
+    return "swarm-" + name
+
+
+def user_of(host):
+    return host.split("@")[0] + "@" if "@" in host else ""
+
+
+def addr_of(host):
+    return host.split("@")[-1]
+
+
+def is_tailscale(addr):
+    """100.64.0.0/10 and *.ts.net / Tailscale 주소인지"""
+    if addr.endswith(".ts.net"):
+        return True
+    m = re.match(r"^100\.(\d+)\.\d+\.\d+$", addr)
+    return bool(m and 64 <= int(m.group(1)) <= 127)
+
+
+TS_CLI = ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+
+
+def host_addrs():
+    """Where this Mac can be reached: its .local name, LAN addresses, Tailscale address and name.
+    The worker agent has the same function. / 이 Mac 에 닿는 주소들. 일꾼 에이전트에도 같은 함수가 있다."""
+    def out(argv, timeout=3):
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    name = out(["scutil", "--get", "LocalHostName"])
+    lan, ts = [], []
+    dev = ""
+    for line in out(["ifconfig"]).splitlines():
+        m = re.match(r"^(\S+): flags", line)
+        if m:
+            dev = m.group(1)
+            continue
+        m = re.match(r"^\s+inet (\d+\.\d+\.\d+\.\d+)", line)
+        # Wi-Fi and Ethernet only: bridges of VMs and Docker are not reachable from other Macs
+        # Wi-Fi 와 유선만: VM, Docker 의 브리지는 다른 Mac 에서 닿지 않는다
+        if m and re.match(r"^en\d+$", dev) and not m.group(1).startswith(("127.", "169.254.")):
+            lan.append(m.group(1))
+    for cli in TS_CLI:
+        st = out([cli, "status", "--json", "--peers=false"])
+        if st:
+            try:
+                d = json.loads(st)
+                if d.get("BackendState") == "Running":
+                    me = d.get("Self") or {}
+                    ts = [ip for ip in me.get("TailscaleIPs", []) if "." in ip][:1] + \
+                        [x for x in [(me.get("DNSName") or "").rstrip(".")] if x]
+            except ValueError:
+                pass
+            break
+    return {"name": name + ".local" if name else "", "lan": lan, "ts": ts}
+
+
+def files_print(root, files):
+    """A fingerprint of the files' sizes and mtimes (seconds: rsync -a keeps those). The agent computes the same
+    over its copy: equal means the copy is already in step, so sync can skip rsync.
+    파일 크기와 수정 시각(초: rsync -a 가 그대로 둔다)의 지문. 에이전트가 사본에서 같은 것을 계산한다:
+    같으면 사본이 이미 맞으므로 rsync 를 건너뛴다."""
+    h = hashlib.sha1()
+    for f in files:
+        try:
+            st = os.lstat(os.path.join(root, f))
+            h.update(("%s\t%d\t%d\0" % (f, int(st.st_mtime), st.st_size)).encode("utf-8", "surrogateescape"))
+        except OSError:
+            h.update(("%s\t-\0" % f).encode("utf-8", "surrogateescape"))
+    return h.hexdigest()
+
+
+def ssh_base(w):
+    """ssh options for a worker entry (host, port, identity, ssh_opts) / 일꾼 항목의 ssh 옵션"""
+    o = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2",
+         "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "-o", "StrictHostKeyChecking=accept-new"]
+    if w.get("name"):
+        o += ["-o", "UserKnownHostsFile=" + KNOWN, "-o", "HostKeyAlias=" + host_alias(w["name"])]
+    if w.get("port"):
+        o += ["-p", str(w["port"])]
+    if w.get("identity"):
+        o += ["-i", os.path.expanduser(w["identity"]), "-o", "IdentitiesOnly=yes"]
+    for x in w.get("ssh_opts", []):
+        o += ["-o", x]
+    return o
+
+
+def ensure_key():
+    """swarm's own ssh key, made on first use; returns the public key line. ~/.ssh is never touched.
+    swarm 전용 ssh 키. 처음 쓸 때 만들고 공개 키 줄을 돌려준다. ~/.ssh 는 건드리지 않는다."""
+    if not os.path.exists(KEY):
+        os.makedirs(DATA, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "hivemux-swarm@" + socket.gethostname(),
+                        "-f", KEY], check=True, stdin=subprocess.DEVNULL)
+    with open(KEY + ".pub") as f:
+        return f.read().strip()
+
+
+def local_ips():
+    """This Mac's LAN addresses, the one with the default route first / 이 Mac 의 망 주소, 기본 경로 쪽 먼저"""
+    ips = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 9))  # no packet is sent / 패킷은 나가지 않는다
+        ips.append(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    for dev in ("en0", "en1", "en2", "en3"):
+        r = subprocess.run(["ipconfig", "getifaddr", dev], capture_output=True, text=True)
+        ip = r.stdout.strip()
+        if ip and ip not in ips:
+            ips.append(ip)
+    return [ip for ip in ips if not ip.startswith("127.")]
+
+
+def ssh_on(w, ctl):
+    """ssh through an existing pooled connection, never opening one of its own (ControlMaster=no): a full or
+    gone connection fails here instead of quietly opening a new one.
+    풀의 연결을 거쳐서만 ssh. 따로 연결을 열지 않는다 (ControlMaster=no): 꽉 차거나 끊긴 연결은 몰래 새 연결을
+    여는 대신 여기서 실패한다."""
+    # when the connection refuses a session, ssh would quietly dial a new one: ProxyCommand=false makes that
+    # dial fail at once instead / 연결이 세션을 거절하면 ssh 는 몰래 새로 연결한다: ProxyCommand=false 로 그 연결을
+    # 바로 실패시킨다
+    return ssh_base(w) + ["-o", "ControlMaster=no", "-o", "ProxyCommand=false", "-S", ctl]
+
+
+# Copies live under a folder whose name ends in .noindex: Spotlight skips it, so a first copy (and its
+# node_modules) does not set mds indexing source code. A .metadata_never_index file inside a folder is ignored by
+# current macOS; the privacy list needs an administrator. root = "/" keeps the master's paths as they are.
+# 사본은 이름이 .noindex 로 끝나는 폴더 아래에 둔다: Spotlight 가 건너뛰어 첫 복사 (와 node_modules) 때 mds 가
+# 소스 코드를 색인하지 않는다. 폴더 안의 .metadata_never_index 는 요즘 macOS 가 무시하고, 개인정보 목록은 관리자 권한이 든다.
+# root = "/" 이면 마스터와 같은 경로.
+COPY_ROOT = "~/hivemux-swarm.noindex"
+OLD_COPY_ROOT = "~/hivemux-swarm"
+
+
+def copy_root(w):
+    """The folder copies go under on this worker ("" = the master's own paths).
+    이 일꾼에서 사본을 두는 폴더 ("" = 마스터와 같은 경로)."""
+    root = w.get("root") or COPY_ROOT
+    if root.rstrip("/") == OLD_COPY_ROOT:
+        root = COPY_ROOT
+    return root.rstrip("/")
+
+
+def remote_path(w, path):
+    """Where a master path lives on the worker: under the worker's copy folder, or the same path.
+    마스터 경로가 일꾼에서 있는 곳: 일꾼 사본 폴더 아래, 또는 같은 경로."""
+    return copy_root(w) + path
+
+
+def agent_hash():
+    with open(AGENT, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:16]
+
+
+def agent_remote(w):
+    # relative: ssh starts in the worker's home, and a quoted ~ would not expand / 상대 경로: ssh 는 홈에서 시작한다
+    return ".cache/hivemux-swarm/agent-%s.py" % agent_hash()
+
+
+# ------------------------------------------------------------------ Claude permission rules / Claude 권한 규칙
+def _rules(kind):
+    out = []
+    paths = [os.path.expanduser("~/.claude/settings.json")]
+    for p in paths:
+        s = read_json(p, {}) or {}
+        out += [r for r in (s.get("permissions", {}) or {}).get(kind, []) if isinstance(r, str)]
+    return out
+
+
+def project_rules(cwd, kind):
+    out = []
+    d = os.path.realpath(cwd)
+    while True:
+        for name in ("settings.json", "settings.local.json"):
+            s = read_json(os.path.join(d, ".claude", name), {}) or {}
+            out += [r for r in (s.get("permissions", {}) or {}).get(kind, []) if isinstance(r, str)]
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return out
+
+
+def bash_rule_matches(rule, cmd):
+    """Claude Code's Bash(...) rule forms: Bash, Bash(*), Bash(npm test), Bash(npm test:*), Bash(npm test *).
+    Claude Code 의 Bash(...) 규칙 형식."""
+    if rule in ("Bash", "Bash(*)"):
+        return True
+    m = re.match(r"^Bash\((.*)\)$", rule)
+    if not m:
+        return False
+    pat = m.group(1).strip()
+    if pat.endswith(":*"):
+        pre = pat[:-2]
+        return cmd == pre or cmd.startswith(pre + " ") or cmd.startswith(pre)
+    if "*" in pat:
+        rx = "^" + ".*".join(re.escape(x) for x in pat.split("*")) + "$"
+        return re.match(rx, cmd, re.S) is not None
+    return cmd == pat
+
+
+def allowed_by_rules(cmd, cwd):
+    """True when every command of the line is allowed by an allow rule and none hits a deny or ask rule.
+    줄의 모든 명령이 허용 규칙에 맞고 거부·확인 규칙에 걸리지 않으면 True."""
+    allow = _rules("allow") + project_rules(cwd, "allow")
+    stop = _rules("deny") + _rules("ask") + project_rules(cwd, "deny") + project_rules(cwd, "ask")
+    parts = _simple_parts(cmd)
+    if not parts:
+        return False
+    for part in parts:
+        p = part.strip()
+        if any(bash_rule_matches(r, p) for r in stop):
+            return False
+        if not any(bash_rule_matches(r, p) for r in allow):
+            return False
+    return True
+
+
+def denied_by_rules(cmd, cwd):
+    stop = _rules("deny") + project_rules(cwd, "deny")
+    return any(bash_rule_matches(r, part.strip()) for part in _simple_parts(cmd) for r in stop)
+
+
+def kind_of(cmd, project_settings=None):
+    """short (test, build: placed per run) | long (dev server: placed once, ports relayed) | docker
+    short (테스트·빌드: 실행마다 배정) | long (개발 서버: 한 번 배정, 포트 중계) | docker"""
+    c = read_toml(DEFAULT_COMMANDS).get("commands", {})
+    ps = (project_settings or {}).get("commands", {})
+    parts = _simple_parts(cmd)
+    for part in parts:
+        if any(matches(p, part) for p in c.get("docker", []) + ps.get("docker", [])):
+            return "docker"
+    for part in parts:
+        if any(matches(p, part) for p in c.get("long", []) + ps.get("long", [])):
+            return "long"
+    if re.search(r"(^|\s)&\s*$", cmd.strip()) or cmd.strip().startswith("nohup "):
+        return "long"
+    return "short"
+
+
+def cmd_key(cmd):
+    """What history groups runs by: the first words of each command, flags and paths dropped.
+    실행 기록을 묶는 열쇠: 명령마다 앞 단어들. 옵션과 경로는 뺀다."""
+    keys = []
+    for part in _simple_parts(cmd):
+        w = [x for x in _words(part) if not x.startswith("-") and "/" not in x][:3]
+        if w and w[0] not in SKIP_WORDS:
+            keys.append(" ".join(w))
+    return " | ".join(keys)[:120] or cmd[:120]
+
+
+# ------------------------------------------------------------------ install methods / 설치 방법
+MISE_PLUGIN = {"node": "node", "python3": "python", "go": "go", "cargo": "rust", "pnpm": "pnpm", "bun": "bun",
+               "uv": "uv", "deno": "deno", "java": "java", "yarn": "yarn"}
+
+
+def _run(argv, timeout=15):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def master_tools(names):
+    """Like the agent's `tools`, for this computer (runs the agent locally). / 이 컴퓨터의 도구 (에이전트를 직접 실행)."""
+    out = _run(["/usr/bin/env", "python3", AGENT, "tools"] + list(names), timeout=60)
+    try:
+        return json.loads(out)
+    except ValueError:
+        return {}
+
+
+def install_spec(tool, info):
+    """How this computer got a tool, as an agent install spec (brew:ripgrep, mise:node@22.1.0, ...), or None.
+    이 컴퓨터가 도구를 어떻게 설치했는지, 에이전트 설치 형식으로. 모르면 None."""
+    if not info or not info.get("path"):
+        return None
+    path = info["path"]
+    real = os.path.realpath(path)
+    home = os.path.expanduser("~")
+    ver = info.get("version") or ""
+    if "/mise/" in path or "/mise/" in real:
+        plugin = MISE_PLUGIN.get(tool)
+        if plugin:
+            # the version mise resolves here (the shim's own path does not say) / 여기서 mise 가 고르는 버전
+            v = _run(["mise", "current", plugin]).split()
+            return "mise:%s@%s" % (plugin, v[0] if v else ver or "latest")
+    m = re.search(r"/Cellar/([^/]+)/", real)
+    if m:
+        return "brew:" + m.group(1)
+    if real.startswith(home + "/.rustup/") or path.startswith(home + "/.cargo/bin/"):
+        if tool == "cargo":
+            return "rustup:stable"
+        return "cargo:" + tool
+    if path.startswith(home + "/.bun/"):
+        return "brew:oven-sh/bun/bun"
+    if path.startswith(home + "/.local/bin/"):
+        if tool in _run(["uv", "tool", "list"]):
+            return "uv:" + tool
+        if tool in _run(["pipx", "list", "--short"]):
+            return "pipx:" + tool
+    if path.startswith("/usr/bin/") or path.startswith("/bin/"):
+        return None
+    if "/lib/node_modules/" in real:
+        return "npm:" + tool
+    return None
+
+
+def mise_env(spec):
+    """MISE_<TOOL>_VERSION for a mise spec, so a worker's shim picks the master's version without changing the
+    worker's own default. / mise 형식에 맞는 MISE_<도구>_VERSION. 일꾼 자신의 기본값은 그대로 두고 같은 버전을 고른다."""
+    if not spec or not spec.startswith("mise:") or "@" not in spec:
+        return {}
+    plugin, ver = spec[5:].split("@", 1)
+    return {"MISE_%s_VERSION" % plugin.upper().replace("-", "_"): ver}
+
+
+def major(v):
+    m = re.match(r"(\d+)(?:\.(\d+))?", v or "")
+    if not m:
+        return ""
+    return m.group(1) if m.group(1) != "0" else m.group(1) + "." + (m.group(2) or "0")

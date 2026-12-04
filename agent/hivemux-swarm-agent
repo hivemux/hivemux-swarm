@@ -1,0 +1,1234 @@
+#!/usr/bin/env python3
+"""hivemux swarm worker agent: one file, sent over ssh by the master, nothing to install on the worker.
+hivemux swarm 일꾼 에이전트: 파일 하나. 마스터가 ssh 로 보내며, 일꾼에는 설치할 것이 없다.
+
+  watch                              a line of measurements every 2 s until stdin closes
+                                     표준 입력이 닫힐 때까지 2초마다 측정값 한 줄
+  exec --job ID --cwd DIR [--env JSON] -- CMD
+                                     run CMD in a new process group; stdin closing (ssh gone) ends the group;
+                                     the last stderr line is "\\x1eswarm exit=N secs=S cpu=C rss=R"
+                                     CMD 를 새 프로세스 그룹에서 실행. 표준 입력이 닫히면 (ssh 끊김) 그룹을 끝낸다.
+                                     표준 에러 마지막 줄이 "\\x1eswarm exit=N ..."
+  tools NAME...                      JSON: where each tool is and its version, plus brew and mise
+                                     JSON: 도구마다 위치와 버전, brew 와 mise 유무
+  install KIND:NAME                  install a tool (brew, mise, npm, uv, pipx, cargo), one at a time per worker
+                                     도구 설치 (brew, mise, npm, uv, pipx, cargo). 일꾼마다 한 번에 하나
+  deps --dir DIR --hash H --check PATH -- CMD
+                                     run the dependency install CMD in DIR unless H is what it last installed and
+                                     PATH (node_modules...) is there; one at a time per folder
+                                     DIR 에서 의존성 설치. 지난번 해시가 H 이고 PATH 가 있으면 건너뛴다. 폴더마다 하나씩
+  prep --dir DIR                     make DIR for a copy; refuse when it holds files that are not a swarm copy
+                                     (a checkout of your own at the same path stays untouched)
+                                     사본 폴더를 만든다. swarm 사본이 아닌 파일이 있으면 거절 (같은 경로의 내 작업은 그대로)
+  ports PGID                         JSON: TCP ports the process group listens on / 프로세스 그룹이 듣는 TCP 포트
+  docker-sock ENGINE                 JSON: the engine socket to use: auto | orbstack | docker
+                                     쓸 엔진 소켓: auto | orbstack | docker
+  prune --dir DIR                    stdin: the synced file list (NUL separated); delete files the last list had
+                                     and this one does not (files made on the worker, node_modules..., stay)
+                                     표준 입력: 맞춘 파일 목록 (NUL 구분). 지난 목록에 있고 이번에 없는 파일만 지운다
+  rmcopy --dir DIR                   delete a copy (only a folder prep marked as one) / 사본 지우기 (prep 이 표시한 폴더만)
+  reap                               end the process groups of jobs whose agent is gone
+                                     에이전트가 사라진 작업의 프로세스 그룹을 끝낸다
+  addrs                              JSON: this Mac's .local name, LAN and Tailscale addresses / 이 Mac 의 주소들
+  beacon-setup [--dir D] [--no-launchd]
+                                     stdin JSON {token, urls}: keep a copy of this agent and a login item that
+                                     tells the master this Mac's addresses when they change
+                                     주소가 바뀌면 마스터에 알리는 로그인 항목을 둔다
+  beacon [--dir D]                   tell the master our addresses if they changed (the login item runs this)
+                                     주소가 바뀌었으면 마스터에 알린다 (로그인 항목이 실행)
+  beacon-remove [--dir D]            take the login item away / 로그인 항목을 지운다
+  top [--once]                       what swarm is doing on this Mac, live (hivemux-swarm-worker runs this)
+                                     이 Mac 에서 swarm 이 하는 일을 실시간으로 (hivemux-swarm-worker 가 실행)
+  same --dir DIR                     stdin: fingerprint + file list; JSON {same}: the copy already matches
+                                     표준 입력: 지문 + 파일 목록. 사본이 이미 같은지
+  version                            the agent's own hash / 에이전트 자신의 해시
+
+Python 3.9 (macOS command line tools), standard library only.
+"""
+import fcntl, hashlib, json, os, platform, re, resource, select, shutil, signal, subprocess, sys, threading, time
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(HOME, ".cache", "hivemux-swarm")
+JOBS = os.path.join(STATE, "jobs")
+MANIFESTS = os.path.join(STATE, "manifests")
+LOCKS = os.path.join(STATE, "locks")
+MARK = "\x1eswarm"
+ACTIVITY = os.path.join(STATE, "activity")       # what is being installed right now / 지금 설치 중인 것
+HISTORY = os.path.join(STATE, "history.jsonl")   # finished jobs / 끝난 작업
+COPIES = os.path.join(STATE, "copies.json")      # copies and when they were last synced / 사본과 마지막 맞춘 때
+MASTER = os.path.join(STATE, "master.json")      # the master's watch: when it last measured / 마스터가 마지막으로 잰 때
+
+# a non-interactive ssh session has a bare PATH; these are where tools usually live
+# 대화형이 아닌 ssh 세션의 PATH 는 비어 있다. 도구가 흔히 있는 곳들
+EXTRA_PATH = [
+    os.path.join(HOME, ".local/share/mise/shims"), os.path.join(HOME, ".local/bin"),
+    os.path.join(HOME, ".cargo/bin"), os.path.join(HOME, "go/bin"), os.path.join(HOME, ".bun/bin"),
+    "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin",
+]
+
+
+def tool_env(extra=None):
+    env = dict(os.environ)
+    seen, parts = set(), []
+    for p in EXTRA_PATH + env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(":"):
+        if p and p not in seen:
+            seen.add(p)
+            parts.append(p)
+    env["PATH"] = ":".join(parts)
+    env.setdefault("LANG", "en_US.UTF-8")
+    if extra:
+        env.update({k: str(v) for k, v in extra.items()})
+    return env
+
+
+def mkdirs(*ds):
+    for d in ds:
+        os.makedirs(d, exist_ok=True)
+
+
+def stdin_closed_event():
+    """An Event set when stdin reaches EOF: the ssh session is gone. / 표준 입력이 끝나면 (ssh 끊김) 켜지는 Event"""
+    ev = threading.Event()
+
+    def watch():
+        fd = sys.stdin.fileno()
+        try:
+            while True:
+                r, _, _ = select.select([fd], [], [], 1.0)
+                if r and not os.read(fd, 4096):
+                    break
+        except (OSError, ValueError):
+            pass
+        ev.set()
+
+    threading.Thread(target=watch, daemon=True).start()
+    return ev
+
+
+# ------------------------------------------------------------------ measurements / 측정
+def mem():
+    """(total GB, available GB) / (전체 GB, 쓸 수 있는 GB)"""
+    if sys.platform == "darwin":
+        total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout or 0)
+        out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+        m = re.search(r"page size of (\d+)", out)
+        page = int(m.group(1)) if m else 4096
+        pages = {}
+        for line in out.splitlines()[1:]:
+            k, _, v = line.partition(":")
+            v = v.strip().rstrip(".")
+            if v.isdigit():
+                pages[k.strip()] = int(v)
+        avail = sum(pages.get(k, 0) for k in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"))
+        return total / 2**30, avail * page / 2**30
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, _, v = line.partition(":")
+            info[k] = int(v.split()[0]) * 1024
+    return info.get("MemTotal", 0) / 2**30, info.get("MemAvailable", info.get("MemFree", 0)) / 2**30
+
+
+def cpu_ticks():
+    """(busy, total) CPU ticks since boot, all cores / 부팅 뒤 CPU 틱 (바쁜 것, 전체)"""
+    try:
+        if sys.platform == "darwin":
+            import ctypes
+            lib = ctypes.CDLL("/usr/lib/libSystem.dylib")
+            lib.mach_host_self.restype = ctypes.c_uint
+            info, count = (ctypes.c_uint * 4)(), ctypes.c_uint(4)
+            if lib.host_statistics(lib.mach_host_self(), 3, info, ctypes.byref(count)) != 0:  # HOST_CPU_LOAD_INFO
+                return None
+            user, system, idle, nice = info  # CPU_STATE_USER, SYSTEM, IDLE, NICE
+            return user + system + nice, user + system + idle + nice
+        with open("/proc/stat") as f:
+            v = [int(x) for x in f.readline().split()[1:]]
+        idle = v[3] + (v[4] if len(v) > 4 else 0)
+        return sum(v) - idle, sum(v)
+    except Exception:
+        return None
+
+
+_ticks = []
+
+
+def cpu_busy():
+    """Cores actually busy over the last ~6 s. macOS load average counts much more than CPU work (Spotlight
+    reading a new copy shows as load 10 on 3 busy cores), so this, not load1, says how busy a Mac is.
+    최근 6초쯤 실제로 바쁜 코어 수. macOS 의 부하 평균은 CPU 일보다 훨씬 많이 센다 (Spotlight 가 새 사본을 읽으면
+    바쁜 코어 3개에 부하 10). 그래서 load1 이 아니라 이 값으로 바쁜 정도를 본다."""
+    t = cpu_ticks()
+    if t is None:
+        return None
+    _ticks.append(t)
+    del _ticks[:-4]
+    if len(_ticks) < 2:
+        return None
+    busy, total = _ticks[-1][0] - _ticks[0][0], _ticks[-1][1] - _ticks[0][1]
+    return round(busy / total * (os.cpu_count() or 1), 2) if total > 0 else None
+
+
+def measure():
+    total, free = mem()
+    du = shutil.disk_usage(HOME)
+    return {"t": round(time.time(), 1), "cores": os.cpu_count() or 1, "load1": round(os.getloadavg()[0], 2),
+            "cpu_busy": cpu_busy(),
+            "mem_total": round(total, 2), "mem_free": round(free, 2), "disk_free": round(du.free / 2**30, 1),
+            "jobs": len(live_jobs())}
+
+
+def write_json(path, data):
+    try:
+        mkdirs(os.path.dirname(path))
+        with open(path + ".%d.tmp" % os.getpid(), "w") as f:
+            json.dump(data, f)
+        os.rename(path + ".%d.tmp" % os.getpid(), path)
+    except OSError:
+        pass
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+class Activity:
+    """Marks what this process is doing, for top / top 에 보일 지금 하는 일"""
+
+    def __init__(self, what):
+        self.path = os.path.join(ACTIVITY, "%d.json" % os.getpid())
+        self.what = what
+
+    def __enter__(self):
+        write_json(self.path, {"what": self.what, "pid": os.getpid(), "started": time.time()})
+        return self
+
+    def __exit__(self, *a):
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+
+def cmd_watch(_args):
+    closed = stdin_closed_event()
+    since = time.time()
+    while not closed.is_set():
+        try:
+            m = measure()
+            print(json.dumps(m), flush=True)
+            write_json(MASTER, {"t": m["t"], "pid": os.getpid(), "since": since})
+        except BrokenPipeError:
+            return 0
+        closed.wait(2.0)
+    return 0
+
+
+# ------------------------------------------------------------------ jobs / 작업
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def group_alive(pgid):
+    # macOS answers EPERM for a group left with only a zombie leader: our own processes are never off limits
+    # macOS 는 좀비 리더만 남은 그룹에 EPERM 을 준다: 내 프로세스가 권한 밖일 일은 없다
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def live_jobs():
+    out = []
+    try:
+        names = os.listdir(JOBS)
+    except FileNotFoundError:
+        return out
+    for n in names:
+        try:
+            with open(os.path.join(JOBS, n)) as f:
+                j = json.load(f)
+            if group_alive(j["pgid"]):
+                out.append(j)
+        except (OSError, ValueError, KeyError):
+            pass
+    return out
+
+
+def end_group(pgid, grace=5.0):
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.time() + grace
+    while time.time() < deadline:
+        if not group_alive(pgid):
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def login_shell():
+    sh = os.environ.get("SHELL") or ""
+    if not sh:
+        try:
+            import pwd
+            sh = pwd.getpwuid(os.getuid()).pw_shell
+        except Exception:
+            sh = ""
+    return sh if sh and os.path.exists(sh) else "/bin/sh"
+
+
+def parse_opts(args, flags):
+    """--name value pairs before '--'; returns (opts, rest) / '--' 앞의 --이름 값 쌍"""
+    opts, i = {}, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return opts, args[i + 1:]
+        if a.startswith("--") and a[2:] in flags:
+            opts[a[2:]] = args[i + 1]
+            i += 2
+            continue
+        return opts, args[i:]
+    return opts, []
+
+
+def cmd_exec(args):
+    o, rest = parse_opts(args, {"job", "cwd", "env", "ports"})
+    cmd = " ".join(rest) if len(rest) != 1 else rest[0]
+    job = re.sub(r"[^A-Za-z0-9_.-]", "_", o.get("job", "job"))
+    env = tool_env(json.loads(o["env"]) if o.get("env") else None)
+    cwd = os.path.expanduser(o.get("cwd") or HOME)
+    if not os.path.isdir(cwd):
+        sys.stderr.write("swarm: no folder %s on this worker\n" % cwd)
+        sys.stderr.write("%s exit=%d secs=0 cpu=0 rss=0 nodir=1\n" % (MARK, 127))
+        return 127
+    mkdirs(JOBS)
+    closed = stdin_closed_event()
+    t0 = time.time()
+    p = subprocess.Popen([login_shell(), "-lc", cmd], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    jf = os.path.join(JOBS, job + ".json")
+    with open(jf, "w") as f:
+        json.dump({"job": job, "pid": p.pid, "pgid": p.pid, "agent": os.getpid(), "cwd": cwd, "cmd": cmd,
+                   "started": t0}, f)
+    if o.get("ports") == "1":
+        # a long-running job: say which ports its group listens on, whenever that changes
+        # 오래 도는 작업: 그룹이 듣는 포트가 바뀔 때마다 알린다
+        def report_ports():
+            last = None
+            while p.poll() is None and not closed.is_set():
+                now = listening_ports(group_pids(p.pid))
+                if now != last:
+                    try:
+                        sys.stderr.write("%s ports=%s\n" % (MARK, ",".join(str(x) for x in now)))
+                        sys.stderr.flush()
+                    except OSError:
+                        return
+                    last = now
+                closed.wait(1.5)
+
+        threading.Thread(target=report_ports, daemon=True).start()
+    gone = False
+    while True:
+        try:
+            rc = p.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if closed.is_set():
+                gone = True
+                end_group(p.pid)
+    # what the command left running in its group ends with it, as when a terminal closes
+    # 명령이 그룹에 남긴 것도 함께 끝낸다. 터미널을 닫을 때처럼
+    end_group(p.pid, grace=2.0)
+    try:
+        os.unlink(jf)
+    except FileNotFoundError:
+        pass
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    secs = time.time() - t0
+    rss = ru.ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20)
+    cpu = (ru.ru_utime + ru.ru_stime) / secs if secs > 0 else 0
+    code = rc if rc >= 0 else 128 - rc
+    try:
+        with open(HISTORY, "a") as f:
+            f.write(json.dumps({"job": job, "cwd": cwd, "cmd": cmd, "exit": code, "secs": round(secs, 1),
+                                "end": time.time(), "lost": gone}) + "\n")
+        if os.path.getsize(HISTORY) > 200000:
+            with open(HISTORY) as f:
+                keep = f.readlines()[-200:]
+            with open(HISTORY, "w") as f:
+                f.writelines(keep)
+    except OSError:
+        pass
+    if not gone:
+        try:
+            sys.stdout.flush()
+            sys.stderr.write("%s exit=%d secs=%.2f cpu=%.2f rss=%.3f\n" % (MARK, code, secs, cpu, rss))
+            sys.stderr.flush()
+        except (BrokenPipeError, OSError):
+            pass
+    return code
+
+
+def cmd_reap(_args):
+    n = 0
+    try:
+        names = os.listdir(JOBS)
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        path = os.path.join(JOBS, name)
+        try:
+            with open(path) as f:
+                j = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if alive(j.get("agent", 0)):
+            continue
+        if group_alive(j["pgid"]):
+            end_group(j["pgid"], grace=3.0)
+            n += 1
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    print(json.dumps({"reaped": n}))
+    return 0
+
+
+# ------------------------------------------------------------------ tools / 도구
+VERSION_ARGS = {"go": ["version"], "java": ["-version"]}
+
+
+def tool_version(path, name):
+    try:
+        r = subprocess.run([path] + VERSION_ARGS.get(name, ["--version"]), capture_output=True, text=True,
+                           timeout=10, env=tool_env(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", (r.stdout or "") + (r.stderr or ""))
+    return m.group(1) if m else ""
+
+
+def cmd_tools(args):
+    env = tool_env()
+    out = {"_os": platform.system().lower(), "_arch": platform.machine()}
+    for name in args:
+        path = shutil.which(name, path=env["PATH"])
+        out[name] = {"path": path, "version": tool_version(path, name)} if path else None
+    for helper in ("brew", "mise", "rsync", "git", "docker", "orb"):
+        out["_" + helper] = shutil.which(helper, path=env["PATH"])
+    out["_home"] = HOME
+    print(json.dumps(out))
+    return 0
+
+
+INSTALLERS = {
+    "brew": lambda n: ["brew", "install", "-q", n],
+    # mise install, not mise use -g: the worker's own default stays; jobs pick the version with MISE_<TOOL>_VERSION
+    # mise use -g 가 아니라 mise install: 일꾼 자신의 기본값은 그대로. 작업은 MISE_<도구>_VERSION 으로 고른다
+    "mise": lambda n: ["mise", "install", n],
+    "rustup": lambda n: ["sh", "-c", "command -v rustup >/dev/null || brew install -q rustup; "
+                                     "rustup toolchain install %s --profile minimal && rustup default %s" % (n, n)],
+    "npm": lambda n: ["npm", "install", "-g", n],
+    "uv": lambda n: ["uv", "tool", "install", n],
+    "pipx": lambda n: ["pipx", "install", n],
+    "cargo": lambda n: ["cargo", "install", n],
+    "cask": lambda n: ["brew", "install", "-q", "--cask", n],
+}
+
+
+class Lock:
+    """A file lock: one installer per worker, one dependency install per folder / 파일 잠금"""
+
+    def __init__(self, name):
+        mkdirs(LOCKS)
+        self.path = os.path.join(LOCKS, re.sub(r"[^A-Za-z0-9_.-]", "_", name) + ".lock")
+
+    def __enter__(self):
+        self.f = open(self.path, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def cmd_install(args):
+    if not args or ":" not in args[0]:
+        sys.stderr.write("usage: install KIND:NAME\n")
+        return 2
+    kind, name = args[0].split(":", 1)
+    if kind not in INSTALLERS:
+        sys.stderr.write("swarm: cannot install with %s\n" % kind)
+        return 2
+    argv = INSTALLERS[kind](name)
+    env = tool_env({"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "NONINTERACTIVE": "1"})
+    if argv[0] != "sh" and not shutil.which(argv[0], path=env["PATH"]):
+        sys.stderr.write("swarm: %s is not on this worker\n" % argv[0])
+        return 127
+    with Lock("install"), Activity("install " + args[0]):
+        return subprocess.run(argv, env=env, stdin=subprocess.DEVNULL).returncode
+
+
+def cmd_deps(args):
+    o, rest = parse_opts(args, {"dir", "hash", "check"})
+    d, h = os.path.expanduser(o["dir"]), o["hash"]
+    cmd = " ".join(rest) if len(rest) != 1 else rest[0]
+    stamp = os.path.join(d, o.get("check", ""), ".hivemux-swarm-deps") if o.get("check") else None
+    with Lock("deps-" + hashlib.sha1(d.encode()).hexdigest()):
+        if stamp and os.path.isfile(stamp):
+            with open(stamp) as f:
+                if f.read().strip() == h:
+                    print(json.dumps({"deps": "same"}))
+                    return 0
+        with Activity("%s in %s" % (cmd, d.replace(HOME, "~", 1))):
+            p = subprocess.run([login_shell(), "-lc", cmd], cwd=d, env=tool_env(), stdin=subprocess.DEVNULL)
+        if p.returncode == 0 and stamp:
+            os.makedirs(os.path.dirname(stamp), exist_ok=True)
+            with open(stamp, "w") as f:
+                f.write(h)
+        print(json.dumps({"deps": "installed" if p.returncode == 0 else "failed", "exit": p.returncode}))
+        return p.returncode
+
+
+def cmd_prune(args):
+    o, _ = parse_opts(args, {"dir"})
+    d = os.path.realpath(os.path.expanduser(o["dir"]))
+    data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+    new = set(x for x in data.split("\0") if x)
+    mkdirs(MANIFESTS)
+    mf = os.path.join(MANIFESTS, hashlib.sha1(d.encode()).hexdigest())
+    old = set()
+    if os.path.isfile(mf):
+        with open(mf, encoding="utf-8", errors="surrogateescape") as f:
+            old = set(x for x in f.read().split("\0") if x)
+    gone = 0
+    for rel in sorted(old - new):
+        if rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        p = os.path.join(d, rel)
+        try:
+            if os.path.isfile(p) or os.path.islink(p):
+                os.unlink(p)
+                gone += 1
+                parent = os.path.dirname(p)
+                while parent.startswith(d + "/") and not os.listdir(parent):
+                    os.rmdir(parent)
+                    parent = os.path.dirname(parent)
+        except OSError:
+            pass
+    with open(mf, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write("\0".join(sorted(new)))
+    copies = read_json(COPIES, {}) or {}
+    copies[d] = {"t": time.time(), "files": len(new)}
+    write_json(COPIES, copies)
+    print(json.dumps({"pruned": gone}))
+    return 0
+
+
+def cmd_same(args):
+    """stdin: fingerprint, newline, the file list (NUL separated). Is the copy in DIR already like that?
+    표준 입력: 지문, 줄바꿈, 파일 목록. DIR 의 사본이 이미 그대로인가?"""
+    o, _ = parse_opts(args, {"dir"})
+    d = os.path.expanduser(o["dir"])
+    data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+    want, _, rest = data.partition("\n")
+    files = [x for x in rest.split("\0") if x]
+    # a file deleted on the master is in neither list: compare with the list of the last sync too
+    # 마스터에서 지운 파일은 어느 목록에도 없다: 지난 맞추기의 목록과도 비교한다
+    mf = os.path.join(MANIFESTS, hashlib.sha1(os.path.realpath(d).encode()).hexdigest())
+    try:
+        with open(mf, encoding="utf-8", errors="surrogateescape") as f:
+            last = set(x for x in f.read().split("\0") if x)
+    except OSError:
+        last = None
+    if last != set(files):
+        print(json.dumps({"same": False}))
+        return 0
+    h = hashlib.sha1()
+    for f in files:
+        try:
+            st = os.lstat(os.path.join(d, f))
+            h.update(("%s\t%d\t%d\0" % (f, int(st.st_mtime), st.st_size)).encode("utf-8", "surrogateescape"))
+        except OSError:
+            h.update(("%s\t-\0" % f).encode("utf-8", "surrogateescape"))
+    print(json.dumps({"same": h.hexdigest() == want.strip()}))
+    return 0
+
+
+COPY_MARK = ".hivemux-swarm-copy"
+
+
+def cmd_prep(args):
+    o, _ = parse_opts(args, {"dir"})
+    d = os.path.expanduser(o["dir"])
+    mark = os.path.join(d, COPY_MARK)
+    if os.path.isdir(d) and not os.path.exists(mark):
+        try:
+            entries = [e for e in os.listdir(d) if e != ".DS_Store"]
+        except OSError:
+            entries = ["?"]
+        if entries:
+            print(json.dumps({"prep": "occupied", "dir": d}))
+            return 3
+    os.makedirs(d, exist_ok=True)
+    with open(mark, "w") as f:
+        f.write("a copy made by hivemux swarm; the original is on the master. Removed when unused.\n")
+    print(json.dumps({"prep": "ok", "dir": d}))
+    return 0
+
+
+def listening_ports(pids):
+    if not pids:
+        return []
+    try:
+        r = subprocess.run(["lsof", "-nP", "-a", "-p", ",".join(str(p) for p in pids), "-iTCP", "-sTCP:LISTEN",
+                            "-Fn"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    ports = set()
+    for line in r.stdout.splitlines():
+        if line.startswith("n"):
+            m = re.search(r":(\d+)$", line)
+            if m:
+                ports.add(int(m.group(1)))
+    return sorted(ports)
+
+
+def group_pids(pgid):
+    try:
+        r = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        a = line.split()
+        if len(a) == 2 and a[1] == str(pgid):
+            out.append(int(a[0]))
+    return out
+
+
+def cmd_ports(args):
+    print(json.dumps({"ports": listening_ports(group_pids(int(args[0])))}))
+    return 0
+
+
+DOCKER_SOCKS = {
+    "orbstack": [os.path.join(HOME, ".orbstack/run/docker.sock")],
+    "docker": [os.path.join(HOME, ".docker/run/docker.sock"), "/var/run/docker.sock"],
+}
+
+
+def sock_answers(path):
+    import socket
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(3)
+        s.connect(path)
+        s.sendall(b"GET /_ping HTTP/1.0\r\nHost: docker\r\n\r\n")
+        data = s.recv(256)
+        s.close()
+        return b" 200 " in data
+    except OSError:
+        return False
+
+
+def cmd_docker_sock(args):
+    engine = (args[0] if args else "auto").lower()
+    order = {"auto": ["orbstack", "docker"], "orbstack": ["orbstack"], "docker": ["docker"]}.get(engine, ["orbstack", "docker"])
+    found = []
+    for e in order:
+        for p in DOCKER_SOCKS[e]:
+            if os.path.exists(p):
+                found.append((e, p))
+                if sock_answers(p):
+                    print(json.dumps({"engine": e, "sock": os.path.realpath(p)}))
+                    return 0
+    # an engine that is installed but not running: start it (OrbStack starts headless with `orb start`)
+    # 설치됐지만 꺼진 엔진: 켠다 (OrbStack 은 `orb start` 로 창 없이 켜진다)
+    env = tool_env()
+    if "orbstack" in order and shutil.which("orb", path=env["PATH"]):
+        subprocess.run(["orb", "start"], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        p = DOCKER_SOCKS["orbstack"][0]
+        for _ in range(30):
+            if sock_answers(p):
+                print(json.dumps({"engine": "orbstack", "sock": os.path.realpath(p), "started": True}))
+                return 0
+            time.sleep(1)
+    if "docker" in order and sys.platform == "darwin" and os.path.isdir("/Applications/Docker.app"):
+        subprocess.run(["open", "-g", "-a", "Docker"], stdin=subprocess.DEVNULL, capture_output=True)
+        for _ in range(60):
+            for p in DOCKER_SOCKS["docker"]:
+                if sock_answers(p):
+                    print(json.dumps({"engine": "docker", "sock": os.path.realpath(p), "started": True}))
+                    return 0
+            time.sleep(1)
+    print(json.dumps({"engine": None, "found": [p for _, p in found]}))
+    return 4
+
+
+def cmd_rmcopy(args):
+    o, _ = parse_opts(args, {"dir"})
+    d = os.path.expanduser(o["dir"])
+    if not os.path.exists(os.path.join(d, COPY_MARK)):
+        print(json.dumps({"rmcopy": "not-a-copy"}))
+        return 3
+    shutil.rmtree(d, ignore_errors=True)
+    # the empty folders made to hold it go too, up to the home folder / 사본을 담으려 만든 빈 폴더도 홈까지 지운다
+    up = os.path.dirname(os.path.realpath(d))
+    while up.startswith(HOME + "/"):
+        try:
+            os.rmdir(up)
+        except OSError:
+            break
+        up = os.path.dirname(up)
+    mf = os.path.join(MANIFESTS, hashlib.sha1(os.path.realpath(d).encode()).hexdigest())
+    if os.path.exists(mf):
+        os.unlink(mf)
+    copies = read_json(COPIES, {}) or {}
+    if copies.pop(os.path.realpath(d), None) is not None:
+        write_json(COPIES, copies)
+    print(json.dumps({"rmcopy": "ok"}))
+    return 0
+
+
+# ------------------------------------------------------------------ addresses and the beacon / 주소와 알림
+BEACON_DIR = os.path.join(HOME, ".config", "hivemux-swarm-worker")
+BEACON_LABEL = "dev.hivemux.swarm.beacon"
+BEACON_PLIST = os.path.join(HOME, "Library", "LaunchAgents", BEACON_LABEL + ".plist")
+TS_CLI = ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+
+
+def is_tailscale(addr):
+    if addr.endswith(".ts.net"):
+        return True
+    m = re.match(r"^100\.(\d+)\.\d+\.\d+$", addr)
+    return bool(m and 64 <= int(m.group(1)) <= 127)
+
+
+def host_addrs():
+    """Same as swarm_common.host_addrs on the master / 마스터의 swarm_common.host_addrs 와 같다"""
+    def out(argv, timeout=3):
+        try:
+            return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  universal_newlines=True, timeout=timeout).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    name = out(["scutil", "--get", "LocalHostName"])
+    lan, ts, dev = [], [], ""
+    for line in out(["ifconfig"]).splitlines():
+        m = re.match(r"^(\S+): flags", line)
+        if m:
+            dev = m.group(1)
+            continue
+        m = re.match(r"^\s+inet (\d+\.\d+\.\d+\.\d+)", line)
+        if m and re.match(r"^en\d+$", dev) and not m.group(1).startswith(("127.", "169.254.")):
+            lan.append(m.group(1))
+    for cli in TS_CLI:
+        st = out([cli, "status", "--json", "--peers=false"])
+        if st:
+            try:
+                d = json.loads(st)
+                if d.get("BackendState") == "Running":
+                    me = d.get("Self") or {}
+                    ts = [ip for ip in me.get("TailscaleIPs", []) if "." in ip][:1] + \
+                        [x for x in [(me.get("DNSName") or "").rstrip(".")] if x]
+            except ValueError:
+                pass
+            break
+    return {"name": name + ".local" if name else "", "lan": lan, "ts": ts}
+
+
+def cmd_addrs(_args):
+    print(json.dumps(host_addrs()))
+    return 0
+
+
+def beacon_dir(args):
+    o, _ = parse_opts(args, {"dir"})
+    return os.path.expanduser(o.get("dir") or BEACON_DIR)
+
+
+def cmd_beacon_setup(args):
+    d = beacon_dir(args)
+    cfg = json.loads(sys.stdin.read() or "{}")
+    mkdirs(d)
+    path = os.path.join(d, "beacon.json")
+    old = {}
+    try:
+        with open(path) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        pass
+    new = dict(old, token=cfg["token"], urls=cfg["urls"], master=cfg.get("master", ""))
+    if new != old:
+        new.pop("sent", None)  # tell the (maybe new) master again / (새) 마스터에 다시 알린다
+        with open(path + ".tmp", "w") as f:
+            json.dump(new, f)
+        os.chmod(path + ".tmp", 0o600)
+        os.rename(path + ".tmp", path)
+    me = os.path.join(d, "agent.py")
+    with open(os.path.abspath(__file__), "rb") as f:
+        body = f.read()
+    try:
+        with open(me, "rb") as f:
+            same = f.read() == body
+    except OSError:
+        same = False
+    if not same:
+        with open(me + ".tmp", "wb") as f:
+            f.write(body)
+        os.rename(me + ".tmp", me)
+    loaded = "skipped"
+    if "--no-launchd" not in args:
+        # the command to look at swarm on this Mac / 이 Mac 에서 swarm 을 보는 명령
+        shim = os.path.join(HOME, ".local", "bin", "hivemux-swarm-worker")
+        body_sh = '#!/bin/sh\n# hivemux swarm: what this worker is doing / 이 일꾼이 하는 일\nexec /usr/bin/python3 "%s" top "$@"\n' % me
+        try:
+            with open(shim) as f:
+                same_shim = f.read() == body_sh
+        except OSError:
+            same_shim = False
+        if not same_shim:
+            mkdirs(os.path.dirname(shim))
+            with open(shim + ".tmp", "w") as f:
+                f.write(body_sh)
+            os.chmod(shim + ".tmp", 0o755)
+            os.rename(shim + ".tmp", shim)
+        plist = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                 '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                 '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n'
+                 '<key>Label</key><string>%s</string>\n'
+                 '<key>ProgramArguments</key><array><string>/usr/bin/python3</string><string>%s</string>'
+                 '<string>beacon</string><string>--dir</string><string>%s</string></array>\n'
+                 '<key>WatchPaths</key><array><string>/Library/Preferences/SystemConfiguration</string></array>\n'
+                 '<key>StartInterval</key><integer>60</integer>\n<key>RunAtLoad</key><true/>\n'
+                 '<key>StandardErrorPath</key><string>%s</string>\n'
+                 '</dict></plist>\n') % (BEACON_LABEL, me, d, os.path.join(d, "beacon.log"))
+        try:
+            with open(BEACON_PLIST) as f:
+                same_plist = f.read() == plist
+        except OSError:
+            same_plist = False
+        uid = os.getuid()
+        listed = subprocess.run(["launchctl", "print", "gui/%d/%s" % (uid, BEACON_LABEL)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        if same_plist and same and listed:
+            loaded = "running"
+        else:
+            mkdirs(os.path.dirname(BEACON_PLIST))
+            with open(BEACON_PLIST, "w") as f:
+                f.write(plist)
+            loaded = "failed"
+            for domain in ("gui/%d" % uid, "user/%d" % uid):
+                subprocess.run(["launchctl", "bootout", "%s/%s" % (domain, BEACON_LABEL)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                r = subprocess.run(["launchctl", "bootstrap", domain, BEACON_PLIST],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, universal_newlines=True)
+                if r.returncode == 0:
+                    loaded = "loaded (%s)" % domain.split("/")[0]
+                    break
+    print(json.dumps({"beacon": loaded}))
+    return 0
+
+
+def cmd_beacon(args):
+    import urllib.request
+    d = beacon_dir(args)
+    path = os.path.join(d, "beacon.json")
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    addrs = host_addrs()
+    sent = cfg.get("sent") or {}
+    if sent.get("addrs") == addrs and time.time() - sent.get("t", 0) < 600:
+        return 0
+    import getpass
+    body = json.dumps({"token": cfg["token"], "user": getpass.getuser(), "addrs": addrs}).encode()
+    for url in cfg.get("urls", []):
+        try:
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                if r.status == 200:
+                    cfg["sent"] = {"addrs": addrs, "t": time.time(), "to": url}
+                    with open(path + ".tmp", "w") as f:
+                        json.dump(cfg, f)
+                    os.rename(path + ".tmp", path)
+                    print(json.dumps({"beacon": "sent", "to": url}))
+                    return 0
+        except Exception:
+            continue
+    print(json.dumps({"beacon": "no master answered"}))
+    return 1
+
+
+def cmd_beacon_remove(args):
+    d = beacon_dir(args)
+    uid = os.getuid()
+    for domain in ("gui/%d" % uid, "user/%d" % uid):
+        subprocess.run(["launchctl", "bootout", "%s/%s" % (domain, BEACON_LABEL)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for p in (BEACON_PLIST, os.path.join(HOME, ".local", "bin", "hivemux-swarm-worker")):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    shutil.rmtree(d, ignore_errors=True)
+    print(json.dumps({"beacon": "removed"}))
+    return 0
+
+
+# ------------------------------------------------------------------ top / 이 일꾼의 화면
+class Ui:
+    """Colour only for state, with a glyph and a word beside it; NO_COLOR and TERM=dumb honoured; ASCII when the
+    terminal is not UTF-8. / 색은 상태에만 (옆에 기호와 낱말), NO_COLOR 와 TERM=dumb 를 따르고, UTF-8 이 아니면 ASCII."""
+    def __init__(self, tty):
+        self.tty = tty
+        self.color = tty and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+        self.uni = "utf" in (getattr(sys.stdout, "encoding", "") or "").lower()
+
+    def c(self, code, s):
+        return "\033[%sm%s\033[0m" % (code, s) if self.color and s else s
+
+    def glyph(self, state):
+        g = {"ok": ("✓", "+"), "busy": ("▸", ">"), "setup": ("↻", "~"), "warn": ("!", "!"), "bad": ("✗", "x"),
+             "idle": ("-", "-"), "lost": ("?", "?")}[state][0 if self.uni else 1]
+        return self.c({"ok": "32", "busy": "32", "setup": "33", "warn": "33", "bad": "31", "lost": "33"}.get(state, "2"), g)
+
+    def bar(self, mine, other, total, cells=12):
+        """█ swarm's jobs, ▒ everything else on this Mac, · free / █ swarm 작업, ▒ 이 Mac 의 나머지, · 빈 곳"""
+        full, part, free = ("█", "▒", "·") if self.uni else ("#", "=", ".")
+        total = max(total, 0.1)
+        a = min(cells, int(round(cells * max(mine, 0) / total)))
+        o = min(cells - a, int(round(cells * max(other, 0) / total)))
+        return self.c("32", full * a) + self.c("2", part * o) + free * (cells - a - o)
+
+
+ANSI_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
+
+
+def twidth(s):
+    import unicodedata
+    n = 0
+    for ch in ANSI_RE.sub("", s):
+        if not unicodedata.combining(ch):
+            n += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return n
+
+
+def tpad(s, w, right=False):
+    gap = " " * max(0, w - twidth(s))
+    return gap + s if right else s + gap
+
+
+def tcut(s, w, keep="end"):
+    """Shorten to w columns: keep="end" cuts the end, "left" the start (paths), "middle" the middle (names)."""
+    if twidth(s) <= w:
+        return s
+    if w < 2:
+        return s[:max(w, 0)]
+    if keep == "left":
+        t = s
+        while twidth(t) + 1 > w:
+            t = t[1:]
+        return "…" + t
+    if keep == "middle":
+        h, t = s[:(w - 1 + 1) // 2], s[len(s) - (w - 1) // 2:]
+        while twidth(h) + twidth(t) + 1 > w and h:
+            h = h[:-1]
+        return h + "…" + t
+    t = s
+    while twidth(t) + 1 > w:
+        t = t[:-1]
+    return t + "…"
+
+
+def ttable(rows, right=(), last_fill=None):
+    """Rows of cells -> lines with each column as wide as its widest cell; the last column is cut to fit
+    last_fill columns in total. / 칸 목록 -> 줄. 열은 가장 넓은 칸만큼, 마지막 열은 전체가 last_fill 칸에 들게 자른다."""
+    if not rows:
+        return []
+    n = max(len(r) for r in rows)
+    ws = [max(twidth(r[i]) if i < len(r) else 0 for r in rows) for i in range(n)]
+    out = []
+    for r in rows:
+        cells = [tpad(r[i] if i < len(r) else "", ws[i], i in right) for i in range(n - 1)]
+        head = "  ".join(cells) + ("  " if n > 1 else "")
+        last = r[n - 1] if len(r) == n else ""
+        if last_fill:
+            last = tcut(last, max(8, last_fill - twidth(head)))
+        out.append((head + last).rstrip())
+    return out
+
+
+def ago(t):
+    if not t:
+        return "-"
+    d = max(0, time.time() - t)
+    if d < 60:
+        return "%d s ago" % d
+    if d < 3600:
+        return "%d min ago" % (d // 60)
+    if d < 86400:
+        return "%d h ago" % (d // 3600)
+    return "%d d ago" % (d // 86400)
+
+
+def dur(secs):
+    secs = int(secs)
+    return "%d:%02d:%02d" % (secs // 3600, secs // 60 % 60, secs % 60) if secs >= 3600 else \
+        "%d:%02d" % (secs // 60, secs % 60)
+
+
+def mb(m):
+    return "%.1f GB" % (m / 1024) if m >= 1024 else "%.0f MB" % m
+
+
+def short(path):
+    return path.replace(HOME, "~", 1) if path.startswith(HOME) else path
+
+
+def cpu_usage():
+    """Fraction of all cores busy lately / 최근 바쁜 코어 비율"""
+    b = cpu_busy()
+    return b / (os.cpu_count() or 1) if b is not None else None
+
+
+def proc_table():
+    """pgid -> (cpu %, rss MB) summed, and the processes' commands / 그룹마다 CPU, 메모리 합"""
+    out = subprocess.run(["ps", "-A", "-o", "pgid=,pcpu=,rss=,command="], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, universal_newlines=True).stdout
+    groups, rsync = {}, 0
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pg, cpu, rss = int(parts[0]), float(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        g = groups.setdefault(pg, [0.0, 0.0])
+        g[0] += cpu
+        g[1] += rss / 1024
+        argv0 = parts[3].split(None, 1)[0]
+        if os.path.basename(argv0) in ("rsync", "openrsync") and " --server" in parts[3]:
+            rsync += 1
+    return groups, rsync
+
+
+def project_of_cwd(cwd, copies):
+    best = ""
+    for d in copies:
+        if (cwd == d or cwd.startswith(d.rstrip("/") + "/")) and len(d) > len(best):
+            best = d
+    return os.path.basename(best or cwd)
+
+
+def top_screen(width, ui):
+    """What swarm is doing on this Mac: a summary line first, then running jobs, setting up, copies and finished jobs.
+    swarm 이 이 Mac 에서 하는 일: 요약 한 줄 먼저, 그다음 도는 작업, 준비, 사본, 끝난 작업."""
+    copies = read_json(COPIES, {}) or {}
+    beacon = read_json(os.path.join(BEACON_DIR, "beacon.json"), {}) or {}
+    master = read_json(MASTER, {}) or {}
+    groups, rsyncs = proc_table()
+    total, free = mem()
+    cores = os.cpu_count() or 1
+    busy = cpu_usage()
+    du = shutil.disk_usage(HOME)
+    name = subprocess.run(["scutil", "--get", "LocalHostName"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          universal_newlines=True).stdout.strip() or platform.node()
+    bold, dim = (lambda t: ui.c("1", t)), (lambda t: ui.c("2", t))
+    jobs = sorted(live_jobs(), key=lambda j: j.get("started", 0))
+    acts = []
+    try:
+        for n in os.listdir(ACTIVITY):
+            a = read_json(os.path.join(ACTIVITY, n))
+            if a and alive(a.get("pid", 0)):
+                acts.append(a)
+            elif a:
+                os.unlink(os.path.join(ACTIVITY, n))
+    except OSError:
+        pass
+    setting = len(acts) + (1 if rsyncs else 0)
+    live = master.get("t") and time.time() - master["t"] < 10 and alive(master.get("pid", 0))
+    who = beacon.get("master") or "the master"
+    if live:
+        conn = "%s %s connected%s" % (ui.glyph("ok"), who, (" for " + ago(master["since"])[:-4])
+                                      if master.get("since") else "")
+    else:
+        conn = "%s %s %s" % (ui.glyph("bad"), who, ui.c("31", "not connected") +
+                             dim(" (last seen %s)" % ago(master.get("t")) if master.get("t") else ""))
+    head = "%s  ·  %s  ·  %d running%s" % (bold("swarm worker " + name), conn, len(jobs),
+                                           ("  ·  %d setting up" % setting) if setting else "")
+    clock = dim(time.strftime("%H:%M:%S"))
+    L = [head + " " * max(2, width - twidth(head) - 8) + clock if ui.tty and twidth(head) + 10 <= width
+         else head + "  ·  " + clock]
+    # usage: swarm's share apart from the owner's / 사용량: swarm 몫과 주인 몫을 나눠서
+    jc = sum(groups.get(j["pgid"], [0, 0])[0] for j in jobs) / 100
+    jm = sum(groups.get(j["pgid"], [0, 0])[1] for j in jobs) / 1024
+    used = total - free
+    cells = 12 if width >= 100 else 8
+    cpu_part = ("cpu %s %4.1f/%d cores" % (ui.bar(jc, busy * cores - jc, cores, cells), busy * cores, cores)
+                if busy is not None else "cpu ?")
+    mem_part = "mem %s %4.1f/%.0f GB" % (ui.bar(jm, used - jm, total, cells), used, total)
+    L.append("%s    %s    %s" % (cpu_part, mem_part, dim("%.0f GB free" % (du.free / 2 ** 30))))
+    me = host_addrs()
+    sent = beacon.get("sent") or {}
+    addr = ", ".join([me["name"]] + me["lan"] + me["ts"][:1])
+    note = ("told the master where it is %s" % ago(sent.get("t")) if sent else
+            ui.c("33", "has not told the master where it is yet") if beacon else "no beacon set up")
+    L.append(dim(tcut("%s  ·  %s" % (addr, note), width)) if not (beacon and not sent) else
+             dim(tcut(addr, max(10, width - 44))) + "  ·  " + note)
+    L.append("")
+    # running / 도는 작업
+    L.append(bold("RUNNING") + (" (%d)" % len(jobs) if jobs else "  " + dim("nothing")))
+    rows = [["", dim("PROJECT"), dim("TIME"), dim("CPU"), dim("MEM"), dim("COMMAND")]] if jobs else []
+    for j in jobs:
+        g = groups.get(j["pgid"], [0, 0])
+        rows.append([ui.glyph("busy"), tcut(project_of_cwd(j.get("cwd", ""), copies), 20, "middle"),
+                     dur(time.time() - j.get("started", time.time())), "%.0f%%" % g[0], mb(g[1]), j.get("cmd", "")])
+    L += ["  " + x for x in ttable(rows, right=(2, 3, 4), last_fill=width - 2)]
+    # setting up / 준비
+    if acts or rsyncs:
+        L.append("")
+        L.append(bold("SETTING UP") + " (%d)" % setting)
+        rows = [[ui.glyph("setup"), dur(time.time() - a["started"]), a["what"]]
+                for a in sorted(acts, key=lambda a: a["started"])]
+        if rsyncs:
+            rows.append([ui.glyph("setup"), "", "receiving files from the master"])
+        L += ["  " + x for x in ttable(rows, right=(1,), last_fill=width - 2)]
+    # copies / 사본
+    L.append("")
+    L.append(bold("COPIES") + (" (%d)" % len(copies) if copies else "  " + dim("none")))
+    rows = [["", dim("PROJECT"), dim("FILES"), dim("SYNCED"), dim("PATH")]] if copies else []
+    for d, c in sorted(copies.items(), key=lambda kv: -kv[1].get("t", 0)):
+        rows.append(["", tcut(os.path.basename(d), 20, "middle"), "{:,}".format(c.get("files", 0)), ago(c.get("t")),
+                     dim(tcut(short(d), max(12, width - 52), "left"))])
+    L += ["  " + x for x in ttable(rows, right=(2,))]
+    # finished / 끝난 작업
+    hist = []
+    try:
+        with open(HISTORY) as f:
+            for line in f.readlines()[-8:]:
+                try:
+                    hist.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    L.append("")
+    L.append(bold("FINISHED") + (" (last %d)" % len(hist) if hist else "  " + dim("nothing yet")))
+    rows = []
+    for h in reversed(hist):
+        if h.get("exit") == 0:
+            k, word = "ok", ui.c("32", "ok")
+        elif h.get("lost"):
+            k, word = "lost", ui.c("33", "lost")
+        else:
+            k, word = "bad", ui.c("31", "exit %d" % h.get("exit", -1))
+        rows.append([ui.glyph(k), tcut(project_of_cwd(h.get("cwd", ""), copies), 20, "middle"), word,
+                     dur(h.get("secs", 0)), dim(ago(h.get("end"))), h.get("cmd", "")])
+    L += ["  " + x for x in ttable(rows, right=(3,), last_fill=width - 2)]
+    if ui.tty:
+        full, part = ("█", "▒") if ui.uni else ("#", "=")
+        L += ["", dim("%s swarm  %s the rest of this Mac  ·  Ctrl-C quits (jobs keep running)  ·  every 2 s" %
+                      (full, part))]
+    return L
+
+
+def cmd_top(args):
+    """Live on a terminal: the alternate screen, the cursor hidden, each frame drawn over the last in one write
+    (cursor home, lines cleared to their end, the rest cleared below; inside synchronized output where the terminal
+    has it), so it does not flicker. Restored on Ctrl-C, SIGTERM and SIGHUP. Piped, or with --once: one plain frame.
+    터미널에서는 실시간: 대체 화면, 커서 숨김, 프레임마다 한 번에 덮어 그린다 (커서를 처음으로, 줄마다 끝까지 지우고, 아래는
+    지움, 지원하는 터미널에서는 동기 출력 안에서). 그래서 깜박이지 않는다. Ctrl-C, SIGTERM, SIGHUP 에 되돌린다.
+    파이프나 --once 면 평범한 화면 하나."""
+    once = "--once" in args or not sys.stdout.isatty()
+    ui = Ui(sys.stdout.isatty() and "--plain" not in args)
+    if not _ticks:
+        cpu_busy()
+        time.sleep(1)
+    if once:
+        lines = top_screen(shutil.get_terminal_size((100, 40)).columns if ui.tty else 10 ** 4, ui)
+        print("\n".join(lines if ui.tty else [ANSI_RE.sub("", l) for l in lines]))
+        return 0
+    out = sys.stdout.buffer
+    resized = [True]
+    last = [[]]
+
+    def restore(*_):
+        out.write(b"\033[?2026l\033[0m\033[?7h\033[?25h\033[?1049l")
+        out.write(("\n".join(last[0]) + "\n").encode())   # the last frame stays in the scrollback / 마지막 화면은 남긴다
+        out.flush()
+
+    def on_signal(sig, _):
+        restore()
+        os._exit(0)
+
+    def on_winch(*_):
+        resized[0] = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+    signal.signal(signal.SIGWINCH, on_winch)
+    out.write(b"\033[?1049h\033[?25l\033[?7l")
+    try:
+        while True:
+            size = shutil.get_terminal_size((100, 40))
+            lines = top_screen(size.columns, ui)[:max(size.lines - 1, 1)]
+            last[0] = lines
+            frame = "\033[?2026h" + ("\033[2J" if resized[0] else "") + "\033[H" + \
+                "".join(l + "\033[0m\033[K\r\n" for l in lines) + "\033[J\033[?2026l"
+            resized[0] = False
+            out.write(frame.encode())
+            out.flush()
+            time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        restore()
+    return 0
+
+
+def own_hash():
+    with open(os.path.abspath(__file__), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:16]
+
+
+def main(argv):
+    if not argv:
+        print(__doc__)
+        return 2
+    cmds = {"watch": cmd_watch, "exec": cmd_exec, "tools": cmd_tools, "install": cmd_install, "deps": cmd_deps,
+            "prune": cmd_prune, "reap": cmd_reap, "prep": cmd_prep, "ports": cmd_ports,
+            "docker-sock": cmd_docker_sock, "rmcopy": cmd_rmcopy,
+            "addrs": cmd_addrs, "beacon-setup": cmd_beacon_setup, "beacon": cmd_beacon, "beacon-remove": cmd_beacon_remove,
+            "top": cmd_top, "same": cmd_same, "version": lambda a: print(own_hash()) or 0}
+    if argv[0] not in cmds:
+        sys.stderr.write("unknown: %s\n" % argv[0])
+        return 2
+    return cmds[argv[0]](argv[1:])
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.exit(main(sys.argv[1:]))
