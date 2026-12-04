@@ -9,7 +9,7 @@ import swarm_tui as T
 from swarm_i18n import _
 
 PAL = {"honey": "f2b632", "amber": "f5a524", "green": "3ecf8e", "blue": "5aa9ff", "red": "ff6b5b",
-       "text": "e6e9ef", "muted": "9aa3b2", "faint": "4a505c", "dark": "2b2f36", "brown": "5a3d0c", "white": "ffffff", "wing": "bcd7ff", "beehead": "3a2a10", "orange": "ff9f43"}
+       "text": "e6e9ef", "muted": "9aa3b2", "faint": "4a505c", "dark": "2b2f36", "kept": "353a44", "brown": "5a3d0c", "white": "ffffff", "wing": "bcd7ff", "beehead": "3a2a10", "orange": "ff9f43"}
 
 
 class Paint:
@@ -76,8 +76,8 @@ def this_mac():
 
 
 def bar(p, used, held, limit, total, cells):
-    """█ in use, ▓ held for jobs just starting, ╱ free under the limit, │ the limit, ░ kept for that Mac's owner.
-    █ 사용 중, ▓ 막 시작한 작업 몫, ╱ 한도 안의 빈 곳, │ 한도, ░ 그 Mac 주인 몫."""
+    """█ in use, ▓ held for jobs just starting, ╱ free under the limit, │ the limit, dim █ kept for that Mac's owner.
+    █ 사용 중, ▓ 막 시작한 작업 몫, ╱ 한도 안의 빈 곳, │ 한도, 어두운 █ 그 Mac 주인 몫."""
     total = max(total, limit, 0.1)
     cut = cells if limit >= total else max(1, int(round(cells * limit / total)))
     u = min(cut, int(round(cells * max(used, 0) / total)))
@@ -86,7 +86,7 @@ def bar(p, used, held, limit, total, cells):
     col = "red" if share >= .9 else "orange" if share >= .7 else "honey"
     s = p.fg(col, "█" * u) + p.fg(col, "▓" * h) + p.fg("faint", "╱" * (cut - u - h))
     if cut < cells:
-        s += p.fg("muted", "│") + p.fg("faint", "░" * (cells - cut - 1))
+        s += p.fg("muted", "│") + p.fg("kept", ("█" if p.color else "·") * (cells - cut - 1))
     return s
 
 
@@ -233,7 +233,7 @@ def body(st, p, width, me, node_state):
         L += wl + [""] + pl
     L += ["", p.fg("honey", "█") + p.fg("muted", " %s  " % _("in use")) + p.fg("honey", "▓") +
           p.fg("muted", " %s  " % _("just starting")) + p.fg("faint", "╱") + p.fg("muted", " %s  " % _("free")) +
-          p.fg("muted", "│ %s  " % _("limit")) + p.fg("faint", "░") + p.fg("muted", " %s  " % _("kept for that Mac")) +
+          p.fg("muted", "│ %s  " % _("limit")) + p.fg("kept", "█" if p.color else "·") + p.fg("muted", " %s  " % _("kept for that Mac")) +
           p.fg("orange", "█") + p.fg("muted", " 70%+  ") + p.fg("red", "█") + p.fg("muted", " 90%+")]
     return [cut(x, width) for x in L]
 
