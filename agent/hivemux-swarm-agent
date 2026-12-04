@@ -1344,7 +1344,8 @@ def cmd_top(args):
             size = shutil.get_terminal_size((100, 40))
             now = time.time()
             if resized[0] or now - got[0] >= 2 or got[1] != size.columns:
-                data[0], got[0], got[1] = top_screen(size.columns, ui), now, size.columns
+                # one column short: with wrapping off, the \033[K after a full line erases its last cell
+                data[0], got[0], got[1] = top_screen(size.columns - 1, ui), now, size.columns
             band = sky(ui, size.columns, now - t0) if ui.color and ui.uni and size.lines >= 26 else [""]
             lines = (data[0][:1] + band + data[0][1:])[:max(size.lines - 1, 1)]
             last[0] = data[0][:max(size.lines - 1, 1)]

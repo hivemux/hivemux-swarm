@@ -343,7 +343,9 @@ def live(ask, node_state):
             cols, rows = os.get_terminal_size()
             band = sky(p, cols, now - t0) if p.color and rows >= 24 else [""]
             if st:
-                b = body(st, p, cols, me, node_state)
+                # one column short: with wrapping off, the \033[K after a full line erases its last cell
+                # 한 칸 덜: 줄바꿈을 끈 채 꽉 찬 줄 뒤의 \033[K 는 마지막 칸을 지운다
+                b = body(st, p, cols - 1, me, node_state)
                 lines = b[:1] + band + b[2:]
                 last[0] = b
             else:
