@@ -10,6 +10,8 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
 
 [한국어](README.ko.md)
 
+<p align="center"><img src="docs/img/status-en.png" alt="hivemux swarm status: two Macs running three jobs, one dev server port forwarded" width="880"></p>
+
 ## How it works
 
 - **A Claude Code hook** sees a Bash command such as `npm test`, `cargo build` or `npm run dev` in a project you
@@ -86,6 +88,8 @@ copy `share/lang/ko.json` to `share/lang/XX.json` and translate the values; anyt
 the master and whether it is connected, its addresses and the last beacon, CPU, memory and disk, the jobs running
 (project, time, CPU, memory, command), installs in progress, copies and when they were synced, and the last jobs
 that finished. `q` or Esc leaves (jobs keep running); `--once` prints it one time.
+
+<p align="center"><img src="docs/img/worker-en.png" alt="hivemux-swarm-worker on a worker Mac: connected to the master, two jobs running" width="880"></p>
 
 ## When addresses change
 

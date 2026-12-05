@@ -10,6 +10,8 @@ Claude Code가 돌리는 테스트, 빌드, 개발 서버, Docker를 여러 Mac 
 
 [English](README.md)
 
+<p align="center"><img src="docs/img/status-ko.png" alt="hivemux swarm status: Mac 두 대에서 작업 세 개가 돌고, 개발 서버 포트 하나가 마스터로 열린 화면" width="880"></p>
+
 ## 동작 방식
 
 - **Claude Code 훅:** 켜 둔 프로젝트에서 `npm test`, `cargo build`, `npm run dev` 같은 Bash 명령을 보면
@@ -86,6 +88,8 @@ swarm이 보여 주는 문구는 모두 그 Mac의 언어 설정을 따릅니다
 일꾼 Mac마다 `~/.local/bin`에 `hivemux-swarm-worker`가 생깁니다. 이 명령은 swarm이 그 Mac에서 하는 일을
 실시간으로 보여 줍니다: 마스터와 연결 상태, 주소와 마지막 알림, CPU·메모리·디스크, 도는 작업(프로젝트, 시간,
 CPU, 메모리, 명령), 진행 중인 설치, 사본과 마지막으로 맞춘 때, 최근에 끝난 작업. `q`나 Esc로 나갑니다(작업은 계속 돕니다). `--once`는 한 번만 출력합니다.
+
+<p align="center"><img src="docs/img/worker-ko.png" alt="일꾼 Mac의 hivemux-swarm-worker: 마스터에 연결되어 작업 두 개를 돌리는 화면" width="880"></p>
 
 ## 주소가 바뀔 때
 
