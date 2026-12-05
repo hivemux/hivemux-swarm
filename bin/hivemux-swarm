@@ -27,6 +27,7 @@ import swarm_common as C  # noqa: E402
 import swarm_tui as T  # noqa: E402
 import swarm_pair  # noqa: E402
 from swarm_i18n import _  # noqa: E402
+import swarm_i18n  # noqa: E402
 
 # How the user reaches this command: `hivemux swarm` when hivemux is installed, else `hivemux-swarm` on its own.
 # Messages name it that way. / 사용자가 이 명령을 부르는 이름: hivemux 가 있으면 `hivemux swarm`, 없으면 `hivemux-swarm`.
@@ -259,7 +260,8 @@ def run_remote(link, placed, cmd, kind):
     """Run on a worker over the pooled connection; ('exit', code, stats) or ('lost', None, None).
     풀 연결로 일꾼에서 실행. ('exit', 코드, 통계) 또는 ('lost', None, None)."""
     env = dict(placed.get("env") or {})
-    args = ["python3", placed["agent"], "exec", "--job", placed["id"], "--cwd", placed["cwd"], "--env",
+    # the worker speaks this Mac's language, as for the scheduler's calls / 일꾼도 이 Mac 의 언어로
+    args = ["HIVEMUX_SWARM_LANG=" + swarm_i18n.code(), "python3", placed["agent"], "exec", "--job", placed["id"], "--cwd", placed["cwd"], "--env",
             json.dumps(env)]
     if kind == "long":
         args += ["--ports", "1"]
