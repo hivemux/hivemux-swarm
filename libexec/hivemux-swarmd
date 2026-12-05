@@ -763,6 +763,18 @@ class Worker(Node):
             raise RuntimeError("sync failed: %s" % err.decode(errors="replace").strip()[-300:])
         log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "%s files" % (len(files) if files else "walk"))
 
+    async def check_copy(self, root):
+        """A run found no folder: if the whole copy is gone, make it again before the next job; a folder git does
+        not track is simply not in it. 실행에서 폴더가 없었다: 사본 전체가 없어졌으면 다시 만든다."""
+        path = self.rpath(root)
+        if self.ready.get(root) != "ready" or not self.conns or not self.conns[0].alive() or path.startswith("~"):
+            return   # home not known yet: cannot name the folder exactly / 홈을 아직 모르면 정확히 못 짚는다
+        rc, _x, _x = await run(self.ssh() + ["test -d " + shlex.quote(path)], timeout=15)
+        if rc == 1 and self.ready.get(root) == "ready":
+            log(self.name, "copy of", root, "is gone; making it again")
+            self.ready[root] = None
+            self.d.kick()
+
     async def prepare(self, root, settings):
         """First copy and dependency install, in the background: until both are done this worker gets no jobs
         from the project. 첫 복사와 의존성 설치를 뒤에서. 둘 다 끝나기 전에는 이 일꾼에 그 프로젝트 일을 주지 않는다."""
@@ -1262,36 +1274,42 @@ class Daemon:
         last_pos = None
         # the client sends nothing while it waits: a read that ends means it left / 기다리는 동안 클라이언트는 보내지 않는다
         gone = asyncio.ensure_future(r.read(1)) if r else None
+        job = None
         try:
-            while not p.fut.done():
-                await asyncio.wait([p.fut] + ([gone] if gone else []), timeout=1.0,
-                                   return_when=asyncio.FIRST_COMPLETED)
-                if p.fut.done():
-                    break
-                if gone and gone.done():
-                    log("client left the line:", msg.get("id"), msg["cmd"][:60])
-                    return None
-                pos = sum(1 for q in self.queue if q.t <= p.t)
-                if pos != last_pos and time.time() - p.t >= 1.0:
-                    await send(w, {"op": "queued", "pos": pos, "why": getattr(p, "why", {})})
-                    last_pos = pos
-                self.kick()
-        finally:
-            if gone and not gone.done():
-                gone.cancel()
-            if not p.fut.done():
-                p.fut.cancel()
-            if p in self.queue:
-                self.queue.remove(p)
-        node, why = p.fut.result()
-        jid = msg["id"]
-        job = {"id": jid, "node": node.name, "root": root, "project": msg.get("project", ""), "key": key,
-               "kind": msg["kind"], "t": time.time(), "ports": set(), "cmd": msg["cmd"][:200], "waited": time.time() - p.t}
-        try:
+            try:
+                while not p.fut.done():
+                    await asyncio.wait([p.fut] + ([gone] if gone else []), timeout=1.0,
+                                       return_when=asyncio.FIRST_COMPLETED)
+                    if p.fut.done():
+                        break
+                    if gone and gone.done():
+                        log("client left the line:", msg.get("id"), msg["cmd"][:60])
+                        return None
+                    pos = sum(1 for q in self.queue if q.t <= p.t)
+                    if pos != last_pos and time.time() - p.t >= 1.0:
+                        await send(w, {"op": "queued", "pos": pos, "why": getattr(p, "why", {})})
+                        last_pos = pos
+                    self.kick()
+            finally:
+                # out of the line first, so no dispatch can reserve for it while we wait below
+                # 먼저 줄에서 뺀다. 아래에서 기다리는 동안 누가 이 요청에 자리를 잡지 못하게
+                if not p.fut.done():
+                    p.fut.cancel()
+                if p in self.queue:
+                    self.queue.remove(p)
+                if gone and not gone.done():
+                    gone.cancel()
+                    await asyncio.wait([gone])   # let the read end before anyone reads again / 읽기가 끝나게
+            node, why = p.fut.result()
+            job = {"id": msg["id"], "node": node.name, "root": root, "project": msg.get("project", ""), "key": key,
+                   "kind": msg["kind"], "t": time.time(), "ports": set(), "cmd": msg["cmd"][:200],
+                   "waited": time.time() - p.t}
             return await self._ready(node, why, msg, w, r, job, root, settings, est)
         except BaseException:
-            # whatever went wrong, the reservation goes back / 무엇이 잘못되든 잡아 둔 것은 돌려놓는다
-            self.release(job)
+            # leaving by an error or a cancel: whatever was reserved goes back (twice is harmless)
+            # 오류나 취소로 떠난다: 잡혀 있던 것은 돌려놓는다 (두 번 돌려놓아도 괜찮다)
+            if p.fut.done() and not p.fut.cancelled():
+                self.release(job or {"id": msg["id"], "ports": ()})
             raise
 
     async def _ready(self, node, why, msg, w, r, job, root, settings, est):
@@ -1391,10 +1409,9 @@ class Daemon:
         except Exception as e:
             log("history:", e)
         if msg.get("nodir") and job["root"]:
-            # the copy may be gone: make it again before the next job / 사본이 없어졌을 수 있다: 다음 작업 전에 다시
             n = self.workers.get(job["node"])
-            if n and n.ready.get(job["root"]) == "ready":
-                n.ready[job["root"]] = None
+            if n:
+                asyncio.ensure_future(n.check_copy(job["root"]))
         self.release(job)
 
     async def job_ports(self, job, listen):
@@ -1453,6 +1470,12 @@ class Daemon:
                     if port not in self.ports:
                         relay = Relay(n, port, "docker")
                         st = await relay.open()
+                        if not n.connected:
+                            relay.close()   # the connection went while it opened / 여는 사이 연결이 끊겼다
+                            break
+                        if port in self.ports:
+                            relay.close()   # another took the port meanwhile / 그 사이 다른 것이 포트를 잡았다
+                            continue
                         if st == "ok":
                             self.ports[port] = (n.name, "docker", relay)
                             n.relays[port] = relay

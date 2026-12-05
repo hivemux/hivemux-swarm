@@ -19,7 +19,7 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
                                   the scheduler (started on demand; install = launchd at login)
 Off for one command: HIVEMUX_SWARM=0.
 """
-import fcntl, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import fcntl, json, os, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
@@ -213,6 +213,11 @@ class Filter:
     def pump(self):
         buf = b""
         while True:
+            if self.held:
+                # a held tail (maybe the start of a path) goes out if nothing follows soon
+                # 남겨 둔 끝은 (경로의 앞일 수도) 곧 뒤따르는 것이 없으면 내보낸다
+                if not select.select([self.src.fileno()], [], [], 0.2)[0]:
+                    self.out(b"", final=True)
             try:
                 chunk = os.read(self.src.fileno(), 65536)
             except OSError:

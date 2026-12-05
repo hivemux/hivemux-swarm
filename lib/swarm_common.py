@@ -371,7 +371,7 @@ def keep_own_flags(env, base):
     """parallel_env on top of the user's own GOFLAGS / MAKEFLAGS: theirs stay, and a -p / -j they set wins.
     사용자 자신의 GOFLAGS / MAKEFLAGS 위에 얹는다: 그들의 값은 남고, 그들이 정한 -p / -j 가 이긴다."""
     env = dict(env)
-    for k, mine in (("GOFLAGS", r"(^|\s)-p[= ]"), ("MAKEFLAGS", r"(^|\s)-?j")):
+    for k, mine in (("GOFLAGS", r"(^|\s)-p[= ]"), ("MAKEFLAGS", r"(^|\s)-[A-Za-z]*j|--jobs|^[A-Za-z]*j[0-9]*(\s|$)")):
         own = (base.get(k) or "").strip()
         if own and k in env:
             env[k] = own if re.search(mine, own) else own + " " + env[k]
@@ -572,7 +572,12 @@ def rsync_remote(host, path):
             v = ""
         m = re.search(r"rsync\s+version\s+v?(\d+)\.(\d+)\.(\d+)", v)
         _rsync_protects = bool(m) and tuple(int(x) for x in m.groups()) >= (3, 2, 4)
-    return "%s:%s" % (host, path if _rsync_protects else shlex.quote(path))
+    if _rsync_protects:
+        return "%s:%s" % (host, path)
+    if path.startswith("~/"):
+        # the worker's shell must still expand ~ / 일꾼 셸이 ~ 는 풀어야 한다
+        return "%s:~/%s" % (host, shlex.quote(path[2:]))
+    return "%s:%s" % (host, shlex.quote(path))
 
 
 def ssh_on(w, ctl):
@@ -667,7 +672,7 @@ def project_rules(cwd, kind):
     그 프로젝트 하나의 규칙만, Claude Code 처럼. 위의 모든 폴더가 아니라."""
     out = []
     d = claude_project_dir(cwd)
-    if not d or d == os.path.realpath(os.path.expanduser("~")):
+    if not d:
         return out
     for name in ("settings.json", "settings.local.json"):
         s = read_json(os.path.join(d, ".claude", name), {}) or {}
@@ -693,26 +698,118 @@ def bash_rule_matches(rule, cmd):
     return cmd == pat
 
 
-# a lone &, a new line, $( ), ` `, <( ) or >( ) hide commands the split above cannot see
-# 홀로 쓴 &, 줄바꿈, $( ), ` `, <( ), >( ) 는 위의 나누기로 못 보는 명령을 숨긴다
-HIDDEN = re.compile(r"\$\(|`|[<>]\(|\n|\r|(?<![&>|<0-9])&(?![&>])")
+SAFE_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./=:,@%+~^*?[] \t")
+
+
+def plain_parts(cmd):
+    """The commands of a line when it is plainly simple, else None. Simple means: words of safe characters,
+    '...' quotes, "..." quotes without $ ` \, the separators && || ; |, and redirects (> >> < 2>&1 &> N>&-).
+    Anything else ($, `, ( ), { }, \, !, #, a lone &, a new line, ...) may hide commands: None.
+    A list, not a guess: what is not known to be safe is not simple.
+    줄이 분명히 단순하면 그 명령들, 아니면 None. 안전하다고 아는 것만 단순하다 (목록 방식, 추측 아님)."""
+    s = cmd.strip()
+    parts, start, i, n = [], 0, 0, len(s)
+
+    def cut(end):
+        p = s[start:end].strip()
+        if not p:
+            return False
+        parts.append(p)
+        return True
+
+    while i < n:
+        c = s[i]
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                return None
+            i = j + 1
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n and s[j] != '"':
+                if s[j] in "$`\\\n\r":
+                    return None
+                j += 1
+            if j >= n:
+                return None
+            i = j + 1
+            continue
+        if c in "&|;":
+            if c == "&" and s[i + 1:i + 2] == ">":          # &> &>> file
+                i += 3 if s[i + 2:i + 3] == ">" else 2
+                continue
+            if c == "&" and s[i + 1:i + 2] != "&":
+                return None                                  # a lone & / 홀로 쓴 &
+            if c == "|" and s[i + 1:i + 2] == "&":
+                return None
+            if not cut(i):
+                return None
+            i += 2 if s[i + 1:i + 2] == c and c != ";" else 1
+            start = i
+            continue
+        if c in "<>":
+            i += 1
+            if s[i:i + 1] == c:
+                i += 1
+            if s[i:i + 1] == "&":                            # 2>&1, >&2, 3>&-
+                j = i + 1
+                while j < n and s[j].isdigit():
+                    j += 1
+                if j == i + 1 and s[j:j + 1] == "-":
+                    j += 1
+                if j == i + 1:
+                    return None
+                i = j
+            elif s[i:i + 1] in ("(", "|"):
+                return None                                  # <( ) >( ) >| / 프로세스 치환
+            continue
+        if c not in SAFE_CHARS:
+            return None
+        i += 1
+    if not cut(n):
+        return None
+    return parts
 
 
 def hides_commands(cmd):
-    return HIDDEN.search(cmd.strip()) is not None
+    return plain_parts(cmd) is None
+
+
+def _bare(part):
+    """A command without what runs it (sudo, nice, env A=1, ...): for deny rules, as Claude Code would see it.
+    실행을 거드는 말 (sudo, nice, env A=1 ...) 을 뗀 명령: 거부 규칙용."""
+    w = _words(part)
+    while w and w[0] in WRAPPERS:
+        takes = WRAPPERS[w[0]]
+        w = w[1:]
+        while w and w[0].startswith("-") and w[0] != "--":
+            w = w[2:] if w[0] in takes and len(w) > 1 else w[1:]
+        if w[:1] == ["--"]:
+            w = w[1:]
+        while w and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0]):
+            w = w[1:]
+    return " ".join(w)
+
+
+# shells and wrappers that run another command given to them; a deny rule cannot see through these
+# (tools like npx or node run their own programs, which a deny rule would not catch in Claude Code either)
+# 받은 다른 명령을 돌리는 셸과 감싸는 말. 거부 규칙이 그 안을 볼 수 없다
+EXECUTORS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "exec", "xargs", "timeout", "gtimeout", "stdbuf",
+             "ionice", "nice", "nohup", "sudo", "doas", "env", "command", "builtin", "time", "watch", "su", "chroot",
+             "caffeinate", "source", ".", "trap", "parallel"}
 
 
 def allowed_by_rules(cmd, cwd):
-    """True when every command of the line is allowed by an allow rule and none hits a deny or ask rule.
-    줄의 모든 명령이 허용 규칙에 맞고 거부·확인 규칙에 걸리지 않으면 True."""
+    """True when the line is plainly simple, every command of it is allowed by an allow rule, and none hits a deny
+    or ask rule. 줄이 분명히 단순하고, 모든 명령이 허용 규칙에 맞고, 거부·확인 규칙에 걸리지 않으면 True."""
     allow = _rules("allow") + project_rules(cwd, "allow")
     stop = _rules("deny") + _rules("ask") + project_rules(cwd, "deny") + project_rules(cwd, "ask")
-    parts = _simple_parts(cmd)
-    if not parts or hides_commands(cmd):
+    parts = plain_parts(cmd)
+    if not parts:
         return False
-    for part in parts:
-        p = part.strip()
-        if any(bash_rule_matches(r, p) for r in stop):
+    for p in parts:
+        if any(bash_rule_matches(r, p) or bash_rule_matches(r, _bare(p)) for r in stop):
             return False
         if not any(bash_rule_matches(r, p) for r in allow):
             return False
@@ -720,12 +817,20 @@ def allowed_by_rules(cmd, cwd):
 
 
 def denied_by_rules(cmd, cwd):
-    """True when a deny rule hits a command of the line, or when the line hides commands we cannot check.
-    거부 규칙에 걸리거나, 따져 볼 수 없는 명령을 숨긴 줄이면 True (그러면 손대지 않는다)."""
+    """True when a deny rule hits a command of the line, or, with deny rules set, when the line is not plainly
+    simple (we cannot check it, so we leave it to Claude Code).
+    거부 규칙에 걸리면 True. 거부 규칙이 있는데 줄이 단순하지 않아도 True (따질 수 없으니 Claude Code 에 맡긴다)."""
     stop = _rules("deny") + project_rules(cwd, "deny")
-    if stop and hides_commands(cmd):
+    if not stop:
+        return False
+    parts = plain_parts(cmd)
+    if parts is None:
         return True
-    return any(bash_rule_matches(r, part.strip()) for part in _simple_parts(cmd) for r in stop)
+    for p in parts:
+        w = _words(p)
+        if w and os.path.basename(w[0]) in EXECUTORS:
+            return True   # it runs another command we cannot see whole / 다른 명령을 돌린다: 전부 볼 수 없다
+    return any(bash_rule_matches(r, p) or bash_rule_matches(r, _bare(p)) for p in parts for r in stop)
 
 
 def kind_of(cmd, project_settings=None):
@@ -745,48 +850,155 @@ def kind_of(cmd, project_settings=None):
     return "short"
 
 
-COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml",
-                 "compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml",
-                 "docker-compose.override.yml")
-_HOST_PATH = re.compile(r"""^["']?(\.{1,2}(/|:|["']?$)|/|~|\$)""")
-_COMPOSE_BIND = re.compile(r"""^\s*(-|source:)\s*["']?(\.{1,2}(/|:|["']?\s*$)|/|~|\$)""")
+# words that run the next one, and their options that take a value / 다음 말을 실행하는 말과 값을 받는 옵션
+WRAPPERS = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-U", "-D", "-r", "-t"}, "command": set(), "env": {"-u", "-C", "-S"},
+            "time": set(), "nice": {"-n"}, "nohup": set(), "exec": {"-a"}}
+ENGINE_PATHS = ("/var/run/docker.sock", "/run/docker.sock")   # every engine has these / 어느 엔진에나 있다
+# docker's global options: with a value / without / docker 전역 옵션: 값 있음 / 없음
+DOCKER_GLOBAL_VALUE = {"--config", "-c", "--context", "-H", "--host", "-l", "--log-level", "--tlscacert",
+                       "--tlscert", "--tlskey"}
+DOCKER_GLOBAL_FLAG = {"-D", "--debug", "--tls", "--tlsverify"}
+COMPOSE_VALUE = {"-f", "--file", "-p", "--project-name", "--env-file", "--profile", "--project-directory",
+                 "--ansi", "--progress", "--parallel"}
+COMPOSE_FLAG = {"--compatibility", "--dry-run", "--all-resources"}
+# subcommands that never mount a folder of this Mac / 이 Mac 의 폴더를 붙일 일이 없는 하위 명령
+DOCKER_NO_MOUNT = {"build", "buildx", "pull", "push", "images", "image", "ps", "logs", "tag", "login", "logout",
+                   "version", "info", "inspect", "stop", "kill", "rm", "rmi", "start", "restart", "exec", "cp",
+                   "network", "system", "builder", "manifest", "save", "load", "top", "stats", "wait",
+                   "port", "pause", "unpause", "events", "history", "search"}
+
+
+def _host_bind(src):
+    src = src.strip("\"'")
+    if src in ENGINE_PATHS:
+        return False
+    return src.startswith(("./", "../", "/", "~", "$")) or src in (".", "..")
+
+
+def _flag_binds(w):
+    """True when the words may mount a folder of this Mac: -v SRC:DST, --volume, --mount type=bind, -itv ...
+    단어들이 이 Mac 의 폴더를 붙일 수 있으면 True."""
+    for i, x in enumerate(w):
+        v = None
+        if (x in ("-v", "--volume", "--mount") or re.match(r"^-[A-Za-z]*v$", x)) and i + 1 < len(w):
+            v = w[i + 1]
+        elif x.startswith(("--volume=", "--mount=")):
+            v = x.split("=", 1)[1]
+        elif re.match(r"^-[A-Za-z]*v.", x) and not x.startswith("--"):
+            v = x[x.index("v") + 1:]
+            v = v[1:] if v.startswith("=") else v   # -v=SRC:DST
+        if v is None:
+            continue
+        if x.startswith("--mount"):   # type=bind,source=/a,target=/b / volume-opt can make a volume a bind
+            kv = dict(p.split("=", 1) for p in v.split(",") if "=" in p)
+            if "volume-opt" in v or (kv.get("type", "volume") == "bind" and
+                                     _host_bind(kv.get("source") or kv.get("src") or "/")):
+                return True
+        elif ":" not in v or _host_bind(v.split(":", 1)[0]):
+            return True    # -v /x (anonymous at a path) or SRC:DST with a path / 경로를 붙임
+    return False
+
+
+def _compose_binds(w, cwd):
+    """Ask compose itself (docker compose config, every profile): True when a service binds a folder of this Mac,
+    or a secret / config / volume comes from one. None when it cannot say.
+    compose 에게 직접 묻는다 (모든 프로필). 이 Mac 의 폴더를 붙이거나 거기서 secret·config·볼륨을 가져오면 True."""
+    head = ["docker", "compose"] if w[0] == "docker" else ["docker-compose"]
+    i = w.index("compose") + 1 if w[0] == "docker" else 1
+    while i < len(w) and w[i].startswith("-"):
+        x = w[i]
+        if x in COMPOSE_VALUE and i + 1 < len(w):
+            head += [x, w[i + 1]]
+            i += 2
+        elif x.split("=", 1)[0] in COMPOSE_VALUE or x in COMPOSE_FLAG:
+            head.append(x)
+            i += 1
+        else:
+            return None
+    try:
+        if "-" in head or "--file=-" in head:
+            return None   # the file comes on stdin: that is the job's / 파일이 표준 입력으로 온다: 그건 작업의 것
+        r = subprocess.run(head + ["--profile", "*", "config", "--format", "json"], cwd=cwd, capture_output=True,
+                           text=True, timeout=15, stdin=subprocess.DEVNULL, env=dict(os.environ, HIVEMUX_SWARM="0"))
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        data = None
+    if not isinstance(data, dict):
+        return None
+    for svc in (data.get("services") or {}).values():
+        for v in (svc or {}).get("volumes") or []:
+            if not isinstance(v, dict) or (v.get("type") == "bind" and _host_bind(v.get("source") or "/")):
+                return True
+    for key in ("secrets", "configs"):
+        for v in (data.get(key) or {}).values():
+            if isinstance(v, dict) and v.get("file"):
+                return True
+    for v in (data.get("volumes") or {}).values():
+        o = ((v or {}).get("driver_opts") or {}) if isinstance(v, dict) else {}
+        if "bind" in str(o.get("o", "")) or o.get("device"):
+            return True
+    return False
 
 
 def docker_binds_here(cmd, cwd):
-    """True when a Docker command mounts folders of this Mac (docker run -v ./x:/y, a compose file's ./src:/app):
-    the worker's engine would mount its own, empty or missing, folder at that path instead.
-    Docker 명령이 이 Mac 의 폴더를 붙이면 True. 일꾼 엔진은 그 경로의 자기 폴더 (비었거나 없음) 를 붙이게 된다."""
-    for part in _simple_parts(cmd):
-        try:
-            w = shlex.split(part)
-        except ValueError:
-            return True
-        if not w or w[0] not in ("docker", "docker-compose"):
+    """False only when we know the Docker command mounts no folder of this Mac; anything we cannot read for sure
+    (an unknown option, a wrapper, a variable, a subshell, compose not answering) is True, and the job stays on the
+    master, where it is right. The worker's engine would mount its own, empty or missing, folder instead.
+    Docker 명령이 이 Mac 의 폴더를 붙이지 않는다고 알 때만 False. 확실히 못 읽으면 True: 맞게 도는 마스터에 남는다."""
+    parts = plain_parts(cmd)
+    if parts is None:
+        return True
+    here = cwd
+    if any(_words(p)[:1] == ["cd"] for p in parts) and "|" in cmd:
+        return True   # cd | ..., cd || ...: compose may not run where cd went / cd 가 간 곳에서 돈다고 할 수 없다
+    for part in parts:
+        w = _words(part)
+        if not w:
             continue
-        if "compose" in w[:2] or w[0] == "docker-compose":
-            files = [w[i + 1] for i, x in enumerate(w[:-1]) if x in ("-f", "--file")]
-            files += [x.split("=", 1)[1] for x in w if x.startswith("--file=")]
-            files = files or [f for f in COMPOSE_FILES if os.path.exists(os.path.join(cwd, f))]
-            for f in files:
-                try:
-                    with open(os.path.join(cwd, os.path.expanduser(f)), errors="replace") as fh:
-                        if any(_COMPOSE_BIND.match(line) and ":" in line for line in fh):
-                            return True
-                except OSError:
-                    pass
-            continue
-        for i, x in enumerate(w):
-            v = None
-            if x in ("-v", "--volume", "--mount") and i + 1 < len(w):
-                v = w[i + 1]
-            elif x.startswith(("--volume=", "--mount=")):
-                v = x.split("=", 1)[1]
-            elif x.startswith("-v") and len(x) > 2:
-                v = x[2:]
-            if v is None:
-                continue
-            if "type=bind" in v or (("=" not in v) and ":" in v and _HOST_PATH.match(v)):
+        if w[0] in ("cd", "pushd", "popd"):
+            if w[0] != "cd" or len(w) != 2:
                 return True
+            here = os.path.join(here, os.path.expanduser(w[1]))   # cd sub && docker compose up
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", part.split()[0]) or w[0] in WRAPPERS:
+            if "docker" in part:
+                return True   # env / sudo before docker: compose may read other files / 앞에 붙은 것이 있으면 모른다
+            continue
+        if "docker" in w[0] and w[0] not in ("docker", "docker-compose"):
+            return True       # ./bin/docker-compose, a script: not ours to run or read / 스크립트는 모른다
+        if w[0] == "docker-compose":
+            if _flag_binds(w) or _compose_binds(w, here) is not False:
+                return True
+            continue
+        if w[0] != "docker":
+            if "docker" in part:
+                return True   # timeout 600 docker run ..., bash -c "docker ...": not read for sure / 확실히 못 읽는다
+            continue
+        k = 1
+        while k < len(w) and w[k].startswith("-"):
+            x = w[k]
+            if x in DOCKER_GLOBAL_VALUE:
+                k += 2
+            elif x.split("=", 1)[0] in DOCKER_GLOBAL_VALUE or x in DOCKER_GLOBAL_FLAG:
+                k += 1
+            else:
+                return True   # an option we do not know / 모르는 옵션
+        sub = w[k] if k < len(w) else ""
+        if sub in DOCKER_NO_MOUNT:
+            continue
+        if sub == "compose":
+            if _flag_binds(w) or _compose_binds(w[:1] + w[k:], here) is not False:
+                return True
+            continue
+        if sub == "volume":
+            if any(x in ("-o", "--opt") or x.startswith(("-o", "--opt=")) for x in w[k + 1:]):
+                return True   # driver options can point a volume at a folder (o=bind) / 볼륨이 폴더를 가리킬 수 있다
+            continue
+        if sub in ("run", "create", "container"):
+            if _flag_binds(w[k:]):
+                return True
+            continue
+        return True           # a subcommand we do not know / 모르는 하위 명령
     return False
 
 

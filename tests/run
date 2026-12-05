@@ -95,7 +95,16 @@ rm -rf node_modules/scratch
 check "killed by a signal: exit 137" "[ $rc = 137 ]"
 out=$("$S" run --on pc2 -c 'docker run -v ./src:/app alpine true' 2>&1); rc=$?
 check "docker with a folder of this Mac mounted is not sent" "[ $rc = 2 ] && echo \"\$out\" | grep -q 'mounts folders'"
+if docker compose version >/dev/null 2>&1; then
+  mkdir -p cmp && printf 'services:\n  app:\n    image: alpine\n    volumes:\n    - ../src:/app\n' > cmp/compose.yaml
+  out=$("$S" run --on pc2 -c 'cd cmp && docker compose up' 2>&1); rc=$?
+  check "compose binding a folder here (asked of compose) is not sent" "[ $rc = 2 ]"
+  printf 'services:\n  app:\n    image: alpine\n    volumes:\n    - /var/run/docker.sock:/var/run/docker.sock\n' > cmp/compose.yaml
+  check "  ...the engine's own socket does not count" "! python3 -I -c 'import sys; sys.path.insert(0, \"$HERE/../lib\"); import swarm_common as C; sys.exit(0 if C.docker_binds_here(\"docker compose up\", \"cmp\") else 1)'"
+  rm -rf cmp
+fi
 "$S" run --on nosuch -c 'npm test' >/dev/null 2>&1 & bg=$!; sleep 3; kill $bg 2>/dev/null; wait $bg 2>/dev/null; sleep 2
+check "the scheduler hit no errors serving clients" "! grep -q 'serve: Traceback' $T/home/data/swarmd.log"
 check "a client that leaves takes its request out of the line" "grep -q 'client left the line' $T/home/data/swarmd.log"
 out=$("$S" run -c 'npm test' 2>&1); rc=$?
 check "  ...and the project's next job runs" "[ $rc = 0 ]"
@@ -151,6 +160,10 @@ out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd
 check "hook rewrites a test, allow when the rule allowed it" "echo \"\$out\" | grep -q 'run -c' && echo \"\$out\" | grep -q '\"allow\"'"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test & rm -rf x\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
 check "hook: a hidden second command gets no allow" "! echo \"\$out\" | grep -q '\"allow\"'"
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test; (rm -rf x)\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
+check "hook: a subshell gets no allow" "! echo \"\$out\" | grep -q '\"allow\"'"
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- --grep 'a&b' 2>&1\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
+check "hook: quotes and a redirect are still allowed" "echo \"\$out\" | grep -q '\"allow\"'"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm tester\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
 check "hook: npm test:* does not allow npm tester" "! echo \"\$out\" | grep -q '\"allow\"'"
 mkdir -p "$T/.claude"; echo '{"permissions":{"allow":["Bash(npm run build)"]}}' > "$T/.claude/settings.local.json"
