@@ -292,6 +292,15 @@ class Worker(Node):
         self.conns = []
         self.forwards = set()
         self.docker_sock = None
+        self.docker_ok = None    # ask again after reconnecting: Docker may be there now / 다시 이으면 다시 묻는다
+        # relays end with the connection, and Docker's ports leave the ledger so they open again next time
+        # 중계는 연결과 함께 끝나고, Docker 포트는 장부에서 빠져 다음에 다시 열린다
+        for r in list(self.relays.values()):
+            r.close()
+        self.relays = {}
+        for port, ent in list(self.d.ports.items()):
+            if ent[0] == self.name and ent[1] in ("docker", "docker-blocked"):
+                self.d.ports.pop(port, None)
 
     def per_conn(self):
         return min(self.d.cfg["limits"]["sessions_per_conn"], self.limit or 99)
@@ -324,7 +333,7 @@ class Worker(Node):
         if not self.conns or not self.conns[0].alive():
             return 255, {}, "not connected"
         rc, out, err = await run(self.ssh(conn) + ["HIVEMUX_SWARM_LANG=" + swarm_i18n.code(), "python3", C.agent_remote(self.w)]
-                                 + [str(a) for a in args],
+                                 + [shlex.quote(str(a)) for a in args],   # ssh hands these to a shell there
                                  stdin=stdin, timeout=timeout)
         data = {}
         for line in reversed(out.decode(errors="replace").splitlines()):
@@ -353,6 +362,8 @@ class Worker(Node):
         if rc == 0 and data:
             self.tools = data
             self.home = data.get("_home", self.home)
+            if self.docker_ok is False and (data.get("_docker") or data.get("_orb")):
+                self.docker_ok = None    # Docker came (installed): try it again / Docker 가 생겼다: 다시 해 본다
             self.save()
         return rc == 0
 
@@ -419,9 +430,6 @@ class Worker(Node):
             self.m = {}
             if watch and watch.returncode is None:
                 watch.kill()
-            for r in list(self.relays.values()):
-                r.close()
-            self.relays = {}
             self.close_conns()
             self.d.kick()
             try:
@@ -719,8 +727,9 @@ class Worker(Node):
         rsh = " ".join(C.ssh_on(self.w, self.conns[0].path))
         base = ["rsync", "-a", "--delete" if files is None else "-a", "-e", rsh]
         if files is None:
-            argv = base + ["--exclude=" + x for x in C.NEVER_SEND] + ["--exclude=.hivemux-swarm-copy",
-                                                                      root + "/", "%s:%s/" % (self.w["host"], dest)]
+            skip = list(C.NEVER_SEND) + ["/" + x for x in C.NEVER_SEND_PATHS] + ([] if send_env else [".env*"])
+            argv = base + ["--exclude=" + x for x in skip] + ["--exclude=.hivemux-swarm-copy",
+                                                                      root + "/", C.rsync_remote(self.w["host"], dest + "/")]
             rc, _x, err = await run(argv, timeout=900)
         else:
             fp = await asyncio.get_event_loop().run_in_executor(None, C.files_print, root, files)
@@ -733,7 +742,7 @@ class Worker(Node):
                 f.write("\0".join(files).encode("utf-8", "surrogateescape"))
                 lst = f.name
             try:
-                argv = base + ["-0", "--files-from=" + lst, root + "/", "%s:%s/" % (self.w["host"], dest)]
+                argv = base + ["-0", "--files-from=" + lst, root + "/", C.rsync_remote(self.w["host"], dest + "/")]
                 rc, _x, err = await run(argv, timeout=900)
                 if rc != 0 and b"No such file" in err:
                     # a file went away between the list and the copy (a build, an editor): list again, once
@@ -1065,6 +1074,10 @@ class Daemon:
                     # no project, so no copy there to run in / 프로젝트가 없으니 거기엔 돌 사본도 없다
                     why[n.name] = _("not in a project swarm sends out")
                     continue
+                if req["kind"] == "docker" and req.get("binds"):
+                    # its mounts name folders of the master / 마운트가 마스터의 폴더를 가리킨다
+                    why[n.name] = _("mounts folders of the master")
+                    continue
                 if req["kind"] == "docker":
                     if n.docker_ok is False and not req.get("on"):
                         why[n.name] = _("no Docker engine")
@@ -1151,7 +1164,10 @@ class Daemon:
                     node = self.master
                     why["note"] = _("waited %.0fs: running on the master anyway", waited)
             if node is None:
-                seen.add(proj)
+                if not p.req.get("on"):
+                    # a request kept for one computer does not hold back the rest of its project
+                    # 한 컴퓨터만 기다리는 요청은 프로젝트의 나머지를 막지 않는다
+                    seen.add(proj)
                 p.why = why
                 continue
             seen.add(proj)
@@ -1169,6 +1185,12 @@ class Daemon:
             res = Res(jid, est["cpu"], est["mem"], est["disk"])
             res.give = self.give_cores(node, est)
             node.reserved[jid] = res
+            if not node.master:
+                # count the ssh session now, so the next choice sees this one taken / 세션도 지금 센다
+                c = node.slot()
+                if c:
+                    c.sessions += 1
+                    res.conn = c
             placed_any = True
         return placed_any
 
@@ -1194,7 +1216,7 @@ class Daemon:
                     await self.master_tools()
                     await send(w, {"op": "reloaded", "workers": list(self.workers)})
                 elif op == "place":
-                    job = await self.place(msg, w)
+                    job = await self.place(msg, w, r)
                 elif op == "ports" and job:
                     res = await self.job_ports(job, msg.get("listen", []))
                     await send(w, {"op": "ports", "result": res})
@@ -1225,7 +1247,10 @@ class Daemon:
             except Exception:
                 pass
 
-    async def place(self, msg, w):
+    async def place(self, msg, w, r=None):
+        """Queue a request, wait for its turn, get the computer ready, tell the client: the job, or None.
+        A client that leaves while waiting takes its request out of the line.
+        요청을 줄 세우고, 차례가 오면 컴퓨터를 준비해 알린다. 기다리다 떠난 클라이언트의 요청은 줄에서 뺀다."""
         root = msg.get("root")
         settings = msg.get("settings", {}) or {}
         key = C.cmd_key(msg["cmd"])
@@ -1235,25 +1260,48 @@ class Daemon:
         self.queue.append(p)
         self.kick()
         last_pos = None
-        while not p.fut.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(p.fut), 1.0)
-            except asyncio.TimeoutError:
+        # the client sends nothing while it waits: a read that ends means it left / 기다리는 동안 클라이언트는 보내지 않는다
+        gone = asyncio.ensure_future(r.read(1)) if r else None
+        try:
+            while not p.fut.done():
+                await asyncio.wait([p.fut] + ([gone] if gone else []), timeout=1.0,
+                                   return_when=asyncio.FIRST_COMPLETED)
+                if p.fut.done():
+                    break
+                if gone and gone.done():
+                    log("client left the line:", msg.get("id"), msg["cmd"][:60])
+                    return None
                 pos = sum(1 for q in self.queue if q.t <= p.t)
                 if pos != last_pos and time.time() - p.t >= 1.0:
                     await send(w, {"op": "queued", "pos": pos, "why": getattr(p, "why", {})})
                     last_pos = pos
                 self.kick()
+        finally:
+            if gone and not gone.done():
+                gone.cancel()
+            if not p.fut.done():
+                p.fut.cancel()
+            if p in self.queue:
+                self.queue.remove(p)
         node, why = p.fut.result()
         jid = msg["id"]
+        job = {"id": jid, "node": node.name, "root": root, "project": msg.get("project", ""), "key": key,
+               "kind": msg["kind"], "t": time.time(), "ports": set(), "cmd": msg["cmd"][:200], "waited": time.time() - p.t}
+        try:
+            return await self._ready(node, why, msg, w, r, job, root, settings, est)
+        except BaseException:
+            # whatever went wrong, the reservation goes back / 무엇이 잘못되든 잡아 둔 것은 돌려놓는다
+            self.release(job)
+            raise
+
+    async def _ready(self, node, why, msg, w, r, job, root, settings, est):
+        jid = job["id"]
         res = node.reserved[jid]
         cores = getattr(res, "give", res.cpu)
-        job = {"id": jid, "node": node.name, "root": root, "project": msg.get("project", ""), "key": key,
-               "kind": msg["kind"], "t": time.time(), "ports": set(), "cmd": msg["cmd"][:200]}
         self.jobs[jid] = job
         if root:
             node.last_project[root] = time.time()
-        log("place", jid, "->", node.name, "cores %.1f" % cores, "waited %.1fs" % (time.time() - p.t), msg["cmd"][:60])
+        log("place", jid, "->", node.name, "cores %.1f" % cores, "waited %.1fs" % job["waited"], msg["cmd"][:60])
         reply = {"op": "placed", "id": jid, "node": node.name, "master": node.master, "cores": round(cores, 1),
                  "env": C.parallel_env(msg["cmd"], cores), "why": why, "est": est}
         if msg["kind"] == "docker" and root:
@@ -1281,19 +1329,33 @@ class Daemon:
                 node.docker_windows = [w_ for w_ in node.docker_windows if not w_[1] or time.time() - w_[1] < 3600]
                 node.docker_windows.append(job["window"])
                 asyncio.ensure_future(self.docker_ports(node))
+            # the session was counted when the job was reserved; the connection may have changed since
+            # 세션은 잡아 둘 때 셌다. 그 사이 연결이 바뀌었을 수 있다
+            conn = res.conn if res.conn in node.conns and res.conn.alive() else None
+            if conn is None:
+                if res.conn:
+                    res.conn.sessions = max(0, res.conn.sessions - 1)
+                    res.conn = None
+                conn = node.slot() or next((c for c in node.conns if c.alive()), None)
+                if conn is None:
+                    raise ConnectionError(_("not connected"))
+                conn.sessions += 1
+                res.conn = conn
         except Exception as e:
             log(node.name, "could not take", jid, ":", e)
             self.release(job)
             if root and "sync" in str(e):
                 node.ready[root] = "failed: %s" % str(e)[:200]
                 node.ready_t[root] = time.time()
+            if msg.get("on"):
+                # asked for this computer only: say so instead of waiting for it forever
+                # 이 컴퓨터만 시켰다: 끝없이 기다리는 대신 알린다
+                await send(w, {"op": "failed", "text": _("%s could not take the job: %s", node.name, str(e)[:200])})
+                return None
             msg["exclude"] = list(msg.get("exclude", [])) + [node.name]
             msg["id"] = jid + "r"
             await send(w, {"op": "note", "text": _("%s: %s; choosing again", node.name, str(e)[:200])})
-            return await self.place(msg, w)
-        conn = node.slot() or node.conns[0]
-        conn.sessions += 1
-        res.conn = conn
+            return await self.place(msg, w, r)
         env = reply["env"]
         for t in msg.get("tools", []):
             env.update(C.mise_env(self.specs.get(t)))
@@ -1312,7 +1374,7 @@ class Daemon:
         if job.get("window"):
             job["window"][1] = time.time()
         self.jobs.pop(jid, None)
-        for n in self.nodes():
+        for n in [self.master] + list(self.workers.values()):   # the master too, even when not in use
             r = n.reserved.pop(jid, None)
             if r and r.conn:
                 r.conn.sessions = max(0, r.conn.sessions - 1)
@@ -1328,6 +1390,11 @@ class Daemon:
                 self.hist.add(job["project"], job["key"], job["node"], msg)
         except Exception as e:
             log("history:", e)
+        if msg.get("nodir") and job["root"]:
+            # the copy may be gone: make it again before the next job / 사본이 없어졌을 수 있다: 다음 작업 전에 다시
+            n = self.workers.get(job["node"])
+            if n and n.ready.get(job["root"]) == "ready":
+                n.ready[job["root"]] = None
         self.release(job)
 
     async def job_ports(self, job, listen):

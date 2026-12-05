@@ -161,7 +161,8 @@ def on_signal(sig, _frame):
 
 def wait_child(p, on_stop=None):
     try:
-        return p.wait()
+        rc = p.wait()
+        return 128 - rc if rc < 0 else rc   # killed by a signal: 128+N, as a shell says / 신호로 죽으면 셸처럼 128+N
     except Stopped:
         try:
             p.send_signal(STOP["sig"] or signal.SIGTERM)
@@ -185,13 +186,23 @@ class Filter:
         self.src, self.dst, self.marks = src, dst, marks
         self.map = [(a.encode(), b.encode()) for a, b in mapping] if mapping else None
         self.on_mark = None
+        self.held = b""
         self.t = threading.Thread(target=self.pump, daemon=True)
         self.t.start()
 
-    def out(self, data):
+    def out(self, data, final=False):
         if self.map:
+            data = self.held + data
+            self.held = b""
             for a, b in self.map:
                 data = data.replace(a, b)
+            if not final:
+                # a worker path may be cut between two reads: keep back an end that could start one
+                # 일꾼 경로가 두 번의 읽기 사이에 잘렸을 수 있다: 경로의 앞부분일 수 있는 끝은 남겨 둔다
+                for k in range(min(len(data), max(len(a) for a, _b in self.map) - 1), 0, -1):
+                    if any(a.startswith(data[-k:]) for a, _b in self.map):
+                        data, self.held = data[:-k], data[-k:]
+                        break
         try:
             self.dst.write(data)
             self.dst.flush()
@@ -233,8 +244,7 @@ class Filter:
                         self.on_mark(line[len(MARK):].decode(errors="replace").strip())
                 else:
                     self.out(line + b"\n")
-        if buf:
-            self.out(buf)
+        self.out(buf, final=True)
 
 
 def parse_mark(text):
@@ -297,6 +307,8 @@ def run_remote(link, placed, cmd, kind):
     rc = wait_child(p)
     out.t.join(5)
     err.t.join(5)
+    if result.get("nodir") == "1":
+        return "nodir", int(result.get("exit", 127)), None
     if "exit" in result:
         code = int(result["exit"])
         if blocked:
@@ -325,7 +337,7 @@ def fetch_results(placed, root):
             tmp = tempfile.mkdtemp(prefix=".swarm-", dir=os.path.dirname(dest) or root)
             ssh = placed["ssh"]
             rsh = " ".join(shlex.quote(x) for x in ssh[:-1])
-            src = "%s:%s/%s/" % (ssh[-1], placed["remote_root"], rel)
+            src = C.rsync_remote(ssh[-1], "%s/%s/" % (placed["remote_root"], rel))
             r = subprocess.run(["rsync", "-a", "-e", rsh, src, tmp + "/"], capture_output=True, text=True)
             if r.returncode != 0:
                 shutil.rmtree(tmp, ignore_errors=True)
@@ -376,12 +388,17 @@ def cmd_run(argv):
         print(_("swarm: this folder is not in a project swarm sends out, so %s has no copy of it; "
                 "run `hivemux swarm on` in the project first", on), file=sys.stderr)
         return 2
+    binds = kind == "docker" and C.docker_binds_here(cmd, cwd)
+    if on and binds and on != "master":
+        print(_("swarm: this Docker command mounts folders of this Mac, which %s does not have at those paths; "
+                "run it without --on", on), file=sys.stderr)
+        return 2
     link = connect()
     if not link:
         return run_local(cmd, why=_("the scheduler did not answer; running here"))
     req = {"op": "place", "id": "j%x%04x" % (int(time.time() * 1000), os.getpid() & 0xFFFF), "cwd": cwd,
            "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd) if kind != "docker" else [],
-           "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": []}
+           "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": [], "binds": bool(binds)}
     tries = 0
     while True:
         try:
@@ -401,6 +418,10 @@ def cmd_run(argv):
                                "; " + reasons if reasons else ""))
                 elif r.get("op") == "note":
                     note(r.get("text", ""))
+                elif r.get("op") == "failed":
+                    print("swarm: " + r.get("text", ""), file=sys.stderr)
+                    link.close()
+                    return 1
                 elif r.get("op") == "placed":
                     placed = r
                     break
@@ -421,7 +442,8 @@ def cmd_run(argv):
         t0 = time.time()
         if placed["master"]:
             env = dict(placed.get("env") or {})
-            p = subprocess.Popen([login_shell(), "-c", cmd], env=dict(os.environ, HIVEMUX_SWARM="0", **env))
+            p = subprocess.Popen([login_shell(), "-c", cmd], env=dict(os.environ, HIVEMUX_SWARM="0",
+                                                                     **C.keep_own_flags(env, os.environ)))
             rc = wait_child(p)
             ru = __import__("resource").getrusage(__import__("resource").RUSAGE_CHILDREN)
             secs = max(time.time() - t0, 0.01)
@@ -441,6 +463,14 @@ def cmd_run(argv):
             link.close()
             return rc
         state, code, stats = run_remote(link, placed, cmd, kind)
+        if state == "nodir":
+            # the worker has no such folder (not in its copy, e.g. a folder git does not track): run it here
+            # 일꾼에 그 폴더가 없다 (git 이 모르는 폴더 등): 여기서 돌린다
+            send_quiet(link, {"op": "done", "exit": code, "record": False, "nodir": True})
+            link.close()
+            if on:
+                return code
+            return run_local(cmd, why=_("%s has no copy of this folder; running here", placed["node"]))
         if state == "exit":
             if root and placed.get("results") and not STOP["sig"]:
                 fetch_results(placed, root)

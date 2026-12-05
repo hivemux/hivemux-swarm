@@ -367,6 +367,17 @@ def parallel_env(cmd, cores):
     return env
 
 
+def keep_own_flags(env, base):
+    """parallel_env on top of the user's own GOFLAGS / MAKEFLAGS: theirs stay, and a -p / -j they set wins.
+    사용자 자신의 GOFLAGS / MAKEFLAGS 위에 얹는다: 그들의 값은 남고, 그들이 정한 -p / -j 가 이긴다."""
+    env = dict(env)
+    for k, mine in (("GOFLAGS", r"(^|\s)-p[= ]"), ("MAKEFLAGS", r"(^|\s)-?j")):
+        own = (base.get(k) or "").strip()
+        if own and k in env:
+            env[k] = own if re.search(mine, own) else own + " " + env[k]
+    return env
+
+
 # dependency installs, by lock file: (lock file, folder it fills, command) / 잠금 파일로 본 의존성 설치
 DEPS = [
     ("pnpm-lock.yaml", "node_modules", "pnpm install --frozen-lockfile"),
@@ -547,6 +558,23 @@ def local_ips():
     return [ip for ip in ips if not ip.startswith("127.")]
 
 
+_rsync_protects = None
+
+
+def rsync_remote(host, path):
+    """host:path for rsync. openrsync and rsync before 3.2.4 hand the path to the worker's shell, so quote it there;
+    3.2.4 and later protect it themselves. 그 전 rsync 는 경로를 일꾼 셸에 넘기므로 따옴표로, 3.2.4 부터는 그대로."""
+    global _rsync_protects
+    if _rsync_protects is None:
+        try:
+            v = subprocess.run(["rsync", "--version"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            v = ""
+        m = re.search(r"rsync\s+version\s+v?(\d+)\.(\d+)\.(\d+)", v)
+        _rsync_protects = bool(m) and tuple(int(x) for x in m.groups()) >= (3, 2, 4)
+    return "%s:%s" % (host, path if _rsync_protects else shlex.quote(path))
+
+
 def ssh_on(w, ctl):
     """ssh through an existing pooled connection, never opening one of its own (ControlMaster=no): a full or
     gone connection fails here instead of quietly opening a new one.
@@ -618,17 +646,32 @@ def _rules(kind):
     return out
 
 
-def project_rules(cwd, kind):
-    out = []
+def claude_project_dir(cwd):
+    """The folder Claude Code takes project rules from: $CLAUDE_PROJECT_DIR (set for hooks), else the git root of cwd.
+    Claude Code 가 프로젝트 규칙을 읽는 폴더: $CLAUDE_PROJECT_DIR (훅에 주어짐), 없으면 cwd 의 git 루트."""
+    d = os.environ.get("CLAUDE_PROJECT_DIR")
+    if d:
+        return os.path.realpath(d)
     d = os.path.realpath(cwd)
     while True:
-        for name in ("settings.json", "settings.local.json"):
-            s = read_json(os.path.join(d, ".claude", name), {}) or {}
-            out += [r for r in (s.get("permissions", {}) or {}).get(kind, []) if isinstance(r, str)]
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
         parent = os.path.dirname(d)
         if parent == d:
-            break
+            return None
         d = parent
+
+
+def project_rules(cwd, kind):
+    """Rules of that one project only, as Claude Code reads them; not of every folder above.
+    그 프로젝트 하나의 규칙만, Claude Code 처럼. 위의 모든 폴더가 아니라."""
+    out = []
+    d = claude_project_dir(cwd)
+    if not d or d == os.path.realpath(os.path.expanduser("~")):
+        return out
+    for name in ("settings.json", "settings.local.json"):
+        s = read_json(os.path.join(d, ".claude", name), {}) or {}
+        out += [r for r in (s.get("permissions", {}) or {}).get(kind, []) if isinstance(r, str)]
     return out
 
 
@@ -643,11 +686,20 @@ def bash_rule_matches(rule, cmd):
     pat = m.group(1).strip()
     if pat.endswith(":*"):
         pre = pat[:-2]
-        return cmd == pre or cmd.startswith(pre + " ") or cmd.startswith(pre)
+        return cmd == pre or cmd.startswith(pre + " ")
     if "*" in pat:
         rx = "^" + ".*".join(re.escape(x) for x in pat.split("*")) + "$"
         return re.match(rx, cmd, re.S) is not None
     return cmd == pat
+
+
+# a lone &, a new line, $( ), ` `, <( ) or >( ) hide commands the split above cannot see
+# 홀로 쓴 &, 줄바꿈, $( ), ` `, <( ), >( ) 는 위의 나누기로 못 보는 명령을 숨긴다
+HIDDEN = re.compile(r"\$\(|`|[<>]\(|\n|\r|(?<![&>|<0-9])&(?![&>])")
+
+
+def hides_commands(cmd):
+    return HIDDEN.search(cmd.strip()) is not None
 
 
 def allowed_by_rules(cmd, cwd):
@@ -656,7 +708,7 @@ def allowed_by_rules(cmd, cwd):
     allow = _rules("allow") + project_rules(cwd, "allow")
     stop = _rules("deny") + _rules("ask") + project_rules(cwd, "deny") + project_rules(cwd, "ask")
     parts = _simple_parts(cmd)
-    if not parts:
+    if not parts or hides_commands(cmd):
         return False
     for part in parts:
         p = part.strip()
@@ -668,7 +720,11 @@ def allowed_by_rules(cmd, cwd):
 
 
 def denied_by_rules(cmd, cwd):
+    """True when a deny rule hits a command of the line, or when the line hides commands we cannot check.
+    거부 규칙에 걸리거나, 따져 볼 수 없는 명령을 숨긴 줄이면 True (그러면 손대지 않는다)."""
     stop = _rules("deny") + project_rules(cwd, "deny")
+    if stop and hides_commands(cmd):
+        return True
     return any(bash_rule_matches(r, part.strip()) for part in _simple_parts(cmd) for r in stop)
 
 
@@ -687,6 +743,51 @@ def kind_of(cmd, project_settings=None):
     if re.search(r"(^|\s)&\s*$", cmd.strip()) or cmd.strip().startswith("nohup "):
         return "long"
     return "short"
+
+
+COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml",
+                 "compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml",
+                 "docker-compose.override.yml")
+_HOST_PATH = re.compile(r"""^["']?(\.{1,2}(/|:|["']?$)|/|~|\$)""")
+_COMPOSE_BIND = re.compile(r"""^\s*(-|source:)\s*["']?(\.{1,2}(/|:|["']?\s*$)|/|~|\$)""")
+
+
+def docker_binds_here(cmd, cwd):
+    """True when a Docker command mounts folders of this Mac (docker run -v ./x:/y, a compose file's ./src:/app):
+    the worker's engine would mount its own, empty or missing, folder at that path instead.
+    Docker 명령이 이 Mac 의 폴더를 붙이면 True. 일꾼 엔진은 그 경로의 자기 폴더 (비었거나 없음) 를 붙이게 된다."""
+    for part in _simple_parts(cmd):
+        try:
+            w = shlex.split(part)
+        except ValueError:
+            return True
+        if not w or w[0] not in ("docker", "docker-compose"):
+            continue
+        if "compose" in w[:2] or w[0] == "docker-compose":
+            files = [w[i + 1] for i, x in enumerate(w[:-1]) if x in ("-f", "--file")]
+            files += [x.split("=", 1)[1] for x in w if x.startswith("--file=")]
+            files = files or [f for f in COMPOSE_FILES if os.path.exists(os.path.join(cwd, f))]
+            for f in files:
+                try:
+                    with open(os.path.join(cwd, os.path.expanduser(f)), errors="replace") as fh:
+                        if any(_COMPOSE_BIND.match(line) and ":" in line for line in fh):
+                            return True
+                except OSError:
+                    pass
+            continue
+        for i, x in enumerate(w):
+            v = None
+            if x in ("-v", "--volume", "--mount") and i + 1 < len(w):
+                v = w[i + 1]
+            elif x.startswith(("--volume=", "--mount=")):
+                v = x.split("=", 1)[1]
+            elif x.startswith("-v") and len(x) > 2:
+                v = x[2:]
+            if v is None:
+                continue
+            if "type=bind" in v or (("=" not in v) and ":" in v and _HOST_PATH.match(v)):
+                return True
+    return False
 
 
 def cmd_key(cmd):

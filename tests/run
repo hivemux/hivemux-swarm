@@ -88,6 +88,24 @@ mkdir -p .hivemux/work && echo x > .hivemux/work/profile.txt
 "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1
 check "hivemux's own work folder is not sent" "[ ! -e $T/pc2$(pwd -P)/.hivemux/work/profile.txt ]"
 rm -rf .hivemux
+mkdir -p node_modules/scratch; out=$(cd node_modules/scratch && "$S" run --on pc2 -c 'echo hi' 2>&1); rc=$?
+check "a folder the copy lacks: says so, exit 127" "[ $rc = 127 ] && echo \"\$out\" | grep -q 'no folder'"
+rm -rf node_modules/scratch
+"$S" run -c 'kill -9 $$' >/dev/null 2>&1; rc=$?
+check "killed by a signal: exit 137" "[ $rc = 137 ]"
+out=$("$S" run --on pc2 -c 'docker run -v ./src:/app alpine true' 2>&1); rc=$?
+check "docker with a folder of this Mac mounted is not sent" "[ $rc = 2 ] && echo \"\$out\" | grep -q 'mounts folders'"
+"$S" run --on nosuch -c 'npm test' >/dev/null 2>&1 & bg=$!; sleep 3; kill $bg 2>/dev/null; wait $bg 2>/dev/null; sleep 2
+check "a client that leaves takes its request out of the line" "grep -q 'client left the line' $T/home/data/swarmd.log"
+out=$("$S" run -c 'npm test' 2>&1); rc=$?
+check "  ...and the project's next job runs" "[ $rc = 0 ]"
+
+echo "== a project path with a space"
+SP="$T/my proj"; mkdir -p "$SP" && cd "$SP" && git init -q && echo 'echo spaced-ok' > run.sh && touch .hivemux-swarm.toml
+for i in 1 2 3 4 5 6 7 8 9 10; do out=$("$S" run --on pc2 -c 'sh run.sh' 2>&1) && break; sleep 1; done
+check "runs on a worker" "echo \"\$out\" | grep -q spaced-ok"
+check "  ...from a copy at the right path" "[ -f \"$T/pc2$(pwd -P)/run.sh\" ] && [ ! -e \"$T/pc2$(dirname "$(pwd -P)")/my\" ]"
+cd "$P"
 
 echo "== the worker has its own files at the same path"
 O="$T/own"; mkdir -p "$O" && cd "$O" && git init -q && echo 'echo own-ok' > run.sh && touch .hivemux-swarm.toml
@@ -128,11 +146,17 @@ check "  ...within 2 s" "[ \$(( \$(date +%s) - t0 )) -le 2 ]"
 echo "== hook"
 FH="$T/fakehome"; mkdir -p "$FH/.claude"
 echo '{"permissions":{"allow":["Bash(npm test:*)"]}}' > "$FH/.claude/settings.json"
-h() { printf '%s' "$1" | HOME="$FH" "$S" hook; }
+h() { printf "%s" "$1" | env -u CLAUDE_PROJECT_DIR HOME="$FH" "$S" hook; }
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
 check "hook rewrites a test, allow when the rule allowed it" "echo \"\$out\" | grep -q 'run -c' && echo \"\$out\" | grep -q '\"allow\"'"
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test & rm -rf x\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
+check "hook: a hidden second command gets no allow" "! echo \"\$out\" | grep -q '\"allow\"'"
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm tester\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
+check "hook: npm test:* does not allow npm tester" "! echo \"\$out\" | grep -q '\"allow\"'"
+mkdir -p "$T/.claude"; echo '{"permissions":{"allow":["Bash(npm run build)"]}}' > "$T/.claude/settings.local.json"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm run build\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
-check "hook rewrites a build, no allow without a rule" "echo \"\$out\" | grep -q 'run -c' && ! echo \"\$out\" | grep -q '\"allow\"'"
+rm -rf "$T/.claude"
+check "hook rewrites a build, no allow without a rule (nor from a folder above)" "echo \"\$out\" | grep -q 'run -c' && ! echo \"\$out\" | grep -q '\"allow\"'"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"cwd\":\"$P\"}")
 check "hook leaves other commands alone" "[ -z \"\$out\" ]"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"/\"}")

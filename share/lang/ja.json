@@ -243,5 +243,9 @@
  "● %s connected": "● %s 接続中",
  "● %s not connected": "● %s 未接続",
  "not in a project swarm sends out": "swarm が送り出すプロジェクトではない",
- "swarm: this folder is not in a project swarm sends out, so %s has no copy of it; run `hivemux swarm on` in the project first": "swarm: このフォルダーは swarm が送り出すプロジェクトではないため、%s にコピーがありません。先にそのプロジェクトで `hivemux swarm on` を実行してください"
+ "swarm: this folder is not in a project swarm sends out, so %s has no copy of it; run `hivemux swarm on` in the project first": "swarm: このフォルダーは swarm が送り出すプロジェクトではないため、%s にコピーがありません。先にそのプロジェクトで `hivemux swarm on` を実行してください",
+ "%s has no copy of this folder; running here": "%s にはこのフォルダーのコピーがないため、ここで実行します",
+ "%s could not take the job: %s": "%s はジョブを引き受けられませんでした: %s",
+ "swarm: this Docker command mounts folders of this Mac, which %s does not have at those paths; run it without --on": "swarm: この Docker コマンドはこの Mac のフォルダーをマウントしますが、%s のその場所には同じフォルダーがありません。--on なしで実行してください",
+ "mounts folders of the master": "マスターのフォルダーをマウント"
 }
