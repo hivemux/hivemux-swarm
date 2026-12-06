@@ -78,8 +78,9 @@ hivemux swarm status
 
 ## Language
 
-Everything swarm prints follows each Mac's language: English, Korean or Japanese, English otherwise. The master and
-each worker go by their own setting. `HIVEMUX_SWARM_LANG=en` (or `ko`, `ja`) chooses. A new language is one file:
+Everything swarm prints follows each Mac's language: English, Korean, Japanese, Chinese (Simplified), German,
+French or Spanish, the same languages as hivemux; English otherwise. The master and each worker go by their own
+setting. `HIVEMUX_SWARM_LANG=en` (or `ko`, `ja`, `zh`, `de`, `fr`, `es`) chooses. A new language is one file:
 copy `share/lang/ko.json` to `share/lang/XX.json` and translate the values; anything left out shows in English.
 
 ## On a worker

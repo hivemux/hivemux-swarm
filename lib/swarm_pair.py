@@ -40,7 +40,7 @@ def pair_line(pub, url):
     새 일꾼에 붙여 넣을 한 줄: 키 등록, 원격 로그인 대기, 주소 알림."""
     body = pub.split()[1]
     words = ("Turn on Remote Login in the window that opens", "Done.", "Tell the master: hivemux swarm add %s")
-    q = lambda lg, w: I.table(lg).get(w, w).replace("'", "").replace("%s", "")  # noqa: E731
+    q = lambda lg, w: I.table(lg).get(w, w).replace("%s", "").replace("'", "'\\''")  # noqa: E731
     pick = ("L=$(defaults read -g AppleLanguages 2>/dev/null | sed -n '2s/[^a-zA-Z]*\\([a-zA-Z]*\\).*/\\1/p'); "
             "R='%s'; D='%s'; X='%s'; " % tuple(q("en", w) for w in words)
             + "".join("[ \"$L\" = %s ] && R='%s' && D='%s' && X='%s'; " % ((lg,) + tuple(q(lg, w) for w in words))

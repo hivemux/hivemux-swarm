@@ -925,7 +925,7 @@ def hook_settings(what):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     C.write_json(path, s)
     print(_("hook installed (%s); Claude sessions started from now on use it", path) if what == "install" else
-          _("hook removed (%s); Claude sessions started from now on use it", path))
+          _("hook removed (%s); Claude sessions started from now on run commands where they are", path))
     return 0
 
 

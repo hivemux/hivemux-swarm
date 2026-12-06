@@ -6,7 +6,7 @@ to language XX. A missing file or a missing line falls back to English, so a new
     from swarm_i18n import _
     print(_("%d jobs running") % n)        # or _("%d jobs running", n)
 
-Which language: HIVEMUX_SWARM_LANG (en, ko, ja, ...), else the first of the Mac's preferred languages, else LANG.
+Which language: HIVEMUX_SWARM_LANG (en, ko, ja, zh, de, fr, es), else the first of the Mac's preferred languages, else LANG.
 """
 import glob, json, os, re, subprocess
 

@@ -253,6 +253,27 @@ check "  ...the master's key is let in" "[ $rc = 0 ] && grep -qF \"\$(cut -d' ' 
 check "  ...and the master hears where it is" "grep -q 'answered' $J/m2"
 unset HIVEMUX_SWARM_PAIR_PORT HIVEMUX_SWARM_TEST_JOIN_DIR
 
+# every language file: the same lines as the code, the same %s / %d in the same order
+# 모든 언어 파일: 코드와 같은 줄, 같은 %s / %d 를 같은 순서로
+langs=$(python3 - "$HERE/.." <<'PY'
+import ast, glob, json, os, re, sys
+root = sys.argv[1]; keys = set()
+for f in [os.path.join(root, *p) for p in (("bin", "hivemux-swarm"), ("libexec", "hivemux-swarmd"), ("agent", "hivemux-swarm-agent"))] + glob.glob(os.path.join(root, "lib", "*.py")):
+    for n in ast.walk(ast.parse(open(f, encoding="utf-8").read())):
+        if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", "")) == "_" and n.args \
+                and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
+            keys.add(n.args[0].value)
+ph = lambda s: re.findall(r"%[-+ #0]*\d*(?:\.\d+)?[a-z%]", s)
+bad = []
+for f in sorted(glob.glob(os.path.join(root, "share", "lang", "*.json"))):
+    t = json.load(open(f, encoding="utf-8")); lg = os.path.basename(f)[:-5]
+    bad += ["%s missing: %r" % (lg, k) for k in sorted(keys - set(t))]
+    bad += ["%s %%: %r" % (lg, k) for k, v in t.items() if ph(k) != ph(v)]
+print("\n".join(bad[:10]) or "ok")
+PY
+)
+check "every language has every line, with the same placeholders" "[ \"\$langs\" = ok ] || { echo \"\$langs\"; false; }"
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

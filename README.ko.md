@@ -79,8 +79,9 @@ hivemux swarm status
 
 ## 언어
 
-swarm이 보여 주는 문구는 모두 그 Mac의 언어 설정을 따릅니다. 영어, 한국어, 일본어가 있고 그 밖의 언어는 영어로 나옵니다.
-마스터와 일꾼 Mac은 각자 자기 설정을 따릅니다. `HIVEMUX_SWARM_LANG=en`(또는 `ko`, `ja`)으로 고를 수도 있습니다.
+swarm이 보여 주는 문구는 모두 그 Mac의 언어 설정을 따릅니다. hivemux와 같이 영어, 한국어, 일본어,
+중국어(간체), 독일어, 프랑스어, 스페인어가 있고, 그 밖의 언어는 영어로 나옵니다. 마스터와 일꾼 Mac은 각자 자기 설정을
+따릅니다. `HIVEMUX_SWARM_LANG=en`(또는 `ko`, `ja`, `zh`, `de`, `fr`, `es`)으로 고를 수도 있습니다.
 새 언어는 파일 하나면 됩니다. `share/lang/ko.json`을 `share/lang/XX.json`으로 복사해 값만 옮기면 되고, 빠진 문구는 영어로 나옵니다.
 
 ## 일꾼 Mac에서 보기

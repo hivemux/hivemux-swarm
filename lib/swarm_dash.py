@@ -117,9 +117,10 @@ def panel(p, n, state, w, me):
     names = {"cpu": _("CPU"), "mem": _("Memory"), "disk": _("Disk"), "jobs": _("Jobs")}
     lw = max([8] + [T.width(v) + 2 for v in names.values()])  # wider when the language's labels are / 낱말이 길면 넓게
     cells = max(8, min(28, w - 24 - lw))
-    cores, mem_t = m.get("cores", n["cpu_cap"]), m.get("mem_total", n["mem_cap"])
-    busy = m.get("cpu_busy", n["cpu_used"])
-    seen = mem_t - m.get("mem_free", 0)
+    g = lambda key, alt: alt if m.get(key) is None else m[key]  # noqa: E731  (a Mac still connecting sends nulls / 연결 중인 Mac 은 빈 값을 보낸다)
+    cores, mem_t = g("cores", n["cpu_cap"]), g("mem_total", n["mem_cap"])
+    busy = g("cpu_busy", n["cpu_used"])
+    seen = mem_t - g("mem_free", 0)
     of = lambda cap, tot, unit: p.fg("muted", _(" of %s%s", T.num(round(tot, 1)), unit)) if cap < tot else ""
     lab = lambda key: p.fg("muted", T.pad(names[key], lw))
     L.append(lab("cpu") + bar(p, busy, n["cpu_used"] - busy, n["cpu_cap"], cores, cells) + "  " +
@@ -127,15 +128,15 @@ def panel(p, n, state, w, me):
              p.fg("muted", _(" cores")))
     L.append(lab("mem") + bar(p, seen, n["mem_used"] - seen, n["mem_cap"], mem_t, cells) + "  " +
              p.fg("text", "%.1f/%s" % (n["mem_used"], T.num(round(n["mem_cap"], 1)))) +
-             of(n["mem_cap"], mem_t, "") + p.fg("muted", " GB"))
+             of(n["mem_cap"], mem_t, "") + p.fg("muted", _(" GB")))
     extra = []
-    if "load1" in m:
+    if m.get("load1") is not None:
         extra.append(_("load %.1f", m["load1"]))
     if not n.get("master"):
         alive = [c for c in (n.get("conns") or []) if c["alive"]]
         extra.append("ssh %d" % len(alive))
         extra.append("docker " + n["docker"] if n.get("docker") else _("no docker"))
-    L.append(lab("disk") + p.fg("text", _("%.0f GB free", m.get("disk_free", 0))) +
+    L.append(lab("disk") + p.fg("text", _("%.0f GB free", g("disk_free", 0))) +
              p.fg("faint", "  ·  ") + p.fg("muted", "  ·  ".join(extra)))
     jobs = n.get("jobs") or []
     if jobs:
@@ -189,7 +190,11 @@ def body(st, p, width, me, node_state):
     for k, _x in states.values():
         counts[k] = counts.get(k, 0) + 1
     running = sum(len(n.get("jobs") or []) for n in nodes)
-    bits = [p.fg(STATE[k][0], "● %d %s" % (counts[k], state_label(k))) for k in ("ok", "busy", "setup", "warn", "bad")
+    # a count with its word, so each language can make the word agree with the number / 숫자에 맞는 꼴로 옮길 수 있게 통째로
+    many = {"ok": _("%d ready", counts.get("ok", 0)), "busy": _("%d running", counts.get("busy", 0)),
+            "setup": _("%d setting up", counts.get("setup", 0)), "warn": _("%d need a look", counts.get("warn", 0)),
+            "bad": _("%d unreachable", counts.get("bad", 0))}
+    bits = [p.fg(STATE[k][0], "● " + many[k]) for k in ("ok", "busy", "setup", "warn", "bad")
             if counts.get(k)]
     nports = len(st["ports"])
     top = (p.fg("honey", "hivemux swarm", bold=True) + "   " + "  ".join(bits) +
