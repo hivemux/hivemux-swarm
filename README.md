@@ -78,6 +78,9 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
 - The master gone (asleep, off the network): within 30 s workers end every process the jobs started. Containers a
   Docker job started belong to the engine and keep running.
 - A failed tool install keeps that worker out of jobs that need the tool, nothing more.
+- An upgrade never cuts off work: the scheduler restarts itself with the new code once it is idle (no job, queue,
+  relayed port or install), and until then commands speak its older protocol. A scheduler from a release before this
+  one is restarted by the next command once idle, unless launchd's login item starts another copy of swarm.
 
 ## Install
 

@@ -277,6 +277,8 @@
  "the scheduler is not running (it starts with the next hivemux swarm command)": "der Scheduler läuft nicht (er startet mit dem nächsten hivemux swarm-Befehl)",
  "the scheduler is not running; it starts with the next swarm command": "der Scheduler läuft nicht; er startet mit dem nächsten swarm-Befehl",
  "the scheduler now starts at login (%s)": "der Scheduler startet jetzt beim Anmelden (%s)",
+ "the scheduler still runs older code": "der Scheduler läuft noch mit älterem Code",
+ "the scheduler still runs older code; running here": "der Scheduler läuft noch mit älterem Code; läuft hier",
  "there is no computer named %s": "es gibt keinen Computer namens %s",
  "this Mac": "dieser Mac",
  "timed out": "Zeit überschritten",

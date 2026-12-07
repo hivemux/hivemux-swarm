@@ -1581,6 +1581,7 @@ class Daemon:
     # ---------------------------------------------------------- serving / 응답
     async def serve(self, r, w):
         job = None
+        self.clients += 1
         try:
             while True:
                 line = await r.readline()
@@ -1592,9 +1593,9 @@ class Daemon:
                     continue
                 op = msg.get("op")
                 if op == "ping":
-                    await send(w, {"op": "pong", "pid": os.getpid(), "code": self.code,
-                                   "busy": bool(self.queue or self.jobs or
-                                                any(n.reserved for n in [self.master] + list(self.workers.values())))})
+                    # proto: what the client may speak (2: the job's environment and command on the agent's stdin,
+                    # fetch) / proto: 클라이언트가 쓸 수 있는 말
+                    await send(w, {"op": "pong", "pid": os.getpid(), "proto": 2})
                 elif op == "status":
                     await send(w, self.status())
                 elif op == "reload":
@@ -1628,12 +1629,59 @@ class Daemon:
         except Exception:
             log("serve:", traceback.format_exc())
         finally:
+            self.clients -= 1
             if job:
                 self.release(job)
             try:
                 w.close()
             except Exception:
                 pass
+
+    def idle(self):
+        """Nothing would be cut off by a restart: no client connected, no job, queue or reservation, no relayed port
+        or Docker containers being watched, no copy, install or sync on its way.
+        다시 띄워도 끊기는 것이 없다: 붙은 클라이언트, 작업, 줄, 잡아 둔 자리, 중계하는 포트, 지켜보는 Docker 컨테이너,
+        진행 중인 사본·설치·동기화가 없다."""
+        if self.clients or self.queue or self.jobs or self.ports:
+            return False
+        for n in [self.master] + list(self.workers.values()):
+            if n.reserved:
+                return False
+        for n in self.workers.values():
+            if n.docker_owned or getattr(n, "_docker_watch", False) or n.deps_busy or \
+                    "preparing" in n.ready.values() or \
+                    any(v in ("queued", "installing") for v in n.installing.values()) or \
+                    any(not f.done() for _t, f in n.syncing.values()):
+                return False
+        return True
+
+    async def renew(self, stop):
+        """After an upgrade (other code at the path this was started from), stop when idle so the new code starts:
+        main() then runs that path again in this process. Waits until the code stops changing.
+        업그레이드 뒤 (시작한 경로에 다른 코드) 한가할 때 멈춰 새 코드가 뜨게 한다: 그러면 main() 이 이 프로세스에서 그
+        경로를 다시 실행한다. 코드가 그만 바뀔 때까지 기다린다."""
+        every = float(os.environ.get("HIVEMUX_SWARM_TEST_RENEW_S") or 10)
+        loop = asyncio.get_event_loop()
+        seen = self.code
+        while True:
+            await asyncio.sleep(every)
+            try:
+                now = await loop.run_in_executor(None, C.code_version, os.path.dirname(os.path.dirname(
+                    os.path.realpath(SELF))))
+            except Exception as e:
+                log("renew:", e)
+                continue
+            if now == self.code:
+                seen = now
+                continue
+            if now != seen:
+                seen = now   # still changing (an install or a checkout under way) / 아직 바뀌는 중
+                continue
+            if self.idle():
+                log("new code at", SELF, "(%s); starting again" % (now or "gone"))
+                self.renewing = True
+                stop.set()
+                return
 
     async def place(self, msg, w, r=None):
         """Queue a request, wait for its turn, get the computer ready, tell the client: the job, or None.
@@ -1889,9 +1937,22 @@ class Daemon:
         finally:
             n._docker_watch = False
 
+    async def connected(self, name, wait=20):
+        """The worker, once connected: a scheduler that just started (an upgrade) is still connecting. None when it
+        is not a worker, or not connected within wait s. / 연결된 일꾼. 막 뜬 배정 담당 (업그레이드) 은 아직 잇는 중이다.
+        일꾼이 아니거나 wait 초 안에 이어지지 않으면 None."""
+        end = time.time() + wait
+        while True:
+            n = self.workers.get(name)
+            if n and n.connected and n.conns:
+                return n
+            if not n or time.time() > end:
+                return None
+            await asyncio.sleep(0.5)
+
     async def rmcopy(self, name, root):
-        n = self.workers.get(name)
-        if not n or not n.connected:
+        n = await self.connected(name)
+        if not n:
             return {"op": "rmcopy", "ok": False, "why": _("not connected")}
         rc, data, err = await n.agent("rmcopy", "--dir", n.rpath(root), timeout=300)
         C.mark_builds_gone(n.name, root)
@@ -1908,9 +1969,9 @@ class Daemon:
         master, each swapped in whole. Only outputs of the build home, inside the project, and never over a path
         this Mac built itself. / 일꾼 사본의 경로 (.app 묶음, 산출물 폴더 안의 프로그램) 를 마스터로 가져온다. 하나씩
         통째로 바꿔 끼운다. 빌드 집의 산출물만, 프로젝트 안에서만, 이 Mac 이 직접 빌드한 경로 위로는 결코 아니다."""
-        n = self.workers.get(name)
+        n = await self.connected(name)
         home = C.build_home(root) if root else None
-        if not n or not n.connected or not n.conns:
+        if not n:
             return {"op": "fetch", "ok": False, "why": _("%s is offline", name)}
         if not home or home["node"] != name or home.get("gone"):
             return {"op": "fetch", "ok": False, "why": _("the project's build outputs are not on %s", name)}
@@ -1927,6 +1988,7 @@ class Daemon:
                 return {"op": "fetch", "ok": False, "why": _("%s is not an output of the project's build", rel)}
             if os.path.lexists(dest) and rel not in (home.get("fetched") or []):
                 return {"op": "fetch", "ok": False, "why": _("%s here is this Mac's own build", rel)}
+        loop = asyncio.get_event_loop()
         base = os.path.join(root, C.SWARM_DIR)
         os.makedirs(base, exist_ok=True)
         gi = os.path.join(base, ".gitignore")
@@ -1954,11 +2016,12 @@ class Daemon:
                 os.rename(got, dest)
                 if old:
                     if os.path.isdir(old) and not os.path.islink(old):
-                        shutil.rmtree(old, ignore_errors=True)
+                        # a big bundle takes a while: off the event loop / 큰 묶음은 오래 걸린다: 이벤트 루프 밖에서
+                        await loop.run_in_executor(None, lambda o=old: shutil.rmtree(o, ignore_errors=True))
                     else:
                         os.unlink(old)
             finally:
-                shutil.rmtree(tmp, ignore_errors=True)
+                await loop.run_in_executor(None, lambda t=tmp: shutil.rmtree(t, ignore_errors=True))
             log(name, "fetched", rel, "for", root)
             try:
                 cur = C.build_home(root) or {}
@@ -2113,6 +2176,7 @@ async def main():
                 d.kick()
     tasks.append(asyncio.ensure_future(ticker()))
     stop = asyncio.Event()
+    tasks.append(asyncio.ensure_future(d.renew(stop)))
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
@@ -2133,8 +2197,19 @@ async def main():
         os.unlink(C.SOCK)
     except FileNotFoundError:
         pass
-    return 0
+    lockf.close()
+    return "renew" if d.renewing else 0
 
+
+# the path this was started by (launchd's, or the client's, without a Homebrew version): an upgrade puts new code there
+# 이것을 시작한 경로 (launchd 의 것, 또는 클라이언트의 것. Homebrew 버전 없이): 업그레이드는 거기에 새 코드를 둔다
+SELF = os.path.abspath(sys.argv[0])
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))   # 3.14 has no loop until one runs / 3.14 는 돌기 전엔 루프가 없다
+    rc = asyncio.run(main())   # 3.14 has no loop until one runs / 3.14 는 돌기 전엔 루프가 없다
+    if rc == "renew":
+        if os.path.isfile(SELF) and os.path.exists(sys.executable):
+            # the same process, so launchd keeps it as its own / 같은 프로세스: launchd 는 그대로 자기 것으로 안다
+            os.execv(sys.executable, [sys.executable, SELF])
+        rc = 0   # gone (uninstalled, or an old version's folder): the next command starts the scheduler / 다음 명령이 띄운다
+    sys.exit(rc)

@@ -277,6 +277,8 @@
  "the scheduler is not running (it starts with the next hivemux swarm command)": "스케줄러가 돌고 있지 않습니다 (다음 `hivemux swarm` 명령 때 시작됩니다)",
  "the scheduler is not running; it starts with the next swarm command": "스케줄러가 실행 중이 아닙니다. 다음 swarm 명령을 실행하면 시작합니다",
  "the scheduler now starts at login (%s)": "이제 로그인하면 스케줄러가 시작됩니다 (%s)",
+ "the scheduler still runs older code": "스케줄러가 아직 예전 코드로 돌고 있습니다",
+ "the scheduler still runs older code; running here": "스케줄러가 아직 예전 코드로 돌고 있어 여기서 실행합니다",
  "there is no computer named %s": "%s 라는 컴퓨터가 없습니다",
  "this Mac": "이 Mac",
  "timed out": "시간 초과",

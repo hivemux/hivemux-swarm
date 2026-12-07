@@ -19,7 +19,7 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
                                   the scheduler (started on demand; install = launchd at login)
 Off for one command: HIVEMUX_SWARM=0.
 """
-import contextlib, fcntl, filecmp, json, os, platform, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import contextlib, fcntl, filecmp, json, os, platform, plistlib, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
@@ -75,15 +75,18 @@ class Link:
 
 def connect(timeout=None, start=True):
     """A Link to the scheduler, starting it when it is not running; None when it does not answer in time.
-    An idle scheduler started from other code (an upgrade) is restarted with this code.
-    배정 담당과의 Link. 꺼져 있으면 띄운다. 제때 답이 없으면 None. 다른 코드 (업그레이드) 로 시작해 한가한 배정
-    담당은 이 코드로 다시 띄운다."""
+    link.proto: what the scheduler and its agent speak (PROTO, or 1 for one from before it said). A scheduler restarts
+    itself when idle after an upgrade; one from before that (proto 1) is restarted here when idle.
+    배정 담당과의 Link. 꺼져 있으면 띄운다. 제때 답이 없으면 None. link.proto: 배정 담당과 그 에이전트가 쓰는 말
+    (PROTO, 또는 그것을 말하기 전의 것은 1). 배정 담당은 업그레이드 뒤 한가할 때 스스로 다시 뜬다. 그 전의 것 (proto 1)
+    은 한가할 때 여기서 다시 띄운다."""
     cfg = C.load_config()
     timeout = timeout or float(cfg["limits"]["answer_s"])
 
     hung, pong = [], {}
 
     def attempt():
+        pong.clear()
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(timeout)
         try:
@@ -98,6 +101,7 @@ def connect(timeout=None, start=True):
             if r.get("op") == "pong":
                 s.settimeout(None)
                 pong.update(r)
+                link.proto = min(PROTO, int(r.get("proto") or 1))
                 return link
         except (OSError, ValueError):
             pass
@@ -108,19 +112,8 @@ def connect(timeout=None, start=True):
         return None
 
     link = attempt()
-    if link and start and pong.get("code") != C.code_version():
-        busy = pong.get("busy")
-        if busy is None:   # one from before pong said so / pong 이 그것을 말하기 전의 것
-            try:
-                link.send({"op": "status"})
-                st = link.recv() or {}
-                busy = bool(st.get("queue") or any(n.get("jobs") for n in st.get("nodes") or []))
-            except (OSError, ValueError):
-                busy = True
-        if not busy:
-            link.close()
-            restart_daemon(pong.get("pid"))
-            link = attempt()
+    if link and start and link.proto < 2:
+        link = renew_old(link, pong, attempt, timeout)
     if link or not start or hung:
         return link
     start_daemon()
@@ -133,9 +126,95 @@ def connect(timeout=None, start=True):
     return None
 
 
+# what this code speaks with the scheduler: 2 = the job's environment and command on the agent's stdin, fetch
+# 이 코드가 배정 담당과 쓰는 말: 2 = 작업의 환경과 명령을 에이전트의 표준 입력으로, fetch
+PROTO = 2
+
+
+def old_busy(link):
+    """True when a scheduler from an older release has work on: jobs, a queue, relayed ports (or no answer).
+    옛 배정 담당에 일이 있으면 True: 작업, 줄, 중계하는 포트 (또는 답이 없음)."""
+    try:
+        link.send({"op": "status"})
+        st = link.recv() or {}
+    except (OSError, ValueError):
+        return True
+    return bool(st.get("queue") or st.get("ports") or any(n.get("jobs") for n in st.get("nodes") or []) or
+                "nodes" not in st)
+
+
+def renew_old(link, pong, attempt, timeout):
+    """A scheduler from a release before schedulers restarted themselves: restart it with this code when it is idle,
+    one command at a time, and only when launchd (if it runs it) starts this code. Otherwise keep it: the commands
+    speak its older protocol until it ends. / 스스로 다시 뜨기 전 릴리스의 배정 담당: 한가하면 이 코드로 다시 띄운다.
+    한 번에 한 명령만, 그리고 launchd 가 맡고 있으면 launchd 가 이 코드를 띄울 때만. 아니면 그대로 두고, 끝날 때까지
+    그 옛 말로 이야기한다."""
+    pid = pong.get("pid")
+    loaded = launchd_loaded()
+    if not pid or (loaded and not launchd_runs_mine()) or old_busy(link):
+        return link
+    os.makedirs(C.LOCKS, exist_ok=True)
+    with open(os.path.join(C.LOCKS, "restart.lock"), "w") as lk:
+        end = time.time() + 15
+        while True:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() > end:
+                    return link
+                time.sleep(0.1)
+        # another command may have restarted it meanwhile, or given it work / 그 사이 다른 명령이 다시 띄웠거나 일을 줬을 수 있다
+        link.close()
+        link = attempt()
+        if not link or link.proto >= 2 or pong.get("pid") != pid or old_busy(link):
+            return link
+        link.close()
+        stop_pid(pid)
+        if loaded:
+            subprocess.run(["launchctl", "kickstart", "gui/%d/%s" % (os.getuid(), LABEL)], capture_output=True)
+        deadline = time.time() + max(timeout, 3.0)
+        started = loaded
+        while time.time() < deadline:
+            link = attempt()
+            if link:
+                return link
+            if not started:
+                start_daemon()
+                started = True
+            time.sleep(0.1)
+    return None
+
+
+def launchd_runs_mine():
+    """True when launchd's login item starts this copy's scheduler. / launchd 의 로그인 항목이 이 사본의 배정 담당을 띄우면 True"""
+    try:
+        with open(PLIST, "rb") as f:
+            args = plistlib.load(f).get("ProgramArguments") or []
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+    return bool(args) and os.path.realpath(args[-1]) == os.path.realpath(DAEMON)
+
+
+def stop_pid(pid):
+    """SIGTERM to the scheduler, and wait up to 10 s until it is gone. / 배정 담당에 SIGTERM, 끝날 때까지 10초까지 기다린다"""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    for _i in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+
+
 def start_daemon():
     C.ensure_dirs()
-    subprocess.Popen([sys.executable, DAEMON], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    # by the path without a Homebrew version: after an upgrade it finds the new code there and restarts into it
+    # Homebrew 버전이 없는 경로로: 업그레이드 뒤 거기서 새 코드를 찾아 그것으로 다시 뜬다
+    subprocess.Popen([sys.executable, stable_path(DAEMON)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=open(C.LOG + ".err", "a"), start_new_session=True, cwd="/")
 
 
@@ -160,18 +239,8 @@ def stop_daemon(pid):
         # out of launchd for this login, so it stays stopped; the next login (or daemon install) loads it again
         # 이번 로그인 동안 launchd 에서 뺀다. 다음 로그인 (또는 daemon install) 때 다시 올라간다
         subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), LABEL)], capture_output=True)
-    if not pid:
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    for _i in range(100):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
+    if pid:
+        stop_pid(pid)
 
 
 def restart_daemon(pid):
@@ -182,10 +251,15 @@ def restart_daemon(pid):
         subprocess.run(["launchctl", "bootstrap", "gui/%d" % os.getuid(), PLIST], capture_output=True)
 
 
-def ask(op, start=True, **kw):
+def ask(op, start=True, need=1, **kw):
+    """One request and its answer, or None. need: the protocol the op came with; an older scheduler gets no request it
+    would never answer. / 요청 하나와 답, 아니면 None. need: 그 op 가 생긴 프로토콜. 옛 배정 담당에는 답하지 못할 요청을 보내지 않는다."""
     link = connect(timeout=3, start=start)
     if not link:
         return None
+    if link.proto < need:
+        link.close()
+        return {"op": op, "ok": False, "why": _("the scheduler still runs older code")}
     link.send(dict(op=op, **kw))
     r = link.recv()
     link.close()
@@ -364,13 +438,24 @@ def run_remote(link, placed, cmd, kind, root=None):
     # the job gets this shell's environment, as it would here, with the scheduler's on top
     # 작업은 여기서처럼 이 셸의 환경을 받고, 그 위에 배정 담당의 것을 얹는다
     remote = placed.get("remote_root")
-    env = C.forward_env(os.environ, root, remote)
-    env.update(C.keep_own_flags(placed.get("env") or {}, os.environ))
-    env["HIVEMUX_SWARM"] = "0"
+    old = getattr(link, "proto", PROTO) < 2
+    if old:
+        # a scheduler from an older release placed it, with its agent: the job goes in that agent's form, with only
+        # the scheduler's environment, as that release sent it / 옛 릴리스의 배정 담당이 그 에이전트로 배정했다: 그
+        # 에이전트의 형식으로, 그 릴리스처럼 배정 담당의 환경만 싣는다
+        env = dict(placed.get("env") or {}, HIVEMUX_SWARM="0")
+        args = ["exec", "--job", placed["id"], "--cwd", placed["cwd"], "--env", json.dumps(env)] + \
+            (["--ports", "1"] if kind == "long" else []) + ["--", cmd]
+        remote = None
+    else:
+        env = C.forward_env(os.environ, root, remote)
+        env.update(C.keep_own_flags(placed.get("env") or {}, os.environ))
+        env["HIVEMUX_SWARM"] = "0"
     # a byte this often tells the worker the master is still here; quiet for BEAT s, it ends the job
     # 이만큼마다 한 바이트로 마스터가 아직 있다고 알린다. BEAT 초 동안 조용하면 일꾼이 작업을 끝낸다
     beat = float(os.environ.get("HIVEMUX_SWARM_TEST_BEAT") or BEAT)
-    args = ["exec", "--job", placed["id"], "--cwd", placed["cwd"], "--env", "-", "--cmd", "-", "--beat", "%g" % beat]
+    if not old:
+        args = ["exec", "--job", placed["id"], "--cwd", placed["cwd"], "--env", "-", "--cmd", "-", "--beat", "%g" % beat]
     if remote:
         # results left by an earlier run must not come back as this one's / 앞선 실행의 결과가 이번 것으로 오지 않게
         args += ["--root", remote, "--clear", json.dumps(placed.get("results") or [])]
@@ -378,7 +463,7 @@ def run_remote(link, placed, cmd, kind, root=None):
             # what the job changes in a git project comes back after it / git 프로젝트에서 작업이 바꾼 것은 뒤에 돌아온다
             args += ["--track", json.dumps({"skip": C.walk_skip(), "paths": list(C.NEVER_SEND_PATHS),
                                             "results": placed.get("results") or []})]
-    if kind == "long":
+    if kind == "long" and not old:
         args += ["--ports", "1"]
     # the worker speaks this Mac's language, as for the scheduler's calls / 일꾼도 이 Mac 의 언어로
     argv = placed["ssh"] + [C.agent_line(placed["agent"], args, {"HIVEMUX_SWARM_LANG": swarm_i18n.code()})]
@@ -387,8 +472,9 @@ def run_remote(link, placed, cmd, kind, root=None):
         # on stdin, not the command line, where the worker's process list would show secrets (and where the
         # worker's login shell would read the command) / 명령줄이 아니라 표준 입력으로: 명령줄은 일꾼의 프로세스 목록에
         # 비밀을 드러낸다 (그리고 일꾼의 로그인 셸이 명령을 읽는다)
-        p.stdin.write((json.dumps(env) + "\n" + json.dumps(cmd) + "\n").encode())
-        p.stdin.flush()
+        if not old:
+            p.stdin.write((json.dumps(env) + "\n" + json.dumps(cmd) + "\n").encode())
+            p.stdin.flush()
     except OSError:
         pass
 
@@ -401,7 +487,8 @@ def run_remote(link, placed, cmd, kind, root=None):
                 return
             time.sleep(beat / 6)
 
-    threading.Thread(target=heartbeat, daemon=True).start()
+    if not old:
+        threading.Thread(target=heartbeat, daemon=True).start()
     result = {}
     blocked = []
 
@@ -813,6 +900,17 @@ def cmd_run(argv):
     link = connect()
     if not link:
         return run_here(cmd, cwd, away, _("the scheduler did not answer"), _("the scheduler did not answer; running here"))
+    if link.proto < 2 and (on == C.MASTER_NAME or follow):
+        # a scheduler from an older release knows neither lines kept here nor build homes: this runs here, or says
+        # where the outputs are / 옛 릴리스의 배정 담당은 여기 남는 줄도 빌드 집도 모른다: 여기서 돌리거나, 산출물이 어디 있는지 말한다
+        link.close()
+        if on == C.MASTER_NAME:
+            rc = run_local(cmd)
+            if rc == 0 and not STOP["sig"]:
+                built_here(cmd, cwd)
+            return rc
+        return run_here(cmd, cwd, away, _("the scheduler still runs older code"),
+                        _("the scheduler still runs older code; running here"))
     req = {"op": "place", "id": "j%x%04x" % (int(time.time() * 1000), os.getpid() & 0xFFFF), "cwd": cwd,
            "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd) if kind != "docker" else [],
            "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": [], "binds": bool(binds),
@@ -979,7 +1077,7 @@ def open_output(cmd, root, home, arts):
             print("swarm: " + _("%s here is this Mac's own build, and the newer one is on %s; %s", a, node, later),
                   file=sys.stderr)
             return 1
-    r = ask("fetch", node=node, root=root, paths=arts)
+    r = ask("fetch", need=2, node=node, root=root, paths=arts)
     if not r or not r.get("ok"):
         why = (r or {}).get("why") or _("the scheduler did not answer")
         print("swarm: " + _("the outputs of `%s` are on %s (%s); %s", bcmd, node, why, later), file=sys.stderr)

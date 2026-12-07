@@ -277,6 +277,8 @@
  "the scheduler is not running (it starts with the next hivemux swarm command)": "l'ordonnanceur ne tourne pas (il démarre à la prochaine commande hivemux swarm)",
  "the scheduler is not running; it starts with the next swarm command": "l'ordonnanceur ne tourne pas ; il démarre à la prochaine commande swarm",
  "the scheduler now starts at login (%s)": "l'ordonnanceur démarre maintenant à l'ouverture de session (%s)",
+ "the scheduler still runs older code": "l'ordonnanceur tourne encore avec un code plus ancien",
+ "the scheduler still runs older code; running here": "l'ordonnanceur tourne encore avec un code plus ancien ; exécution ici",
  "there is no computer named %s": "aucun ordinateur ne s'appelle %s",
  "this Mac": "ce Mac",
  "timed out": "délai dépassé",

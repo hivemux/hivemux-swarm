@@ -866,17 +866,22 @@ def agent_hash():
     return _agent_hash
 
 
-def code_version():
-    """A fingerprint of this copy of swarm's code, so a command can tell a scheduler started from other code (an
-    upgrade) and restart it. / 이 swarm 코드의 지문. 다른 코드 (업그레이드) 로 시작한 배정 담당을 알아보고 다시 띄운다."""
-    h = hashlib.sha256(os.environ.get("HIVEMUX_SWARM_TEST_CODE", "").encode())
-    for p in [os.path.join(ROOT, "libexec", "hivemux-swarmd"), AGENT] + sorted(
-            os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".py")):
-        try:
+def code_version(root=None):
+    """A fingerprint of swarm's code in root (this copy by default), or None when there is no scheduler there: a
+    scheduler compares it with its own to tell an upgrade, and restarts into the new code when idle.
+    root (기본은 이 사본) 에 있는 swarm 코드의 지문. 거기 배정 담당이 없으면 None. 배정 담당은 자신의 것과 비교해
+    업그레이드를 알아보고, 한가할 때 새 코드로 다시 뜬다."""
+    root = root or ROOT
+    lib = os.path.join(root, "lib")
+    h = hashlib.sha256()
+    try:
+        names = sorted(f for f in os.listdir(lib) if f.endswith(".py"))
+        for p in [os.path.join(root, "libexec", "hivemux-swarmd"), os.path.join(root, "agent", "hivemux-swarm-agent")] + \
+                [os.path.join(lib, f) for f in names] + [os.path.join(root, "share", "commands.toml")]:
             with open(p, "rb") as f:
                 h.update(f.read())
-        except OSError:
-            pass
+    except OSError:
+        return None
     return h.hexdigest()[:16]
 
 

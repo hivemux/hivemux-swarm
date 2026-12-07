@@ -497,8 +497,6 @@ KL=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_pa
 HOME="$KH" sh -c "$KL"; HOME="$KH" sh -c "$KL"
 check "the pasted line puts the key on a line of its own, once" "[ \"\$(cat $KH/.ssh/authorized_keys)\" = \"\$(printf 'ssh-ed25519 AAAAme me@laptop\\nssh-ed25519 AAAAswarm hivemux-swarm@m')\" ]"
 
-echo "== small parts"
-cd "$P"
 # py 'code' args...: Python with lib on the path and load(name, file) for the scripts without .py
 # py '코드' 인자...: lib 을 경로에 두고, .py 가 아닌 스크립트를 load(이름, 파일) 로 읽는 Python
 cat > "$T/py.py" <<'PY'
@@ -510,6 +508,57 @@ code, sys.argv = sys.argv[1], sys.argv[1:]
 exec(code)
 PY
 py() { SWARM_SRC="$HERE/.." python3 "$T/py.py" "$@"; }
+echo "== an upgrade: the older scheduler and its agent, busy, then idle"
+OLD="$T/old"; spid() { python3 -c "import json,sys;print(json.load(sys.stdin)['pid'])"; }
+if git -C "$HERE/.." rev-parse -q --verify main >/dev/null; then
+  mkdir -p "$OLD" && git -C "$HERE/.." archive main | tar -x -C "$OLD"
+  cd "$P"; "$S" daemon stop >/dev/null
+  python3 "$OLD/libexec/hivemux-swarmd" >/dev/null 2>&1 & op=$!
+  for i in $(seq 1 50); do [ -S "$T/home/data/sock" ] && break; sleep 0.2; done; sleep 3
+  (cd / && "$OLD/bin/hivemux-swarm" run -c 'sleep 12') >/dev/null 2>&1 & bp=$!; sleep 1
+  out=$("$S" run --on pc2 -c 'npm test' 2>&1); rc=$?
+  check "a busy scheduler of the last release keeps going, and a job placed by it runs with its agent" \
+    "[ $rc = 0 ] && echo \"\$out\" | grep -q 'test in' && kill -0 $op"
+  t0=$(date +%s); out=$(py 'print(load("hs", sys.argv[1]).ask("fetch", need=2, node="pc2", root="/x", paths=[]))' "$S")
+  check "  ...and is asked nothing it would never answer" "echo \"\$out\" | grep -q 'older code' && [ \$(( \$(date +%s) - t0 )) -le 5 ]"
+  wait $bp
+  for i in 1 2 3; do ( "$S" status --json | spid > "$T/up.$i" ) & done; wait
+  check "  ...idle, it is restarted with this code once, by one of three commands at once" \
+    "[ \"\$(cat $T/up.1)\" = \"\$(cat $T/up.2)\" ] && [ \"\$(cat $T/up.2)\" = \"\$(cat $T/up.3)\" ] && [ \"\$(cat $T/up.1)\" != $op ] && ! kill -0 $op 2>/dev/null"
+  git -C "$HERE/.." show main:agent/hivemux-swarm-agent > "$T/old-agent"; mkdir -p "$T/ow"
+  cat > "$T/ow.py" <<'PY'
+s = load("hs", sys.argv[1])
+def go(agent, proto):
+    link = types.SimpleNamespace(proto=proto, send=lambda o: None, recv=lambda: None)
+    placed = {"id": "jt%d" % proto, "cwd": sys.argv[3], "ssh": ["/bin/sh", "-c"], "agent": agent,
+              "env": {"SWARM_T": "v%d" % proto}, "node": "w", "map": None}
+    r, w = os.pipe(); old = os.dup(1); os.dup2(w, 1); os.close(w)
+    try:
+        st = s.run_remote(link, placed, "echo out=$SWARM_T; exit 4", "short", None)
+    finally:
+        os.dup2(old, 1)
+    return st[:2], os.read(r, 65536).decode().strip()
+print(go(sys.argv[2], 1) == (("exit", 4), "out=v1") and go(sys.argv[4], 2) == (("exit", 4), "out=v2"))
+PY
+  out=$(HOME="$T/ow" py "import os, types; $(cat $T/ow.py)" "$S" "$T/old-agent" "$T/ow" "$HERE/../agent/hivemux-swarm-agent" 2>&1)
+  check "  ...a job goes in the last release's form to its agent, in this one's to this agent" "[ \"\$out\" = True ] || { echo \"\$out\"; false; }"
+  rm -f "$T"/up.*
+fi
+# a scheduler restarts itself into new code when idle: never under a running job / 한가할 때 새 코드로 스스로 다시 뜬다
+RN="$T/rn"; mkdir -p "$RN" "$T/rnh/config" && cp -R "$HERE/../bin" "$HERE/../lib" "$HERE/../libexec" "$HERE/../agent" "$HERE/../share" "$RN/"
+printf '[master]\nbeacon_port = 0\n' > "$T/rnh/config/config.toml"
+RS() { HIVEMUX_SWARM_HOME="$T/rnh" HIVEMUX_SWARM_TEST_RENEW_S=0.3 "$RN/bin/hivemux-swarm" "$@"; }
+starts() { grep -c 'started, pid' "$T/rnh/data/swarmd.log"; }
+RS daemon start >/dev/null; rp=$(RS status --json | spid)
+(cd / && RS run -c 'sleep 3') >/dev/null 2>&1 & jp=$!
+sleep 1; echo '# an upgrade' >> "$RN/lib/swarm_common.py"; sleep 1.5; n1=$(starts); wait $jp
+for i in $(seq 1 30); do [ "$(starts)" -ge 2 ] && break; sleep 0.2; done
+n2=$(starts); rp2=$(RS status --json | spid); RS daemon stop >/dev/null
+check "a scheduler restarts itself with new code once idle, in the same process, never under a running job" \
+  "[ $n1 = 1 ] && [ $n2 = 2 ] && [ -n \"$rp\" ] && [ \"$rp\" = \"$rp2\" ]"
+
+echo "== small parts"
+cd "$P"
 cat > "$T/toml.txt" <<'EOF'
 [[worker]]
 name = "a"
@@ -573,9 +622,6 @@ if [ -n "$py3" ]; then
   kill $dp 2>/dev/null; wait $dp
   check "the scheduler starts on a newer Python ($py3), no deprecated event loop" "grep -q started $D3/data/swarmd.log && ! grep -q Error $D3/err"
 fi
-p1=$("$S" status --json | python3 -c "import json,sys;print(json.load(sys.stdin)['pid'])")
-p2=$(HIVEMUX_SWARM_TEST_CODE=other "$S" status --json | python3 -c "import json,sys;print(json.load(sys.stdin)['pid'])")
-check "an idle scheduler from other code (an upgrade) is started again" "[ -n \"$p1\" ] && [ -n \"$p2\" ] && [ \"$p1\" != \"$p2\" ]"
 
 cat > "$T/sh.py" <<'PY'
 import swarm_common as C

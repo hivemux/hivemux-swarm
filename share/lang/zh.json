@@ -277,6 +277,8 @@
  "the scheduler is not running (it starts with the next hivemux swarm command)": "调度器未运行 (会在下一条 `hivemux swarm` 命令时启动)",
  "the scheduler is not running; it starts with the next swarm command": "调度器未运行；会在下一条 swarm 命令时启动",
  "the scheduler now starts at login (%s)": "调度器现在会在登录时启动 (%s)",
+ "the scheduler still runs older code": "调度器仍在运行旧代码",
+ "the scheduler still runs older code; running here": "调度器仍在运行旧代码，在本机运行",
  "there is no computer named %s": "没有名为 %s 的电脑",
  "this Mac": "这台 Mac",
  "timed out": "超时",

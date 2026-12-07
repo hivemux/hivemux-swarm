@@ -277,6 +277,8 @@
  "the scheduler is not running (it starts with the next hivemux swarm command)": "スケジューラは動いていません (次の `hivemux swarm` コマンドで起動します)",
  "the scheduler is not running; it starts with the next swarm command": "スケジューラは動いていません。次の swarm コマンドで起動します",
  "the scheduler now starts at login (%s)": "ログイン時にスケジューラが起動するようになりました (%s)",
+ "the scheduler still runs older code": "スケジューラはまだ古いコードで動いています",
+ "the scheduler still runs older code; running here": "スケジューラがまだ古いコードで動いているため、ここで実行します",
  "there is no computer named %s": "%s という名前のコンピューターはありません",
  "this Mac": "この Mac",
  "timed out": "タイムアウト",
