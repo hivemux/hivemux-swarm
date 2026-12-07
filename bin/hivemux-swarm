@@ -19,7 +19,7 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
                                   the scheduler (started on demand; install = launchd at login)
 Off for one command: HIVEMUX_SWARM=0.
 """
-import fcntl, json, os, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import contextlib, fcntl, json, os, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
@@ -220,21 +220,42 @@ def on_signal(sig, _frame):
     raise Stopped()
 
 
+SIGS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+
+@contextlib.contextmanager
+def held(drop=False):
+    """Signals wait until the block ends: cleanup that must not be cut off half way. drop: those that came are
+    already answered. 블록이 끝날 때까지 신호를 미룬다: 중간에 끊기면 안 되는 정리. drop: 온 신호는 이미 처리됐다."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, SIGS)
+    try:
+        yield
+    finally:
+        if drop:
+            for _i in signal.sigpending() & SIGS:
+                signal.sigwait(SIGS)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
 def wait_child(p, on_stop=None):
     try:
         rc = p.wait()
         return 128 - rc if rc < 0 else rc   # killed by a signal: 128+N, as a shell says / 신호로 죽으면 셸처럼 128+N
     except Stopped:
         try:
-            p.send_signal(STOP["sig"] or signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        if on_stop:
-            on_stop()
-        try:
+            with held():
+                try:
+                    p.send_signal(STOP["sig"] or signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                if on_stop:
+                    on_stop()
             p.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            p.kill()
+        except (subprocess.TimeoutExpired, Stopped):
+            # slow to end, or a second signal: it ends now / 늦거나 신호가 또 왔다: 지금 끝낸다
+            with held(drop=True):
+                p.kill()
+                p.wait()
         return 128 + (STOP["sig"] or signal.SIGTERM)
 
 
@@ -297,19 +318,20 @@ class Filter:
                 if i > 0:
                     self.out(buf[:i])
                     buf = buf[i:]
+                if not buf.startswith(MARK[:len(buf)]):
+                    # a record separator of the job's own, maybe right before our mark / 작업 자신의 구분 문자
+                    self.out(buf[:1])
+                    buf = buf[1:]
+                    continue
                 j = buf.find(b"\n")
-                if j < 0:
-                    if not buf.startswith(MARK[:len(buf)]) and not buf.startswith(MARK):
-                        self.out(buf[:1])
-                        buf = buf[1:]
-                        continue
+                if len(buf) < len(MARK) or j < 0:
                     break
                 line, buf = buf[:j], buf[j + 1:]
-                if line.startswith(MARK):
-                    if self.on_mark:
+                if self.on_mark:
+                    try:
                         self.on_mark(line[len(MARK):].decode(errors="replace").strip())
-                else:
-                    self.out(line + b"\n")
+                    except Exception:
+                        pass   # the job's output keeps coming / 작업의 출력은 계속 나른다
         self.out(buf, final=True)
 
 
@@ -358,7 +380,7 @@ def run_remote(link, placed, cmd, kind, root=None):
         elif "ports" in m:
             ports = [int(x) for x in m["ports"].split(",") if x]
             if ports:
-                link.send({"op": "ports", "listen": ports})
+                send_quiet(link, {"op": "ports", "listen": ports})
 
     def replies():
         while True:
@@ -405,8 +427,10 @@ def run_remote(link, placed, cmd, kind, root=None):
 
 
 def fetch_results(placed, root):
-    """Bring the project's [results] paths back: into a temp folder, then swapped in at once, one path at a time.
-    [results] 경로를 가져온다: 임시 폴더로 받은 뒤 한 번에 바꿔 끼운다. 경로마다 하나씩."""
+    """Bring the project's [results] paths back, folders or files: into a temp folder, then swapped in at once, one
+    path at a time. A signal on the way leaves the project as it was.
+    [results] 경로 (폴더나 파일) 를 가져온다: 임시 폴더로 받은 뒤 한 번에 바꿔 끼운다. 경로마다 하나씩.
+    도중에 신호가 와도 프로젝트는 그대로다."""
     for rel in placed.get("results") or []:
         rel = rel.strip("/")
         if not rel or ".." in rel.split("/"):
@@ -415,27 +439,39 @@ def fetch_results(placed, root):
         os.makedirs(C.LOCKS, exist_ok=True)
         lockf = open(os.path.join(C.LOCKS, "results-" + C.project_id(dest)), "w")
         fcntl.flock(lockf, fcntl.LOCK_EX)
+        tmp = old = None
         try:
-            tmp = tempfile.mkdtemp(prefix=".swarm-", dir=os.path.dirname(dest) or root)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            tmp = tempfile.mkdtemp(prefix=".swarm-", dir=os.path.dirname(dest))
             ssh = placed["ssh"]
             rsh = " ".join(shlex.quote(x) for x in ssh[:-1])
-            src = C.rsync_remote(ssh[-1], "%s/%s/" % (placed["remote_root"], rel))
+            # no trailing slash: a folder or a single file lands in tmp under its own name
+            # 끝에 / 없이: 폴더든 파일 하나든 tmp 안에 제 이름으로 온다
+            src = C.rsync_remote(ssh[-1], "%s/%s" % (placed["remote_root"], rel))
             r = subprocess.run(["rsync", "-a", "-e", rsh, src, tmp + "/"], capture_output=True, text=True)
-            if r.returncode != 0:
-                shutil.rmtree(tmp, ignore_errors=True)
-                if "No such file" not in r.stderr and "does not exist" not in r.stderr:
+            got = os.path.join(tmp, os.path.basename(rel))
+            if r.returncode != 0 or not os.path.lexists(got):
+                if r.returncode != 0 and "No such file" not in r.stderr and "does not exist" not in r.stderr:
                     note(_("could not bring back %s: %s", rel, r.stderr.strip()[-200:]))
                 continue
-            old = None
-            if os.path.lexists(dest):
-                old = dest + ".swarm-old-%d" % os.getpid()
-                os.rename(dest, old)
-            os.rename(tmp, dest)
-            if old:
-                shutil.rmtree(old, ignore_errors=True) if os.path.isdir(old) else os.unlink(old)
+            with held():
+                if os.path.lexists(dest):
+                    old = dest + ".swarm-old-%d" % os.getpid()
+                    os.rename(dest, old)
+                os.rename(got, dest)
         finally:
-            fcntl.flock(lockf, fcntl.LOCK_UN)
-            lockf.close()
+            with held():
+                if old and os.path.lexists(old):
+                    if not os.path.lexists(dest):
+                        os.rename(old, dest)   # cut off before the new one was in: the old one goes back
+                    elif os.path.isdir(old) and not os.path.islink(old):
+                        shutil.rmtree(old, ignore_errors=True)
+                    else:
+                        os.unlink(old)
+                if tmp:
+                    shutil.rmtree(tmp, ignore_errors=True)
+                fcntl.flock(lockf, fcntl.LOCK_UN)
+                lockf.close()
 
 
 def cmd_run(argv):
@@ -559,7 +595,10 @@ def cmd_run(argv):
             return run_local(cmd, why=_("%s has no copy of this folder; running here", placed["node"]))
         if state == "exit":
             if root and placed.get("results") and not STOP["sig"]:
-                fetch_results(placed, root)
+                try:
+                    fetch_results(placed, root)
+                except Stopped:
+                    code, stats = 128 + (STOP["sig"] or signal.SIGTERM), None
             send_quiet(link, dict(stats or {"exit": code}, op="done", record=bool(stats)))
             link.close()
             return code

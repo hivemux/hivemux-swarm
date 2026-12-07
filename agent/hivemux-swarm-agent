@@ -662,6 +662,14 @@ def cmd_deps(args):
         return p.returncode
 
 
+def same_file(a, b):
+    try:
+        x, y = os.lstat(a), os.lstat(b)
+    except OSError:
+        return False
+    return (x.st_dev, x.st_ino) == (y.st_dev, y.st_ino)
+
+
 def cmd_prune(args):
     o, _x = parse_opts(args, {"dir"})
     d = os.path.realpath(os.path.expanduser(o["dir"]))
@@ -673,12 +681,21 @@ def cmd_prune(args):
     if os.path.isfile(mf):
         with open(mf, encoding="utf-8", errors="surrogateescape") as f:
             old = set(x for x in f.read().split("\0") if x)
+    folded = {}
+    for x in new:
+        folded.setdefault(x.casefold(), []).append(x)
     gone = 0
     for rel in sorted(old - new):
         if rel.startswith("/") or ".." in rel.split("/"):
             continue
         p = os.path.join(d, rel)
         try:
+            twin = next((x for x in folded.get(rel.casefold(), []) if same_file(p, os.path.join(d, x))), None)
+            if twin:
+                # a case-only rename on a disk that ignores case: the old name is the new file; it gets the new
+                # spelling, not deleted / 대소문자를 가리지 않는 디스크에서 대소문자만 바꾼 이름: 옛 이름이 곧 새 파일이다
+                os.rename(p, os.path.join(d, twin))
+                continue
             if os.path.isfile(p) or os.path.islink(p):
                 os.unlink(p)
                 gone += 1

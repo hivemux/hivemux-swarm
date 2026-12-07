@@ -83,6 +83,10 @@ check "[results] paths come back" "[ -f coverage/r.txt ]"
 check ".env reached the worker" "[ -f $T/pc2$(pwd -P)/.env ]"
 echo mine > coverage/r.txt; "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1
 check "results an earlier run left on the worker do not come back" "[ \"\$(cat coverage/r.txt)\" = mine ]"
+printf '[results]\npaths = ["coverage", "out/deep/r.xml"]\n' > .hivemux-swarm.toml; rm -rf out
+"$S" run --on pc2 -c 'mkdir -p out/deep && echo x > out/deep/r.xml' >/dev/null 2>&1; rc=$?
+check "a results file comes back, into a folder not here yet" "[ $rc = 0 ] && [ \"\$(cat out/deep/r.xml 2>/dev/null)\" = x ]"
+printf '[results]\npaths = ["coverage"]\n' > .hivemux-swarm.toml; rm -rf out
 out=$(SWARM_T_VAR=fwd "$S" run --on pc2 -c 'echo "v=$SWARM_T_VAR h=$HOME s=$HIVEMUX_SWARM"' 2>&1)
 check "the job gets this shell's environment, not its HOME" "echo \"\$out\" | grep -q \"v=fwd h=$T/home_1 s=0\""
 mkdir -p "$T/home_1/.local/bin" && printf '#!/bin/sh\necho fake-uname\n' > "$T/home_1/.local/bin/uname" && chmod +x "$T/home_1/.local/bin/uname"
@@ -479,6 +483,48 @@ SM="$T/sm"; mkdir -p "$SM/lib" "$SM/main/inner"; G="git -c user.name=t -c user.e
 out=$(py 'import swarm_common as C; print(" ".join(sorted(C.file_list(sys.argv[1]))))' "$SM/main")
 check "files: a submodule's files and what a repository inside tracks are sent, not its .env" \
   "echo \"\$out\" | grep -q 'vendor/lib/Makefile' && echo \"\$out\" | grep -q 'inner/b' && ! echo \"\$out\" | grep -q 'inner/.env'"
+CI="$T/ci"; mkdir -p "$CI/copy" && echo x > "$CI/copy/Readme.md" && echo y > "$CI/copy/other.txt"
+if [ -e "$CI/copy/README.md" ]; then
+  printf 'Readme.md\0other.txt' | HOME="$CI" python3 "$AGT" prune --dir "$CI/copy" >/dev/null
+  printf 'README.md\0other.txt' | HOME="$CI" python3 "$AGT" prune --dir "$CI/copy" >/dev/null
+  check "a name that only changed case is not deleted on a disk that ignores case" "ls $CI/copy | grep -qx README.md"
+fi
+cat > "$T/sig.py" <<'PY'
+import tempfile
+b = load("hs", sys.argv[1]); root = tempfile.mkdtemp(); os.makedirs(root + "/cov"); open(root + "/cov/r", "w").write("old")
+def cut(*a, **k):
+    raise b.Stopped()
+b.subprocess.run = cut
+try:
+    b.fetch_results({"results": ["cov"], "ssh": ["ssh", "h"], "remote_root": "/r"}, root)
+except b.Stopped:
+    pass
+left = sorted(os.listdir(root))
+class P:
+    n, killed = 0, False
+    def wait(self, timeout=None):
+        P.n += 1
+        if P.n <= 2:
+            raise b.Stopped()
+        return -9
+    def send_signal(self, s): pass
+    def kill(self): P.killed = True
+rc = b.wait_child(P())
+print(left == ["cov"] and open(root + "/cov/r").read() == "old" and P.killed and rc == 143)
+PY
+check "a signal while results come back leaves no temp folders; a second one still ends the job" "[ \"\$(py \"\$(cat $T/sig.py)\" $S)\" = True ]"
+cat > "$T/fl.py" <<'PY'
+import io
+b = load("hs", sys.argv[1]); r, w = os.pipe(); dst = io.BytesIO(); dst.flush = lambda: None
+f = b.Filter(os.fdopen(r, "rb"), dst, None, marks=True); got = []
+def mark(t):
+    got.append(t)
+    raise BrokenPipeError()
+f.on_mark = mark
+os.write(w, b"data\x1e\x1eswarm ports=3000\nafter\n\x1eswarm exit=0\n"); os.close(w); f.t.join(5)
+print(dst.getvalue() == b"data\x1eafter\n" and got == ["ports=3000", "exit=0"])
+PY
+check "a mark right after a stray separator is still seen; a failing mark keeps output coming" "[ \"\$(py \"\$(cat $T/fl.py)\" $S)\" = True ]"
 
 # every language file: the same lines as the code, the same %s / %d in the same order
 # 모든 언어 파일: 코드와 같은 줄, 같은 %s / %d 를 같은 순서로
