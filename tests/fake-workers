@@ -1,6 +1,8 @@
 #!/bin/bash
-# Fake workers for tests: sshd processes on 127.0.0.1 with their own keys, no change to ~/.ssh.
-# 시험용 가짜 일꾼: 127.0.0.1 의 sshd 들. 자기 키를 쓰고 ~/.ssh 는 건드리지 않는다.
+# Fake workers for tests: sshd processes on 127.0.0.1 with their own keys, no change to ~/.ssh. Each has its own
+# home under DIR (copies, agent state), with links to the tools of this one.
+# 시험용 가짜 일꾼: 127.0.0.1 의 sshd 들. 자기 키를 쓰고 ~/.ssh 는 건드리지 않는다. 일꾼마다 DIR 아래 자기 홈이 있고
+# (사본, 에이전트 상태), 이 컴퓨터의 도구로 가는 링크를 둔다.
 #   tests/fake-workers up DIR N     start N (ports 2301..), write DIR/workers.txt
 #   tests/fake-workers down DIR     stop them
 set -euo pipefail
@@ -13,7 +15,11 @@ case "$cmd" in
     cp "$dir/client_key.pub" "$dir/authorized_keys"; chmod 600 "$dir/authorized_keys"
     : > "$dir/workers.txt"
     for i in $(seq 1 "$n"); do
-      port=$((2300 + i))
+      port=$((2300 + i)); wh="$dir/home_$i"
+      mkdir -p "$wh/.local/share" "$wh/.config"
+      for t in .local/share/mise .config/mise .cargo go .bun .docker .orbstack; do
+        if [ -e "$HOME/$t" ] && [ ! -e "$wh/$t" ]; then ln -s "$HOME/$t" "$wh/$t"; fi
+      done
       cat > "$dir/sshd_$i.conf" <<C
 Port $port
 ListenAddress 127.0.0.1
@@ -26,6 +32,7 @@ StrictModes no
 PidFile $dir/sshd_$i.pid
 MaxSessions 10
 MaxStartups 30:30:100
+ForceCommand export HOME="$wh"; cd "\$HOME" && eval "\$SSH_ORIGINAL_COMMAND"
 C
       /usr/sbin/sshd -f "$dir/sshd_$i.conf" -E "$dir/sshd_$i.log"
       echo "pc$((i+1)) $port" >> "$dir/workers.txt"
