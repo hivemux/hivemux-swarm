@@ -1452,6 +1452,7 @@ def cmd_top(args):
     out = sys.stdout.buffer
     resized = [True]
     last = [[]]
+    keys, saved = None, None
 
     def restore(*_):
         out.write(b"\033[?2026l\033[0m\033[?7h\033[?25h\033[?1049l")
@@ -1459,6 +1460,9 @@ def cmd_top(args):
         out.flush()
 
     def on_signal(sig, _):
+        if saved is not None:
+            import termios
+            termios.tcsetattr(keys, termios.TCSADRAIN, saved)   # echo back on / 입력이 다시 보이게
         restore()
         os._exit(0)
 
@@ -1469,7 +1473,6 @@ def cmd_top(args):
     signal.signal(signal.SIGHUP, on_signal)
     signal.signal(signal.SIGWINCH, on_winch)
     data, got, t0 = [[]], [0.0, 0], time.time()
-    keys, saved = None, None
     if sys.stdin.isatty():
         import termios, tty
         keys = sys.stdin.fileno()

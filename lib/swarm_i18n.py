@@ -66,11 +66,28 @@ def all_tables():
     return {lg: table(lg) for lg in available() if lg != "en"}
 
 
+class Said(str):
+    """Text in this Mac's language that keeps its English (.en), for logs and --json, which must not change with the
+    language. 이 Mac 의 언어로 된 문구. 언어에 따라 바뀌면 안 되는 로그와 --json 에 쓸 영어 (.en) 를 함께 갖는다."""
+    en = None
+
+
 def _(text, *args):
     s = table().get(text, text)
+    en = text % args if args else text
     if args:
         try:
-            return s % args
+            s = s % args
         except (TypeError, ValueError):  # a broken translation must not break the command / 번역이 틀려도 명령은 돈다
-            return text % args
-    return s
+            s = en
+    out = Said(s)
+    out.en = en
+    return out
+
+
+def en(x):
+    """The English of a text from _(), or of an error made with one; anything else as it is.
+    _() 가 준 문구나 그것으로 만든 오류의 영어. 나머지는 그대로."""
+    if isinstance(x, BaseException) and len(x.args) == 1:
+        x = x.args[0]
+    return getattr(x, "en", None) or x

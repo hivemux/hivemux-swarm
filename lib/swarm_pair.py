@@ -46,11 +46,17 @@ def key_line(pub):
             % (pub, f, f, f, f, pub, f, f))
 
 
-def pair_line(pub, url):
+def as_me(text, me):
+    """text with `hivemux swarm` as the master calls it: the worker cannot know whether hivemux is there.
+    `hivemux swarm` 을 마스터가 부르는 이름으로: 일꾼은 그쪽에 hivemux 가 있는지 알 수 없다."""
+    return text.replace("hivemux swarm", me if me in ("hivemux swarm", "hivemux-swarm") else "hivemux-swarm")
+
+
+def pair_line(pub, url, me="hivemux swarm"):
     """The one line to paste on the new worker: lets our key in, waits for Remote Login, tells us where it is.
     새 일꾼에 붙여 넣을 한 줄: 키 등록, 원격 로그인 대기, 주소 알림."""
     words = ("Turn on Remote Login in the window that opens", "Done.", "Tell the master: hivemux swarm add %s")
-    q = lambda lg, w: I.table(lg).get(w, w).replace("%s", "").replace("'", "'\\''")  # noqa: E731
+    q = lambda lg, w: as_me(I.table(lg).get(w, w), me).replace("%s", "").replace("'", "'\\''")  # noqa: E731
     pick = ("L=$(defaults read -g AppleLanguages 2>/dev/null | sed -n '2s/[^a-zA-Z]*\\([a-zA-Z]*\\).*/\\1/p'); "
             "R='%s'; D='%s'; X='%s'; " % tuple(q("en", w) for w in words)
             + "".join("[ \"$L\" = %s ] && R='%s' && D='%s' && X='%s'; " % ((lg,) + tuple(q(lg, w) for w in words))
@@ -113,7 +119,7 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
                         return self.reply(429)
                     sid, nm = secrets.token_urlsafe(9), secrets.token_hex(16)
                     sessions[sid] = {"nm": nm, "state": "new"}
-                    return self.reply(200, {"v": 1, "name": mac_name(), "pub": pub, "sid": sid,
+                    return self.reply(200, {"v": 1, "name": mac_name(), "pub": pub, "sid": sid, "me": me,
                                             "commit": hashlib.sha256(nm.encode()).hexdigest()})
                 if len(parts) == 3 and parts[0] == "join" and parts[2] == "wait" and parts[1] in sessions:
                     return self.reply(200, {"state": sessions[parts[1]]["state"]})
@@ -168,7 +174,7 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
         return None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = "http://%s:%d/%s" % (ips[0], port, token)
-    line = pair_line(pub, url)
+    line = pair_line(pub, url, me)
     join = "hivemux-swarm join" + ("" if port == PORT else " %s:%d" % (ips[0], port))
     kids = []
     try:
@@ -315,8 +321,9 @@ def _remote_login_on():
 
 def join(argv):
     if argv and argv[0] in ("-h", "--help"):
-        print(_("usage: hivemux-swarm join [MASTER[:PORT]]\n  on the Mac to add, while the master runs"
-                "  hivemux swarm add ; without MASTER it looks for it on this network"), file=sys.stderr)
+        print(as_me(_("usage: hivemux-swarm join [MASTER[:PORT]]\n  on the Mac to add, while the master runs"
+                      "  hivemux swarm add ; without MASTER it looks for it on this network"), "hivemux-swarm"),
+              file=sys.stderr)
         return 2
     if argv:
         host, _sep, port = argv[0].partition(":")
@@ -325,7 +332,9 @@ def join(argv):
         print(_("looking for a master on this network ..."))
         targets = browse()
         if not targets:
-            print(_("  ✗ none found. On the master run  hivemux swarm add  and try again; if it still is not found,\n    give its address:  hivemux-swarm join 192.168.x.x"), file=sys.stderr)
+            print(as_me(_("  ✗ none found. On the master run  hivemux swarm add  and try again; if it still is not "
+                          "found,\n    give its address:  hivemux-swarm join 192.168.x.x"), "hivemux-swarm"),
+                  file=sys.stderr)
             return 1
     if len(targets) > 1:
         for i, x in enumerate(targets, 1):
@@ -387,7 +396,7 @@ def join(argv):
     try:
         _call(base, "/join/%s/done" % sid, {"a": a, "ip": ip, "key": key})
     except (OSError, ValueError):
-        print("  " + _("Tell the master: hivemux swarm add %s", a))
+        print("  " + as_me(_("Tell the master: hivemux swarm add %s", a), hello.get("me")))
         return 1
     print(_("  Done. The master sets up the rest."))
     return 0

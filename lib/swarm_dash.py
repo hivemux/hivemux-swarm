@@ -156,6 +156,10 @@ def panel(p, n, state, w, me):
             bad = s.startswith("failed")
             L.append("  " + p.fg("amber" if bad else "honey", ("!" if bad else "↻") + " " +
                                  _("install %s: %s", spec, state_word(s))))
+    if n.get("missing"):
+        # tools it lacks or has in another version: why jobs that need them go elsewhere
+        # 없거나 버전이 다른 도구: 그것이 필요한 작업이 다른 곳으로 가는 이유
+        L.append("  " + p.fg("amber", "! " + _("%s cannot run yet: %s", name, ", ".join(n["missing"]))))
     return L
 
 

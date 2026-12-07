@@ -525,6 +525,21 @@ os.write(w, b"data\x1e\x1eswarm ports=3000\nafter\n\x1eswarm exit=0\n"); os.clos
 print(dst.getvalue() == b"data\x1eafter\n" and got == ["ports=3000", "exit=0"])
 PY
 check "a mark right after a stray separator is still seen; a failing mark keeps output coming" "[ \"\$(py \"\$(cat $T/fl.py)\" $S)\" = True ]"
+check "status --json and the log keep a problem in English; the screen has it translated" \
+  "HIVEMUX_SWARM_LANG=ko py 'd = load(\"swarmd\", sys.argv[1]); n = d.Node(\"w\"); n.problem = d._(\"connecting\"); s = n.state({}); sys.exit(not (s[\"problem\"] == \"connecting\" and s[\"problem_text\"] != \"connecting\"))' $HERE/../libexec/hivemux-swarmd"
+cat > "$T/ms.py" <<'PY'
+import swarm_dash as D
+b = load("hs", sys.argv[1])
+n = {"name": "w", "connected": True, "m": {"cores": 1}, "ready": {}, "jobs": [], "cpu_used": 0, "cpu_cap": 1,
+     "mem_used": 0, "mem_cap": 1, "missing": ["cargo"]}
+sys.exit("cannot run yet: cargo" not in "\n".join(D.body({"nodes": [n], "queue": [], "ports": {}}, D.Paint(False), 120, "m", b.node_state)))
+PY
+check "the dashboard shows the tools a worker lacks" "py \"\$(cat $T/ms.py)\" $S"
+check "the pasted line names the master's command as it is there" \
+  "py 'import swarm_pair as P; l = P.pair_line(\"ssh-ed25519 AAAA x\", \"http://h\", me=\"hivemux-swarm\"); sys.exit(\"hivemux swarm add\" in l or \"hivemux-swarm add\" not in l)'"
+bad=""; for f in "$HERE"/../lib/*.py "$HERE/../bin/hivemux-swarm" "$HERE/../libexec/hivemux-swarmd" "$HERE/../agent/hivemux-swarm-agent"; do
+  python3 -W error -c 'import sys; f = open(sys.argv[1]); compile(f.read(), sys.argv[1], "exec"); f.close()' "$f" 2>/dev/null || bad="$bad $f"; done
+check "no source warns when compiled (invalid escapes)" "[ -z \"$bad\" ] || { echo \"$bad\"; false; }"
 
 # every language file: the same lines as the code, the same %s / %d in the same order
 # 모든 언어 파일: 코드와 같은 줄, 같은 %s / %d 를 같은 순서로

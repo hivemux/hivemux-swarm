@@ -806,7 +806,7 @@ def node_state(n):
     """A computer's state for the status glyph, and the word for it / 상태 기호에 쓸 컴퓨터 상태와 그 낱말"""
     m = n.get("m") or {}
     if not n["connected"] or not m:
-        return "bad", n.get("problem") or "not connected"
+        return "bad", n.get("problem_text") or n.get("problem") or "not connected"
     # a copy found gone has no state (None) until it is made again / 사라진 사본은 다시 만들 때까지 상태가 없다 (None)
     states = [s or "starting" for s in list((n.get("ready") or {}).values()) +
               list((n.get("installing") or {}).values())]
@@ -847,7 +847,8 @@ def status_plain(st):
         m = n.get("m") or {}
         k, word = node_state(n)
         if k == "bad":
-            out.append("\t".join(["computer", n["name"], word]))
+            # English, as the rest of these rows / 다른 줄처럼 영어로
+            out.append("\t".join(["computer", n["name"], n.get("problem") or "not connected"]))
             continue
         conns = [c for c in (n.get("conns") or []) if c["alive"]]
         out.append("\t".join(["computer", n["name"], word,
@@ -905,7 +906,8 @@ def cmd_doctor(_argv):
         if n["master"]:
             continue
         if not n["connected"]:
-            line(False, "%s (%s): %s" % (n["name"], n.get("host"), n.get("problem") or _("not connected")))
+            line(False, "%s (%s): %s" % (n["name"], n.get("host"), n.get("problem_text") or n.get("problem") or
+                                         _("not connected")))
             continue
         line(True, _("%s connected, %d connection(s)", n["name"], len([c for c in n["conns"] if c["alive"]])))
         if n.get("missing"):

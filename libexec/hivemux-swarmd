@@ -42,7 +42,8 @@ CONTROL_SESSIONS = 3          # sessions kept free on connection 0 for watch, sy
 
 
 def log(*a):
-    line = time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(x) for x in a)
+    # in English whatever the Mac's language / Mac 의 언어와 상관없이 영어로
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(swarm_i18n.en(x)) for x in a)
     try:
         if os.path.exists(C.LOG) and os.path.getsize(C.LOG) > 2_000_000:
             os.replace(C.LOG, C.LOG + ".1")
@@ -161,7 +162,8 @@ class Node:
                 "cpu_used": round(cpu, 2), "mem_used": round(mem, 2), "cpu_cap": cc, "mem_cap": round(mc, 2),
                 "jobs": [{"id": r.job, "cpu": r.cpu, "mem": r.mem, "since": round(time.time() - r.t)}
                          for r in self.reserved.values()],
-                "problem": self.problem}
+                # English for scripts, the Mac's language for the screen / 스크립트에는 영어, 화면에는 Mac 의 언어
+                "problem": str(swarm_i18n.en(self.problem))[:300], "problem_text": str(self.problem)[:300]}
 
 
 class Master(Node):
@@ -430,7 +432,7 @@ class Worker(Node):
                 self.close_conns()
                 raise
             except Exception as e:
-                self.problem = str(e)[:300]
+                self.problem = e.args[0] if len(e.args) == 1 and isinstance(e.args[0], swarm_i18n.Said) else str(e)
                 if self.connected:
                     log(self.name, "lost:", e)
                 else:

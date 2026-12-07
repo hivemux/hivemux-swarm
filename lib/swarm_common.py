@@ -950,8 +950,9 @@ SAFE_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 
 def plain_parts(cmd):
     """The commands of a line when it is plainly simple, else None. Simple means: words of safe characters,
-    '...' quotes, "..." quotes without $ ` \, the separators && || ; |, and redirects (> >> < 2>&1 &> N>&-).
-    Anything else ($, `, ( ), { }, \, !, #, a lone &, a new line, ...) may hide commands: None.
+    '...' quotes, "..." quotes without $ ` or a backslash, the separators && || ; |, and redirects
+    (> >> < 2>&1 &> N>&-). Anything else ($, `, ( ), { }, a backslash, !, #, a lone &, a new line, ...) may hide
+    commands: None.
     A list, not a guess: what is not known to be safe is not simple.
     줄이 분명히 단순하면 그 명령들, 아니면 None. 안전하다고 아는 것만 단순하다 (목록 방식, 추측 아님)."""
     s = cmd.strip()
