@@ -454,6 +454,22 @@ wt() { python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); sys.exit(
 check "  ...a copy swarm knows as a worktree's" "wt pc2 $DV 1"
 (cd "$TWP" && "$S" run --on pc3 -c 'true' >/dev/null 2>&1)
 check "the project's own copy holds none of its worktrees' files" "[ -f $T/pc3$TWP/t.js ] && [ ! -e $T/pc3$DV ] && [ ! -e $T/pc3$TWP/wt ]"
+# hivemux's project menu: label<TAB>state<TAB>command lines; the switch flips what the next menu says
+# hivemux 프로젝트 메뉴: 이름<TAB>상태<TAB>명령 줄. 스위치를 누르면 다음 메뉴가 바뀐 상태를 말한다
+SR="$(cd "$HERE/../bin" && pwd -P)/hivemux-swarm"
+m1() { "$S" menu "$1" | head -1; }
+out=$("$S" menu "$TWP")
+check "menu: a project on: the switch says on and turns it off; status opens in a window" \
+  "[ \"\$out\" = \"\$(printf 'swarm: send work to workers\ton\t%s off %s\nswarm status\t-\twindow:%s status' \"$SR\" \"$TWP\" \"$SR\")\" ]"
+check "  ...a worktree in it is on too" "[ \"\$(m1 $DV | cut -f2)\" = on ]"
+eval "$(m1 "$DV" | cut -f3)" >/dev/null
+check "  ...its switch turns that worktree off and leaves the project on" \
+  "[ \"\$(m1 $DV | cut -f2-)\" = \"\$(printf 'off\t%s on %s' \"$SR\" \"$DV\")\" ] && [ \"\$(m1 $TWP | cut -f2)\" = on ]"
+eval "$(m1 "$DV" | cut -f3)" >/dev/null
+check "  ...and on again" "[ \"\$(m1 $DV | cut -f2)\" = on ]"
+out=$(HIVEMUX_SWARM_HOME="$T/no-workers" "$S" menu "$TWP")
+check "menu with no worker: only adding one, in a window, read from the files (no scheduler started)" \
+  "[ \"\$out\" = \"\$(printf 'swarm: add a worker…\t-\twindow:%s add' \"$SR\")\" ] && [ ! -e $T/no-workers/data/sock ]"
 git worktree remove --force "$DV"
 tidy() { python3 -c 'import importlib.machinery as M, importlib.util as U, sys
 l = M.SourceFileLoader("hs", sys.argv[1]); m = U.module_from_spec(U.spec_from_loader("hs", l)); l.exec_module(m); print(m.ask("tidy", need=2))' "$S"; }

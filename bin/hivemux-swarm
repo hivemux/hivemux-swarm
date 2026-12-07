@@ -1449,6 +1449,31 @@ def cmd_on(argv, on=True):
     return 0
 
 
+def cmd_menu(argv):
+    """Items for hivemux's project menu (right click on a project in its sidebar), one per line:
+    label<TAB>on|off|-<TAB>shell command; "window:" before the command opens it in a tmux window of its own. Read from
+    the files only, no scheduler: hivemux waits half a second at most. A worktree or folder inside a project that is
+    on counts as on (project_of). Not in the help on purpose: hivemux calls it, people do not.
+    hivemux 프로젝트 메뉴 (사이드바에서 프로젝트를 오른쪽 클릭) 의 항목. 한 줄에 하나:
+    이름<TAB>on|off|-<TAB>셸 명령. 명령 앞의 "window:" 는 그것을 tmux 창 하나에 따로 연다. 파일만 읽고 배정 담당에는
+    묻지 않는다: hivemux 는 길어야 반 초 기다린다. 켜진 프로젝트 안의 워크트리나 폴더도 켜진 것으로 친다
+    (project_of). 도움말에는 일부러 없다: 사람이 아니라 hivemux 가 부른다."""
+    d = os.path.realpath(argv[0] if argv else os.getcwd())
+    me = shlex.quote(os.path.realpath(__file__))
+    if not C.load_config()["worker"]:
+        _print("%s\t-\twindow:%s add" % (_("swarm: add a worker…"), me))
+        return 0
+    on = C.project_of(d)[0] is not None
+    # a folder above turned off (`off` wins): `on` here would change nothing, so no switch that does nothing
+    # 위의 폴더를 껐다 (`off` 가 이긴다): 여기서 `on` 해도 그대로라, 아무 일도 않는 스위치는 두지 않는다
+    reg = C.registered()
+    if on or not C._off(os.path.dirname(d), reg):
+        _print("%s\t%s\t%s %s %s" % (_("swarm: send work to workers"), "on" if on else "off", me, "off" if on else "on",
+                                     shlex.quote(d)))
+    _print("%s\t-\twindow:%s status" % (_("swarm status"), me))
+    return 0
+
+
 def cmd_install(argv):
     if len(argv) != 2:
         print(_("usage: hivemux swarm install NODE TOOL"), file=sys.stderr)
@@ -1698,7 +1723,7 @@ def main(argv):
     cmd, rest = argv[0], argv[1:]
     table = {"run": cmd_run, "add": cmd_add, "remove": cmd_remove, "status": cmd_status, "doctor": cmd_doctor,
              "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook,
-             "daemon": cmd_daemon, "join": swarm_pair.join, "built": cmd_built}
+             "daemon": cmd_daemon, "join": swarm_pair.join, "built": cmd_built, "menu": cmd_menu}
     if cmd not in table:
         print(_("unknown command %s (hivemux swarm help)", cmd), file=sys.stderr)
         return 2
