@@ -459,11 +459,12 @@ def clear_results(root, rels):
 
 
 def copy_manifest(root):
-    """The file list of the copy's last sync (prune keeps it), or None. / 사본을 마지막으로 맞춘 파일 목록"""
+    """The file list of the copy's last sync (prune keeps it; not its folders), or None.
+    사본을 마지막으로 맞춘 파일 목록 (폴더는 빼고)"""
     mf = os.path.join(MANIFESTS, hashlib.sha1(os.path.realpath(root).encode()).hexdigest())
     try:
         with open(mf, encoding="utf-8", errors="surrogateescape") as f:
-            return [x for x in f.read().split("\0") if x]
+            return [x for x in f.read().split("\0") if x and not x.endswith("/")]
     except OSError:
         return None
 
@@ -832,7 +833,7 @@ def cmd_prune(args):
     for x in new:
         folded.setdefault(x.casefold(), []).append(x)
     gone = 0
-    for rel in sorted(old - new):
+    for rel in sorted(old - new, reverse=True):   # a folder's insides before it / 폴더 안을 폴더보다 먼저
         if rel.startswith("/") or ".." in rel.split("/"):
             continue
         p = os.path.join(d, rel)
@@ -843,7 +844,9 @@ def cmd_prune(args):
                 # spelling, not deleted / 대소문자를 가리지 않는 디스크에서 대소문자만 바꾼 이름: 옛 이름이 곧 새 파일이다
                 os.rename(p, os.path.join(d, twin))
                 continue
-            if os.path.isfile(p) or os.path.islink(p):
+            if rel.endswith("/"):
+                os.rmdir(p)   # a folder that was empty: only while it still is / 비어 있던 폴더: 아직 비었을 때만
+            elif os.path.isfile(p) or os.path.islink(p):
                 os.unlink(p)
                 gone += 1
                 parent = os.path.dirname(p)
@@ -870,7 +873,10 @@ def cmd_prune(args):
                     if os.path.islink(q) or (os.path.lexists(q) and not os.path.isdir(q)):
                         os.unlink(q)
             p = os.path.join(d, rel)
-            if os.path.isdir(p) and not os.path.islink(p):
+            if rel.endswith("/"):
+                # a folder of the list (empty here, where rsync sends files only) / 목록의 폴더 (rsync 는 파일만 보낸다)
+                os.makedirs(p, exist_ok=True)
+            elif os.path.isdir(p) and not os.path.islink(p):
                 shutil.rmtree(p)
         except OSError:
             pass
@@ -904,6 +910,10 @@ def cmd_same(args):
         return 0
     h = hashlib.sha1()
     for f in files:
+        if f.endswith("/"):
+            there = "d" if os.path.isdir(os.path.join(d, f)) else "-"
+            h.update(("%s\t%s\0" % (f, there)).encode("utf-8", "surrogateescape"))
+            continue
         try:
             st = os.lstat(os.path.join(d, f))
             h.update(("%s\t%d\t%d\0" % (f, int(st.st_mtime), st.st_size)).encode("utf-8", "surrogateescape"))

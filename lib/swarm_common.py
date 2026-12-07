@@ -637,10 +637,12 @@ def _git_files(root, *args):
 
 def file_list(root, send_env=True, skip=()):
     """Relative paths to send: what git tracks or would track (.gitignore respected), the files of submodules and
-    what repositories inside track, and the .env* files; not skip (what jobs make, such as [results]). None when root
-    is not a git work tree (then rsync walks it with NEVER_SEND).
+    what repositories inside track, and the .env* files; not skip (what jobs make, such as [results]). Then the
+    folders the copy would lack (empty_dirs), each ending in /. None when root is not a git work tree (then rsync
+    walks it with NEVER_SEND).
     보낼 상대 경로: git 이 추적하거나 추적할 파일 (.gitignore 를 따름), 서브모듈의 파일과 안에 든 저장소가 추적하는
-    파일, 그리고 .env* 파일. skip (작업이 만드는 것, [results] 같은) 은 빼고. git 이 아니면 None."""
+    파일, 그리고 .env* 파일. skip (작업이 만드는 것, [results] 같은) 은 빼고. 그다음 사본에 없을 폴더 (empty_dirs),
+    / 로 끝나게. git 이 아니면 None."""
     # --others cannot go with --recurse-submodules: two lists / 둘은 함께 쓸 수 없어 목록을 둘로
     tracked = _git_files(root, "--cached", "--recurse-submodules")
     loose = _git_files(root, "--others", "--exclude-standard")
@@ -663,7 +665,8 @@ def file_list(root, send_env=True, skip=()):
         # untracked .env.local or .envrc that .gitignore misses stay here too (committed ones are the repository's)
         # .gitignore 가 놓친 추적 안 된 .env.local, .envrc 도 여기 남는다 (커밋된 것은 저장소의 것)
         loose = set(loose)
-        return [f for f in files if not (f in loose and os.path.basename(f).startswith(".env"))]
+        files = [f for f in files if not (f in loose and os.path.basename(f).startswith(".env"))]
+        return files + empty_dirs(root, files, skip)
     for dirpath, dirnames, filenames in os.walk(root):
         # not other checkouts' (worktrees, nested repositories): their secrets are theirs, and their folders would
         # appear in the copy / 다른 체크아웃 (워크트리, 안에 든 저장소) 의 것은 보내지 않는다
@@ -677,7 +680,55 @@ def file_list(root, send_env=True, skip=()):
                     files.append(rel)
         if dirpath.count(os.sep) - root.count(os.sep) >= 3:
             dirnames[:] = []
-    return files
+    return files + empty_dirs(root, files, skip)
+
+
+def empty_dirs(root, files, skip=()):
+    """The folders here that a copy of files would lack: empty ones, or holding nothing that is sent (rsync sends
+    files only, and a build that writes into one would fail there). Each ends in /. Not what git ignores, nor
+    never-sent or output folders, nor repositories inside, nor skip.
+    사본이 files 만으로는 갖지 못할 여기의 폴더: 비었거나 보내는 것이 없는 폴더 (rsync 는 파일만 보내고, 그 안에 쓰는
+    빌드는 거기서 실패한다). 저마다 / 로 끝난다. git 이 무시하는 것, 보내지 않는 폴더, 산출물 폴더, 안에 든 저장소,
+    skip 은 빼고."""
+    # git names a folder whole when nothing in it is tracked: the empty ones, and those of untracked files
+    # git 은 추적하는 것이 없는 폴더를 통째로 적는다: 빈 폴더, 그리고 추적하지 않는 파일의 폴더
+    whole = [d[:-1] for d in _git_files(root, "--others", "--directory", "--exclude-standard") or [] if d.endswith("/")]
+    if not whole:
+        return []
+    held = set()
+    for d in {os.path.dirname(f) for f in files}:
+        while d and d not in held:
+            held.add(d)
+            d = os.path.dirname(d)
+    names = set(walk_skip())
+
+    def keep(rel):
+        p = os.path.join(root, rel)
+        return not (names & set(rel.split("/")) or (rel + "/").startswith(NEVER_SEND_PATHS) or
+                    any(rel == x or rel.startswith(x + "/") for x in skip) or os.path.islink(p) or
+                    not os.path.isdir(p) or os.path.exists(os.path.join(p, ".git")))
+    found, inner = [], []
+    for top in whole:
+        if not keep(top):
+            continue
+        if top not in held:
+            found.append(top)
+        # folders inside, empty or not: git did not look in / 안의 폴더는 비었든 아니든 git 이 들여다보지 않았다
+        for dirpath, dirnames, _x in os.walk(os.path.join(root, top)):
+            rel = os.path.relpath(dirpath, root)
+            dirnames[:] = [d for d in dirnames if keep(rel + "/" + d)]
+            inner += [rel + "/" + d for d in dirnames if rel + "/" + d not in held]
+    if inner:
+        # inside, what git ignores stays out (an out/ in an empty folder) / 안에서 git 이 무시하는 것은 뺀다
+        try:
+            r = subprocess.run(["git", "-C", root, "check-ignore", "-z", "--stdin"], capture_output=True, timeout=60,
+                               input="\0".join(d + "/" for d in inner).encode("utf-8", "surrogateescape"))
+            ign = [x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x] \
+                if r.returncode in (0, 1) else None
+        except (OSError, subprocess.TimeoutExpired):
+            ign = None
+        inner = [d for d in inner if not any((d + "/").startswith(x) for x in ign)] if ign is not None else []
+    return sorted(d + "/" for d in found + inner)
 
 
 # ------------------------------------------------------------------ ssh / ssh
@@ -747,6 +798,12 @@ def files_print(root, files):
     같으면 사본이 이미 맞으므로 rsync 를 건너뛴다."""
     h = hashlib.sha1()
     for f in files:
+        if f.endswith("/"):
+            # a folder: only that it is there (its time and size differ between disks)
+            # 폴더: 있는지만 (시각과 크기는 디스크마다 다르다)
+            there = "d" if os.path.isdir(os.path.join(root, f)) else "-"
+            h.update(("%s\t%s\0" % (f, there)).encode("utf-8", "surrogateescape"))
+            continue
         try:
             st = os.lstat(os.path.join(root, f))
             h.update(("%s\t%d\t%d\0" % (f, int(st.st_mtime), st.st_size)).encode("utf-8", "surrogateescape"))

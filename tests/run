@@ -135,6 +135,18 @@ mkdir -p .hivemux/work && echo x > .hivemux/work/profile.txt
 "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1
 check "hivemux's own work folder is not sent" "[ ! -e $T/pc2$(pwd -P)/.hivemux/work/profile.txt ]"
 rm -rf .hivemux
+mkdir -p ed/deep src/ed2 ign/sub dist/ed3 inner/repo && git -C inner/repo init -q && echo 'ign/' >> .git/info/exclude
+"$S" run --on pc2 -c 'true' >/dev/null 2>&1; CP2="$T/pc2$(pwd -P)"
+check "empty folders reach the copy, in a folder of files too; not ignored or never-sent ones, nor a repository inside" \
+  "[ -d $CP2/ed/deep ] && [ -d $CP2/src/ed2 ] && [ ! -e $CP2/ign ] && [ ! -e $CP2/dist ] && [ ! -e $CP2/inner/repo ]"
+"$S" run --on pc2 -c 'true' >/dev/null 2>&1; same=$(tail -3 $T/home/data/swarmd.log | grep -c 'unchanged')
+echo 2 > src/two.txt; "$S" run --on pc2 -c 'true' >/dev/null 2>&1; rm -rf "$CP2/ed"; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+back=$([ -d "$CP2/ed/deep" ] && [ -d "$CP2/src/ed2" ] && echo y)
+echo f > ed/deep/f; "$S" run --on pc2 -c 'true' >/dev/null 2>&1; rm ed/deep/f; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+check "  ...and stay: nothing changed skips rsync, through a sync, back when gone from the copy, kept when their last file goes" \
+  "[ $same = 1 ] && [ \"$back\" = y ] && [ -d $CP2/ed/deep ] && [ ! -e $CP2/ed/deep/f ]"
+rm -rf ed src/ed2 src/two.txt ign dist inner; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+check "  ...and go with the folders here" "[ ! -e $CP2/ed ] && [ ! -e $CP2/src/ed2 ]"
 FL="$T/fl"; mkdir -p "$FL/.claude/worktrees/feat" "$FL/sub/inner" && git -C "$FL" init -q && git -C "$FL/sub/inner" init -q
 echo S=1 > "$FL/.env"; echo S=2 > "$FL/.claude/worktrees/feat/.env"; echo S=3 > "$FL/sub/inner/.env"; echo S=4 > "$FL/.env.local"
 fl() { python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(" ".join(sorted(f for f in C.file_list(sys.argv[2], sys.argv[3] == "1") if ".env" in f)))' "$HERE/../lib" "$FL" "$1"; }

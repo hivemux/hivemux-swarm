@@ -79,6 +79,12 @@ async def run(argv, stdin=None, timeout=60, env=None):
     return p.returncode, out, err
 
 
+def rsync_list(files):
+    """rsync's --files-from list: the files only (a folder would bring what is in it; prune makes the empty ones).
+    rsync 의 --files-from 목록: 파일만 (폴더는 안의 것을 가져온다. 빈 폴더는 prune 이 만든다)."""
+    return "\0".join(f for f in files if not f.endswith("/")).encode("utf-8", "surrogateescape")
+
+
 def failed(e):
     """("failed: why" in English for the code, --json and the log; the same as people read it)
     ("failed: 이유" 영어: 코드, --json, 로그용; 사람이 읽는 같은 말)"""
@@ -871,7 +877,7 @@ class Worker(Node):
                 log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged")
                 return True
             with tempfile.NamedTemporaryFile("wb", delete=False, dir=C.DATA, prefix="files-") as f:
-                f.write("\0".join(files).encode("utf-8", "surrogateescape"))
+                f.write(rsync_list(files))
                 lst = f.name
             try:
                 # prune first: what the last list had and this one does not goes, and a folder that is now a file
@@ -888,7 +894,7 @@ class Worker(Node):
                     if files is None:
                         raise RuntimeError("sync failed: could not list the files again")
                     with open(lst, "wb") as f:
-                        f.write("\0".join(files).encode("utf-8", "surrogateescape"))
+                        f.write(rsync_list(files))
                     rc, err = await self.prune(dest, files)
                     if rc == 0:
                         rc, _x, err = await run(argv, timeout=900)
