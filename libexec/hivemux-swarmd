@@ -27,12 +27,13 @@ from swarm_i18n import _  # noqa: E402
 ALL_TOOLS = sorted(set(C.TOOL_OF.values()))
 
 
-def copy_word(st):
-    """A copy's state as people read it; the state itself stays English for the code. / 사본 상태를 사람이 읽는 말로"""
+def copy_word(st, said=None):
+    """A copy's state as people read it; the state itself stays English for the code (said: the failure as people
+    read it). / 사본 상태를 사람이 읽는 말로. 상태 자체는 코드를 위해 영어로 (said: 사람이 읽는 실패 이유)"""
     if not st:
         return _("starting")
     if st.startswith("failed: "):
-        return _("failed: %s", st[8:])
+        return said or _("failed: %s", st[8:])
     return {"preparing": _("preparing"), "occupied": _("occupied"), "deps changed": _("deps changed"),
             "ready": _("ready")}.get(st, st)
 
@@ -65,14 +66,24 @@ async def run(argv, stdin=None, timeout=60, env=None):
         return 127, b"", str(e).encode()
     try:
         out, err = await asyncio.wait_for(p.communicate(stdin), timeout)
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, asyncio.CancelledError) as e:
         try:
             p.kill()
         except ProcessLookupError:
             pass
+        if isinstance(e, asyncio.CancelledError):
+            raise   # its own end is reaped by asyncio / 끝은 asyncio 가 거둔다
         await p.wait()
         return 124, b"", b"timed out"
     return p.returncode, out, err
+
+
+def failed(e):
+    """("failed: why" in English for the code, --json and the log; the same as people read it)
+    ("failed: 이유" 영어: 코드, --json, 로그용; 사람이 읽는 같은 말)"""
+    said = _("failed: %s", str(e)[:300])
+    said.en = "failed: %s" % str(swarm_i18n.en(e))[:300]
+    return said.en, said
 
 
 def port_free(port):
@@ -133,6 +144,16 @@ class Node:
         self.docker_projects = {}    # project root -> time its Docker job ran here / Docker 작업을 돌린 때
         self.problem = ""
         self.docker_ok = None
+        self.skew = 0.0              # this clock minus the computer's / 이 시계에서 그 컴퓨터 시계를 뺀 것
+
+    def measured(self, m):
+        """New measurements, stamped with this clock: a worker's own may be off by minutes.
+        새 측정값. 이 시계로 시각을 찍는다: 일꾼의 시계는 몇 분씩 틀릴 수 있다."""
+        now = time.time()
+        if isinstance(m.get("t"), (int, float)):
+            self.skew = now - m["t"]
+        m["t"] = now
+        self.m = m
 
     def fresh(self, stale):
         return self.connected and self.m and time.time() - self.m.get("t", 0) < stale
@@ -185,9 +206,9 @@ class Master(Node):
                     if not line:
                         break
                     try:
-                        self.m = json.loads(line)
+                        self.measured(json.loads(line))
                         self.d.kick()
-                    except ValueError:
+                    except (ValueError, AttributeError):
                         pass
             except Exception as e:
                 log("master watch:", e)
@@ -208,15 +229,18 @@ class Worker(Node):
         self.d, self.w = d, w
         self.conns = []
         self.home = ""
-        self.ready = {}              # project root -> "ready" | "preparing" | "failed: why" | "occupied"
+        self.ready = {}              # project root -> "ready" | "preparing" | "failed: why" | "occupied" (English)
+        self.ready_said = {}         # project root -> a failure as people read it / 사람이 읽는 실패 이유
         self.ready_t = {}
         self.deps = {}               # project root -> {lock: hash} installed / 설치한 잠금 파일 해시
         self.syncing = {}            # project root -> (start time, future) / 진행 중인 sync
-        self.installing = {}         # spec -> "queued" | "installing" | "failed: why" | "done"
+        self.installing = {}         # spec -> "queued" | "installing" | "failed: why" | "done" (English)
+        self.install_said = {}       # spec -> a failure as people read it / 사람이 읽는 실패 이유
         self.install_q = asyncio.Queue()
         self.open_lock = asyncio.Lock()
         self.forwards = set()        # ("R", port) / ("L", local, remote)
         self.docker_sock = None
+        self.docker_t = 0            # when the engine last did not answer / 엔진이 마지막으로 답하지 않은 때
         self.docker_owned = set()    # container ids swarm jobs made / swarm 작업이 만든 컨테이너
         self.docker_windows = []     # [start, end or None] of Docker jobs / Docker 작업이 돈 구간
         self.relays = {}             # port -> Relay
@@ -408,7 +432,8 @@ class Worker(Node):
                 self.problem = ""
                 backoff = 2
                 log(self.name, "connected")
-                asyncio.ensure_future(self.after_connect())
+                self.stop_loops()
+                self.loops.append(asyncio.ensure_future(self.after_connect()))
                 while True:
                     try:
                         line = await asyncio.wait_for(watch.stdout.readline(), self.d.cfg["limits"]["stale_s"])
@@ -417,8 +442,8 @@ class Worker(Node):
                     if not line:
                         raise ConnectionError(_("watch ended"))
                     try:
-                        self.m = json.loads(line)
-                    except ValueError:
+                        self.measured(json.loads(line))
+                    except (ValueError, AttributeError):
                         continue
                     if not self.conns or not self.conns[0].alive():
                         raise ConnectionError(_("connection 0 closed"))
@@ -426,6 +451,7 @@ class Worker(Node):
                     self.d.kick()
             except asyncio.CancelledError:
                 self.connected = False
+                self.stop_loops()
                 if watch and watch.returncode is None:
                     watch.kill()
                 self.close_conns()
@@ -437,6 +463,7 @@ class Worker(Node):
                 else:
                     log(self.name, "cannot connect:", e)
             self.connected = False
+            self.stop_loops()
             self.m = {}
             if watch and watch.returncode is None:
                 watch.kill()
@@ -458,21 +485,38 @@ class Worker(Node):
             except asyncio.TimeoutError:
                 backoff = min(backoff * 2, 60)
 
+    def docker_roots(self):
+        """Projects whose Docker commands go to this worker's engine. / Docker 명령이 이 일꾼의 엔진으로 가는 프로젝트"""
+        return [r for r, e in self.d.docker_homes.items() if e[0] == self.name]
+
+    def stop_loops(self):
+        """End the loops of the last connection, so a quick reconnect does not run two of each.
+        지난 연결의 루프를 끝낸다. 빨리 다시 붙어도 둘씩 돌지 않게."""
+        for t in self.loops:
+            t.cancel()
+        self.loops = []
+
     async def after_connect(self):
         # orphans from before the drop, extra connections, eager installs / 끊기기 전 고아, 연결 더 열기, 미리 설치
+        self.loops.append(asyncio.ensure_future(self.install_loop()))
         await self.agent("reap", timeout=30)
         await self.move_copies()
         await self.learn_addrs()
         await self.setup_beacon()
         if C.is_tailscale(C.addr_of(self.w["host"])):
-            asyncio.ensure_future(self.prefer_lan())
+            self.loops.append(asyncio.ensure_future(self.prefer_lan()))
         for _x in range(self.d.cfg["limits"]["start_conns"] - 1):
             await self.grow()
         if self.d.cfg["install"]["mode"] == "eager":
             for t in ALL_TOOLS:
                 if self.d.master.tools.get(t) and not self.tools.get(t):
                     self.request_install(t)
-        asyncio.ensure_future(self.install_loop())
+        if self.docker_owned or self.docker_roots():
+            # containers of swarm's Docker jobs may still run: their ports come back without waiting for the next
+            # Docker job (the engine is not started for this) / swarm Docker 작업의 컨테이너가 아직 돌 수 있다:
+            # 다음 Docker 작업을 기다리지 않고 포트를 다시 연다 (이것 때문에 엔진을 켜지는 않는다)
+            if await self.docker(start=False):
+                asyncio.ensure_future(self.d.docker_ports(self))
 
     async def move_copies(self):
         """Once: copies made before they went under ~/hivemux-swarm.noindex (the same path as on the master, or
@@ -642,8 +686,11 @@ class Worker(Node):
 
     def request_install(self, tool):
         spec = self.d.specs.get(tool)
-        if not spec:
-            return False
+        return bool(spec) and self.queue_install(spec)
+
+    def queue_install(self, spec):
+        """Put spec in the install queue once: not again while it is queued or installing, done, or failed less than
+        10 minutes ago. / 설치 줄에 한 번만 넣는다: 줄에 있거나 설치 중이거나 끝났거나 10분 안에 실패했으면 다시 넣지 않는다."""
         if self.installing.get(spec) in ("queued", "installing", "done"):
             return True
         if (self.installing.get(spec) or "").startswith("failed") and \
@@ -653,49 +700,79 @@ class Worker(Node):
         self.install_q.put_nowait(spec)
         return True
 
+    def install_failed(self, spec, why):
+        self.installing[spec], self.install_said[spec] = failed(why)
+        self.ready_t["install:" + spec] = time.time()
+
     async def install_loop(self):
         while self.connected:
             try:
                 spec = await asyncio.wait_for(self.install_q.get(), 5)
             except asyncio.TimeoutError:
                 continue
-            if spec.startswith("mise:") and not self.tools.get("_mise"):
-                # mise first, the way the master has it: with brew / mise 부터. 마스터처럼 brew 로
-                self.installing[spec] = "installing"
-                log(self.name, "install brew:mise (for %s)" % spec)
-                rc, _x, err = await self.agent("install", "brew:mise", timeout=1800)
-                await self.refresh_tools()
-                if not self.tools.get("_mise"):
-                    self.installing[spec] = "failed: " + _("could not install mise: %s",
-                                                             (err.strip().splitlines() or ["exit %d" % rc])[-1][:200])
-                    self.ready_t["install:" + spec] = time.time()
-                    log(self.name, "install", spec, self.installing[spec])
-                    self.d.kick()
-                    continue
-            if spec.startswith("mise:"):
-                # already there? mise where answers without installing / 이미 있나
-                plugin_ver = spec[5:]
-                # one argument: ssh hands it to the worker's shell as it is / 인자 하나: ssh 가 일꾼 셸에 그대로 넘긴다
-                rc, _x, _x = await run(self.ssh() + [
-                    "PATH=$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:$PATH; "
-                    "command -v mise >/dev/null && mise where %s" % shlex.quote(plugin_ver)], timeout=30)
-                if rc == 0:
-                    self.installing[spec] = "done"
-                    self.d.kick()
-                    continue
-            self.installing[spec] = "installing"
-            log(self.name, "install", spec)
-            rc, _x, err = await self.agent("install", spec, timeout=1800)
-            self.installing[spec] = "done" if rc == 0 else "failed: %s" % (err.strip().splitlines() or ["exit %d" % rc])[-1][:200]
-            await self.refresh_tools()
-            # installed is not enough: the tool has to be found now (a keg-only formula is not on PATH)
-            # 설치로 끝이 아니다: 이제 도구가 보여야 한다 (keg-only 포뮬러는 PATH 에 없다)
-            lost = [t for t, sp in self.d.specs.items() if sp == spec and not self.tools.get(t)]
-            if rc == 0 and lost:
-                self.installing[spec] = "failed: " + _("installed, but %s is still not found", lost[0])
-            self.ready_t["install:" + spec] = time.time()
-            log(self.name, "install", spec, self.installing[spec])
+            try:
+                await self.install(spec)
+            except asyncio.CancelledError:
+                self.requeue(spec)
+                raise
+            except Exception as e:
+                # the connection went under it: the spec waits in the queue for the next one
+                # 연결이 끊겼다: 다음 연결을 위해 줄에서 기다린다
+                log(self.name, "install", spec, "put back:", e)
+                self.requeue(spec)
+                await asyncio.sleep(5)
             self.d.kick()
+
+    def requeue(self, spec):
+        if self.installing.get(spec) in ("queued", "installing"):
+            self.installing[spec] = "queued"
+            self.install_q.put_nowait(spec)
+
+    async def call_install(self, spec):
+        """The agent's install, in English for the state; a connection that is not there raises.
+        에이전트의 install. 상태에 남길 영어로. 연결이 없으면 예외."""
+        if not self.conns or not self.conns[0].alive():
+            raise ConnectionError("not connected")
+        rc, _x, err = await self.agent("install", spec, timeout=1800, lang="en")
+        if rc == 255 and not (self.conns and self.conns[0].alive()):
+            raise ConnectionError("not connected")
+        return rc, (err.strip().splitlines() or ["exit %d" % rc])[-1][:200]
+
+    async def install(self, spec):
+        if spec.startswith("mise:") and not self.tools.get("_mise"):
+            # mise first, the way the master has it: with brew / mise 부터. 마스터처럼 brew 로
+            self.installing[spec] = "installing"
+            log(self.name, "install brew:mise (for %s)" % spec)
+            rc, last = await self.call_install("brew:mise")
+            await self.refresh_tools()
+            if not self.tools.get("_mise"):
+                self.install_failed(spec, _("could not install mise: %s", last))
+                log(self.name, "install", spec, self.installing[spec])
+                return
+        if spec.startswith("mise:"):
+            # already there? mise where answers without installing / 이미 있나
+            plugin_ver = spec[5:]
+            rc, _x, _x = await run(self.ssh() + [C.sh_c(
+                "PATH=$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:$PATH; "
+                "command -v mise >/dev/null && mise where %s" % shlex.quote(plugin_ver))], timeout=30)
+            if rc == 0:
+                self.installing[spec] = "done"
+                return
+        self.installing[spec] = "installing"
+        log(self.name, "install", spec)
+        rc, last = await self.call_install(spec)
+        if rc == 0:
+            self.installing[spec] = "done"
+        else:
+            self.install_failed(spec, last)
+        await self.refresh_tools()
+        # installed is not enough: the tool has to be found now (a keg-only formula is not on PATH)
+        # 설치로 끝이 아니다: 이제 도구가 보여야 한다 (keg-only 포뮬러는 PATH 에 없다)
+        lost = [t for t, sp in self.d.specs.items() if sp == spec and not self.tools.get(t)]
+        if rc == 0 and lost:
+            self.install_failed(spec, _("installed, but %s is still not found", lost[0]))
+        self.ready_t["install:" + spec] = time.time()
+        log(self.name, "install", spec, self.installing[spec])
 
     # ---------------------------------------------------------- copies / 사본
     def rpath(self, path):
@@ -753,8 +830,13 @@ class Worker(Node):
                 f.write("\0".join(files).encode("utf-8", "surrogateescape"))
                 lst = f.name
             try:
+                # prune first: what the last list had and this one does not goes, and a folder that is now a file
+                # or a link (or the other way) is out of rsync's way / 먼저 지운다: 지난 목록에만 있던 것, 그리고 파일이나
+                # 링크가 된 폴더 (또는 반대) 를 rsync 앞에서 치운다
+                rc, err = await self.prune(dest, files)
                 argv = base + ["-0", "--files-from=" + lst, root + "/", C.rsync_remote(self.w["host"], dest + "/")]
-                rc, _x, err = await run(argv, timeout=900)
+                if rc == 0:
+                    rc, _x, err = await run(argv, timeout=900)
                 if rc != 0 and b"No such file" in err:
                     # a file went away between the list and the copy (a build, an editor): list again, once
                     # 목록과 복사 사이에 파일이 사라졌다 (빌드, 편집기): 한 번 다시 목록을 만든다
@@ -763,18 +845,19 @@ class Worker(Node):
                         raise RuntimeError("sync failed: could not list the files again")
                     with open(lst, "wb") as f:
                         f.write("\0".join(files).encode("utf-8", "surrogateescape"))
-                    rc, _x, err = await run(argv, timeout=900)
+                    rc, err = await self.prune(dest, files)
+                    if rc == 0:
+                        rc, _x, err = await run(argv, timeout=900)
             finally:
                 os.unlink(lst)
-            if rc == 0:
-                prc, _x, perr = await self.agent("prune", "--dir", dest,
-                                                stdin="\0".join(files).encode("utf-8", "surrogateescape"),
-                                                timeout=120)
-                if prc != 0:
-                    rc, err = prc, perr.encode()
         if rc != 0:
             raise RuntimeError("sync failed: %s" % err.decode(errors="replace").strip()[-300:])
         log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "%s files" % (len(files) if files else "walk"))
+
+    async def prune(self, dest, files):
+        rc, _x, err = await self.agent("prune", "--dir", dest, stdin="\0".join(files).encode("utf-8", "surrogateescape"),
+                                      timeout=120)
+        return rc, err.encode()
 
     async def check_copy(self, root):
         """A run found no folder: if the whole copy is gone, make it again before the next job; a folder git does
@@ -795,6 +878,9 @@ class Worker(Node):
             return
         self.ready[root] = "preparing"
         self.ready_t[root] = time.time()
+        # the copy is made now, so housekeeping and remove know it, used or not / 사본은 지금 생긴다: 쓰든 안 쓰든 정리가 안다
+        self.used_roots[root] = time.time()
+        self.save()
         try:
             dest = self.rpath(root)
             rc, data, err = await self.agent("prep", "--dir", dest, timeout=30)
@@ -817,10 +903,14 @@ class Worker(Node):
             self.ready[root] = "ready"
             log(self.name, "ready for", root)
         except Exception as e:
-            self.ready[root] = "failed: %s" % str(e)[:300]
+            self.copy_failed(root, e)
             log(self.name, "prepare", root, "failed:", e)
         self.ready_t[root] = time.time()
         self.d.kick()
+
+    def copy_failed(self, root, e):
+        self.ready[root], self.ready_said[root] = failed(e)
+        self.ready_t[root] = time.time()
 
     async def install_deps(self, root):
         dest = self.rpath(root)
@@ -829,9 +919,15 @@ class Worker(Node):
             tool = C.tools_for(cmd.split()[0])
             for t in tool:
                 bad = self.tool_ok(t)
+                if bad and self.d.cfg["install"]["mode"] in ("on-demand", "eager"):
+                    self.request_install(t)
+                # an install on its way (or a check that it is there): wait for it rather than fail and wait for the
+                # retry / 오는 중인 설치 (또는 있는지 확인): 실패하고 재시도를 기다리는 대신 그것을 기다린다
+                spec = self.d.specs.get(t)
+                while bad and spec and self.installing.get(spec) in ("queued", "installing") and self.connected:
+                    await asyncio.sleep(1)
+                    bad = self.tool_ok(t)
                 if bad:
-                    if self.d.cfg["install"]["mode"] in ("on-demand", "eager"):
-                        self.request_install(t)
                     raise RuntimeError(_("%s needs %s first (%s)", cmd.split()[0], t, bad))
             env = C.spec_env(self.d.specs.get(t) for t in tool)
             sub = os.path.dirname(lock)   # client/package-lock.json fills client/node_modules
@@ -869,19 +965,24 @@ class Worker(Node):
         log(self.name, "forward", spec, "failed:", err.decode(errors="replace").strip())
         return False
 
-    async def docker(self):
-        """The worker's engine socket, forwarded to a socket on the master. / 일꾼 엔진 소켓을 마스터로"""
+    async def docker(self, start=True):
+        """The worker's engine socket, forwarded to a socket on the master. start: start an engine that is installed
+        but not running. / 일꾼 엔진 소켓을 마스터로. start: 설치됐지만 꺼진 엔진을 켠다."""
         if self.docker_sock and os.path.exists(self.docker_sock):
             return self.docker_sock
         engine = self.w.get("docker", "auto")
-        rc, data, _x = await self.agent("docker-sock", engine, timeout=120)
+        # longer than the agent's own wait for an engine to start (up to about 150 s)
+        # 에이전트가 엔진이 켜지길 기다리는 시간 (최대 150초쯤) 보다 길게
+        rc, data, _x = await self.agent("docker-sock", engine, *([] if start else ["--no-start"]), timeout=240)
         if not data.get("sock"):
+            if not start:
+                return None
             if self.d.cfg["install"]["mode"] in ("on-demand", "eager") and engine in ("auto", "orbstack") and \
                     not self.tools.get("_docker") and not self.tools.get("_orb"):
                 # nothing there yet: OrbStack is the light one on a Mac / 아무것도 없으면 Mac 에서 가벼운 OrbStack
-                self.installing.setdefault("cask:orbstack", "queued")
-                self.install_q.put_nowait("cask:orbstack")
+                self.queue_install("cask:orbstack")
             self.docker_ok = False
+            self.docker_t = time.time()
             return None
         local = os.path.join(C.DATA, "docker", "%s.sock" % self.name)
         os.makedirs(os.path.dirname(local), exist_ok=True)
@@ -977,6 +1078,7 @@ class Daemon:
         self.specs = {}              # tool -> install spec on the master / 마스터에서 도구의 설치 방법
         self.ports = {}              # master port -> (node name, job or "docker", Relay or None)
         self.jobs = {}               # job id -> dict
+        self.docker_homes = C.read_json(C.DOCKER_HOMES, {}) or {}   # project root -> [node, time of its last Docker command]
         self._kick = asyncio.Event()
         self.started = time.time()
         self.code = C.code_version()  # the code this one runs; C.agent_body() is read now too / 이 프로세스가 도는 코드
@@ -1086,14 +1188,38 @@ class Daemon:
                     self.specs[t] = spec
 
     # ---------------------------------------------------------- choosing / 고르기
+    def docker_home(self, root):
+        """The computer whose engine has a project's containers and images: where its last Docker command ran, for
+        a day. / 프로젝트의 컨테이너와 이미지가 있는 엔진의 컴퓨터: 마지막 Docker 명령이 돈 곳 (하루 동안)."""
+        ent = self.docker_homes.get(root) if root else None
+        if ent and time.time() - ent[1] < C.DOCKER_HOME_S and ent[0] in {n.name for n in self.nodes()}:
+            return ent[0]
+        return None
+
+    def set_docker_home(self, root, name):
+        self.docker_homes = {r: e for r, e in self.docker_homes.items() if time.time() - e[1] < C.DOCKER_HOME_S}
+        self.docker_homes[root] = [name, time.time()]
+        try:
+            C.write_json(C.DOCKER_HOMES, self.docker_homes)   # the hook reads it / 훅이 읽는다
+        except OSError as e:
+            log("docker homes:", e)
+
     def choose(self, p):
-        """(node, why-not dict) for a pending request: the best that fits now, or None.
-        대기 요청에 맞는 가장 좋은 컴퓨터, 없으면 None. 왜 안 되는지도 돌려준다."""
+        """(node, why-not dict) for a pending request: the best that fits now, or None. p.never: computers that can
+        never take it (a tool they cannot get, too small), with why.
+        대기 요청에 맞는 가장 좋은 컴퓨터, 없으면 None. 왜 안 되는지도 돌려준다. p.never: 이 요청을 결코 못 받는 컴퓨터와 이유
+        (구할 수 없는 도구, 너무 작음)."""
         req, cfg = p.req, self.cfg
         est = req["est"]
         root = req.get("root")
-        why, best = {}, None
-        for n in self.nodes():
+        why, best, never = {}, None, {}
+        p.never = never
+        nodes = self.nodes()
+        if req.get("on") == C.MASTER_NAME and self.master not in nodes:
+            nodes = [self.master] + nodes   # a line that has to run here / 여기서 돌아야 하는 줄
+        # a project's Docker commands go to the engine that has its containers / 프로젝트의 Docker 명령은 컨테이너가 있는 엔진으로
+        home = self.docker_home(root) if req["kind"] == "docker" and not req.get("on") else None
+        for n in nodes:
             if req.get("on") and n.name != req["on"]:
                 continue
             if n.name in req.get("exclude", []):
@@ -1117,18 +1243,16 @@ class Daemon:
             if not n.master:
                 if not root and req["kind"] != "docker":
                     # no project, so no copy there to run in / 프로젝트가 없으니 거기엔 돌 사본도 없다
-                    why[n.name] = _("not in a project swarm sends out")
+                    why[n.name] = never[n.name] = _("not in a project swarm sends out")
                     continue
                 if req["kind"] == "docker" and req.get("binds"):
                     # its mounts name folders of the master / 마운트가 마스터의 폴더를 가리킨다
-                    why[n.name] = _("mounts folders of the master")
+                    why[n.name] = never[n.name] = _("mounts folders of the master")
                     continue
                 if req["kind"] == "docker":
-                    if n.docker_ok is False and not req.get("on"):
+                    # an engine that did not answer is asked again after 5 minutes / 답하지 않은 엔진은 5분 뒤 다시 묻는다
+                    if n.docker_ok is False and not req.get("on") and time.time() - n.docker_t < 300:
                         why[n.name] = _("no Docker engine")
-                        continue
-                    if root and n.ready.get(root) != "ready":
-                        why[n.name] = _("copy %s", copy_word(n.ready.get(root)))
                         continue
                 else:
                     bad = ""
@@ -1137,12 +1261,17 @@ class Daemon:
                         if bad:
                             if cfg["install"]["mode"] in ("on-demand", "eager"):
                                 n.request_install(t)
+                            spec = self.specs.get(t)
+                            if not (spec and n.installing.get(spec) in ("queued", "installing")):
+                                never[n.name] = bad   # nothing on its way will mend it / 오는 중인 것으로 고쳐지지 않는다
                             break
                     if bad:
                         why[n.name] = bad
                         continue
                 if root and n.ready.get(root) != "ready":
-                    why[n.name] = _("copy %s", copy_word(n.ready.get(root)))
+                    why[n.name] = _("copy %s", copy_word(n.ready.get(root), n.ready_said.get(root)))
+                    if n.ready.get(root) == "occupied":
+                        never[n.name] = why[n.name]
                     continue
                 if not n.slot():
                     asyncio.ensure_future(n.grow())
@@ -1150,14 +1279,18 @@ class Daemon:
                     continue
             cc, mc = n.caps(cfg)
             cpu, mem, _x = n.used()
+            # a job used to more cores than this computer has takes all of it, not none / 코어가 모자라면 전부를 쓴다
+            ecpu = min(est["cpu"], cc)
             if mem + est["mem"] > mc:
                 why[n.name] = _("memory (%.1f + %.1f > %.1f GB)", mem, est["mem"], mc)
+                if est["mem"] > mc:
+                    never[n.name] = why[n.name]
                 continue
-            if cpu + est["cpu"] > cc + 0.01:
-                why[n.name] = _("cores busy (%.1f + %.1f > %.1f)", cpu, est["cpu"], cc)
+            if cpu + ecpu > cc + 0.01:
+                why[n.name] = _("cores busy (%.1f + %.1f > %.1f)", cpu, ecpu, cc)
                 continue
             disk_room = max(n.m.get("disk_free", 0) - cfg["limits"]["min_disk_gb"], 0.1)
-            score = max((cpu + est["cpu"]) / cc, (mem + est["mem"]) / mc, est["disk"] / disk_room)
+            score = max((cpu + ecpu) / cc, (mem + est["mem"]) / mc, est["disk"] / disk_room)
             if root and time.time() - n.last_project.get(root, 0) < 3600:
                 score -= 0.1
             if req["kind"] == "docker" and root and time.time() - n.docker_projects.get(root, 0) < 12 * 3600:
@@ -1167,12 +1300,13 @@ class Daemon:
         return (best[1] if best else None), why
 
     def give_cores(self, n, est):
-        """Cores a job may use: its estimate, more when the computer is idle (up to half of it).
-        작업이 쓸 코어: 예상치, 컴퓨터가 한가하면 더 (최대 절반)."""
+        """Cores a job may use: its estimate, more when the computer is idle (up to half of it); never more than the
+        computer has. 작업이 쓸 코어: 예상치, 컴퓨터가 한가하면 더 (최대 절반). 컴퓨터가 가진 것보다 많이는 아니다."""
         cc, _x = n.caps(self.cfg)
         cpu, _x, _x = n.used()
-        free = max(cc - cpu - est["cpu"], 0)
-        return max(1.0, min(est["cpu"] + free * 0.5, max(est["cpu"], cc * 0.5)))
+        ecpu = min(est["cpu"], cc)
+        free = max(cc - cpu - ecpu, 0)
+        return min(cc, max(1.0, min(ecpu + free * 0.5, max(ecpu, cc * 0.5))))
 
     async def dispatch(self):
         """Hand out what fits, projects taking turns; past queue_wait_s, the master takes it anyway.
@@ -1210,10 +1344,23 @@ class Daemon:
                 log("choose:", p.req.get("id"), traceback.format_exc())
                 node, why = self.master, {"note": _("could not choose a computer: running on the master")}
             waited = time.time() - p.t
-            if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and not p.req.get("on"):
-                if "master" not in p.req.get("exclude", []) or not self.workers:
+            on = p.req.get("on")
+            if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and not on:
+                if C.MASTER_NAME not in p.req.get("exclude", []) or not self.workers:
                     node = self.master
                     why["note"] = _("waited %.0fs: running on the master anyway", waited)
+            if node is None and on and waited >= self.cfg["limits"]["queue_wait_s"]:
+                # asked for one computer that can never take it: say so instead of waiting forever
+                # 결코 받을 수 없는 컴퓨터 하나만 시켰다: 끝없이 기다리는 대신 알린다
+                never = None
+                if on not in {n.name for n in self.nodes()} | {C.MASTER_NAME}:
+                    never = _("there is no computer named %s", on)
+                elif on in getattr(p, "never", {}):
+                    never = p.never[on]
+                if never:
+                    self.queue.remove(p)
+                    p.fut.set_result((None, {"never": never}))
+                    continue
             if node is None:
                 if not p.req.get("on"):
                     # a request kept for one computer does not hold back the rest of its project
@@ -1233,7 +1380,7 @@ class Daemon:
             p.req["id"] = jid
             # the reservation is the estimate; the job may use more threads while the computer is idle
             # 잡아 두는 것은 예상치. 컴퓨터가 한가하면 작업은 스레드를 더 쓴다
-            res = Res(jid, est["cpu"], est["mem"], est["disk"])
+            res = Res(jid, min(est["cpu"], node.caps(self.cfg)[0]), est["mem"], est["disk"])
             res.give = self.give_cores(node, est)
             node.reserved[jid] = res
             if not node.master:
@@ -1342,6 +1489,9 @@ class Daemon:
                     gone.cancel()
                     await asyncio.wait([gone])   # let the read end before anyone reads again / 읽기가 끝나게
             node, why = p.fut.result()
+            if node is None:
+                await send(w, {"op": "failed", "text": _("%s cannot run this job: %s", msg["on"], why["never"])})
+                return None
             job = {"id": msg["id"], "node": node.name, "root": root, "project": msg.get("project", ""), "key": key,
                    "kind": msg["kind"], "t": time.time(), "ports": set(), "cmd": msg["cmd"][:200],
                    "waited": time.time() - p.t}
@@ -1404,8 +1554,7 @@ class Daemon:
             log(node.name, "could not take", jid, ":", e)
             self.release(job)
             if root and "sync" in str(e):
-                node.ready[root] = "failed: %s" % str(e)[:200]
-                node.ready_t[root] = time.time()
+                node.copy_failed(root, e)
             if msg.get("on"):
                 # asked for this computer only: say so instead of waiting for it forever
                 # 이 컴퓨터만 시켰다: 끝없이 기다리는 대신 알린다
@@ -1566,11 +1715,19 @@ class Daemon:
                 "nodes": [dict(n.state(self.cfg), **({} if n.master else {
                     "host": n.w["host"], "conns": [{"path": os.path.basename(c.path), "sessions": c.sessions,
                                                     "alive": c.alive()} for c in n.conns],
-                    "ready": {k: v or "starting" for k, v in n.ready.items()}, "installing": n.installing, "docker": n.docker_ok, "beacon": n.beacon,
+                    # English for scripts; *_text: failures as people read them / 스크립트에는 영어, *_text 는 사람이 읽는 말
+                    "ready": {k: v or "starting" for k, v in n.ready.items()},
+                    "ready_text": {k: str(n.ready_said[k]) for k, v in n.ready.items()
+                                   if (v or "").startswith("failed") and k in n.ready_said},
+                    "installing": dict(n.installing),
+                    "installing_text": {k: str(n.install_said[k]) for k, v in n.installing.items()
+                                        if v.startswith("failed") and k in n.install_said},
+                    "docker": n.docker_ok, "beacon": n.beacon,
                     "missing": [t for t in ALL_TOOLS if self.master.tools.get(t) and n.tool_ok(t)]}))
                     for n in self.nodes()],
                 "queue": [{"cmd": p.req["cmd"][:80], "project": p.req["project"], "wait": round(time.time() - p.t, 1),
-                           "why": getattr(p, "why", {})} for p in self.queue],
+                           "why": {k: str(swarm_i18n.en(v)) for k, v in getattr(p, "why", {}).items()},
+                           "why_text": {k: str(v) for k, v in getattr(p, "why", {}).items()}} for p in self.queue],
                 "ports": {str(k): {"node": v[0], "owner": v[1]} for k, v in self.ports.items()},
                 "specs": self.specs}
 

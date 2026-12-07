@@ -21,8 +21,8 @@ hivemux swarm 일꾼 에이전트: 파일 하나. 마스터가 ssh 로 보내며
                                      (a checkout of your own at the same path stays untouched)
                                      사본 폴더를 만든다. swarm 사본이 아닌 파일이 있으면 거절 (같은 경로의 내 작업은 그대로)
   ports PGID                         JSON: TCP ports the process group listens on / 프로세스 그룹이 듣는 TCP 포트
-  docker-sock ENGINE                 JSON: the engine socket to use: auto | orbstack | docker
-                                     쓸 엔진 소켓: auto | orbstack | docker
+  docker-sock ENGINE [--no-start]    JSON: the engine socket to use: auto | orbstack | docker; --no-start: only
+                                     one already running / 쓸 엔진 소켓. --no-start: 이미 도는 것만
   prune --dir DIR                    stdin: the synced file list (NUL separated); delete files the last list had
                                      and this one does not (files made on the worker, node_modules..., stay)
                                      표준 입력: 맞춘 파일 목록 (NUL 구분). 지난 목록에 있고 이번에 없는 파일만 지운다
@@ -444,6 +444,11 @@ def clear_results(root, rels):
             pass
 
 
+def others_in(root, job):
+    """Jobs still running in the copy at root, besides job. / root 의 사본에서 아직 도는 다른 작업"""
+    return [j for j in live_jobs() if j.get("root") == root and j.get("job") != job]
+
+
 def cmd_exec(args):
     o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear", "cmd", "beat"})
     cmd = " ".join(rest) if len(rest) != 1 else rest[0]
@@ -469,17 +474,20 @@ def cmd_exec(args):
     env = tool_env(extra, front)
     if venv:
         env.pop("PYTHONHOME", None)
-    if root and o.get("clear"):
-        clear_results(root, json.loads(o["clear"]))
     mkdirs(JOBS)
     closed = stdin_closed_event()
     t0 = time.time()
-    p = subprocess.Popen(shell_argv(cmd, front), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                         start_new_session=True)
     jf = os.path.join(JOBS, job + ".json")
-    with open(jf, "w") as f:
-        json.dump({"job": job, "pid": p.pid, "pgid": p.pid, "agent": os.getpid(), "cwd": cwd, "cmd": cmd,
-                   "started": t0, "start": started_at(p.pid), "boot": boot_id()}, f)
+    # one job at a time clears and starts in a copy: results go only while no other job there may be making its own
+    # 사본마다 한 번에 하나씩 지우고 시작한다: 거기서 다른 작업이 제 결과를 만들고 있을 수 있으면 지우지 않는다
+    with Lock("copy-" + hashlib.sha1((root or cwd).encode()).hexdigest()):
+        if root and o.get("clear") and not others_in(root, job):
+            clear_results(root, json.loads(o["clear"]))
+        p = subprocess.Popen(shell_argv(cmd, front), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                             start_new_session=True)
+        with open(jf, "w") as f:
+            json.dump({"job": job, "pid": p.pid, "pgid": p.pid, "agent": os.getpid(), "cwd": cwd, "cmd": cmd,
+                       "root": root, "started": t0, "start": started_at(p.pid), "boot": boot_id()}, f)
     if o.get("ports") == "1":
         # a long-running job: say which ports its group listens on, whenever that changes
         # 오래 도는 작업: 그룹이 듣는 포트가 바뀔 때마다 알린다
@@ -708,6 +716,28 @@ def cmd_prune(args):
                     parent = os.path.dirname(parent)
         except OSError:
             pass
+    # out of rsync's way (it cannot put a file or link where a folder is): a folder where a listed file or link goes,
+    # a file or link where a listed path needs a folder (a folder became a link, a file a folder)
+    # rsync 앞에서 치운다 (폴더 자리에 파일이나 링크를 못 둔다): 목록의 파일·링크 자리에 있는 폴더, 목록의 경로가 폴더를
+    # 지나야 하는 자리에 있는 파일이나 링크 (폴더가 링크로, 파일이 폴더로 바뀐 것)
+    checked = set()
+    for rel in new:
+        if rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        parts = rel.split("/")
+        try:
+            for i in range(1, len(parts)):
+                sub = "/".join(parts[:i])
+                if sub not in checked:
+                    checked.add(sub)
+                    q = os.path.join(d, sub)
+                    if os.path.islink(q) or (os.path.lexists(q) and not os.path.isdir(q)):
+                        os.unlink(q)
+            p = os.path.join(d, rel)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+        except OSError:
+            pass
     with open(mf, "w", encoding="utf-8", errors="surrogateescape") as f:
         f.write("\0".join(sorted(new)))
     copies = read_json(COPIES, {}) or {}
@@ -750,16 +780,39 @@ def cmd_same(args):
 COPY_MARK = ".hivemux-swarm-copy"
 
 
+def in_copy(d):
+    """d lies inside another swarm copy (a project inside a project): it is swarm's too.
+    d 가 다른 swarm 사본 안에 있다 (프로젝트 안의 프로젝트): 그것도 swarm 의 것이다."""
+    up = os.path.dirname(os.path.realpath(d))
+    while up != os.path.dirname(up):
+        if os.path.isfile(os.path.join(up, COPY_MARK)):
+            return True
+        up = os.path.dirname(up)
+    return False
+
+
+def only_copies(d):
+    """Everything in d is inside swarm copies (projects inside it synced first), or nothing is there.
+    d 안의 모든 것이 swarm 사본 안에 있다 (안쪽 프로젝트가 먼저 맞춰졌다). 아무것도 없어도 그렇다."""
+    for dirpath, dirnames, filenames in os.walk(d):
+        if dirpath != d and COPY_MARK in filenames:
+            dirnames[:] = []
+            continue
+        if [f for f in filenames if f != ".DS_Store"]:
+            return False
+    return True
+
+
 def cmd_prep(args):
     o, _x = parse_opts(args, {"dir"})
     d = os.path.expanduser(o["dir"])
     mark = os.path.join(d, COPY_MARK)
-    if os.path.isdir(d) and not os.path.exists(mark):
+    if os.path.isdir(d) and not os.path.exists(mark) and not in_copy(d):
         try:
-            entries = [e for e in os.listdir(d) if e != ".DS_Store"]
+            ours = only_copies(d)
         except OSError:
-            entries = ["?"]
-        if entries:
+            ours = False
+        if not ours:
             print(json.dumps({"prep": "occupied", "dir": d}))
             return 3
     os.makedirs(d, exist_ok=True)
@@ -825,6 +878,8 @@ def sock_answers(path):
 
 
 def cmd_docker_sock(args):
+    start = "--no-start" not in args
+    args = [a for a in args if a != "--no-start"]
     engine = (args[0] if args else "auto").lower()
     order = {"auto": ["orbstack", "docker"], "orbstack": ["orbstack"], "docker": ["docker"]}.get(engine, ["orbstack", "docker"])
     found = []
@@ -838,6 +893,8 @@ def cmd_docker_sock(args):
     # an engine that is installed but not running: start it (OrbStack starts headless with `orb start`)
     # 설치됐지만 꺼진 엔진: 켠다 (OrbStack 은 `orb start` 로 창 없이 켜진다)
     env = tool_env()
+    if not start:
+        order = []
     if "orbstack" in order and shutil.which("orb", path=env["PATH"]):
         subprocess.run(["orb", "start"], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
         p = DOCKER_SOCKS["orbstack"][0]

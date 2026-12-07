@@ -928,10 +928,10 @@ def cmd_doctor(_argv):
                 line(False, _("%s: %s already holds files that are not a swarm copy (your own checkout?). Set "
                               "root for this worker in %s", n["name"], root, C.CONF))
             elif s.startswith("failed"):
-                line(False, _("%s copy of %s: %s", n["name"], root, s))
+                line(False, _("%s copy of %s: %s", n["name"], root, (n.get("ready_text") or {}).get(root) or s))
         for spec, s in (n.get("installing") or {}).items():
             if s.startswith("failed"):
-                line(False, _("%s install %s: %s", n["name"], spec, s))
+                line(False, _("%s install %s: %s", n["name"], spec, (n.get("installing_text") or {}).get(spec) or s))
         if (n.get("m") or {}).get("disk_free", 99) < cfg["limits"]["min_disk_gb"]:
             line(False, _("%s disk below %s GB", n["name"], cfg["limits"]["min_disk_gb"]))
     return 0 if ok else 1

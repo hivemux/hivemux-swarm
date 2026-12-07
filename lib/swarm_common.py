@@ -34,6 +34,10 @@ KEY = os.path.join(DATA, "id_ed25519")  # swarm's own ssh key / swarm 전용 ssh
 # different machine at its old address is refused / 일꾼 호스트 키. 주소가 아니라 이름으로 적어 둔다: 주소가 바뀌어도
 # 알아보고, 옛 주소에 있는 다른 기계는 거절한다
 KNOWN = os.path.join(DATA, "known_hosts")
+# where each project's Docker commands go: the engine that has its containers (the scheduler writes, the hook reads)
+# 프로젝트마다 Docker 명령이 가는 곳: 컨테이너가 있는 엔진 (배정 담당이 쓰고 훅이 읽는다)
+DOCKER_HOMES = os.path.join(DATA, "docker-homes.json")
+DOCKER_HOME_S = 86400
 PROJECT_FILE = ".hivemux-swarm.toml"
 
 

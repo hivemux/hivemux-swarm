@@ -56,9 +56,21 @@ def state_label(k):
             "bad": _("unreachable")}[k]
 
 
-def state_word(s):
+def said(n):
+    """{English state: as people read it} for a computer's failed copies and installs (status's *_text).
+    컴퓨터의 실패한 사본과 설치의 {영어 상태: 사람이 읽는 말} (status 의 *_text)."""
+    out = {}
+    for key in ("ready", "installing"):
+        for k, v in (n.get(key + "_text") or {}).items():
+            out[(n.get(key) or {}).get(k)] = v
+    return out
+
+
+def state_word(s, texts=None):
     """A copy's or an install's state ("ready", "failed: why", ...) as people read it.
     사본이나 설치 상태 ("ready", "failed: 이유" ...) 를 사람이 읽는 말로."""
+    if texts and s in texts:
+        return texts[s]
     if s.startswith("failed: "):
         return _("failed: %s", s[8:])
     return {"ready": _("ready"), "preparing": _("preparing"), "occupied": _("occupied"),
@@ -102,7 +114,7 @@ def panel(p, n, state, w, me):
     if k in ("bad", "ok", "busy", "setup"):
         word = state_label(k)  # for "bad" the reason goes on the line below / "bad" 는 이유를 아래 줄에
     else:
-        word = state_word(word)
+        word = state_word(word, said(n))
     m = n.get("m") or {}
     name = me if n.get("master") else n["name"]
     tag = _("this Mac") if n.get("master") else (n.get("host") or "")
@@ -150,12 +162,12 @@ def panel(p, n, state, w, me):
         if s != "ready":
             bad = s.startswith("failed") or s == "occupied"
             L.append("  " + p.fg("amber" if bad else "honey", ("!" if bad else "↻") + " " +
-                                 _("copy %s: %s", os.path.basename(root), state_word(s))))
+                                 _("copy %s: %s", os.path.basename(root), state_word(s, said(n)))))
     for spec, s in sorted((n.get("installing") or {}).items()):
         if s != "done":
             bad = s.startswith("failed")
             L.append("  " + p.fg("amber" if bad else "honey", ("!" if bad else "↻") + " " +
-                                 _("install %s: %s", spec, state_word(s))))
+                                 _("install %s: %s", spec, state_word(s, said(n)))))
     if n.get("missing"):
         # tools it lacks or has in another version: why jobs that need them go elsewhere
         # 없거나 버전이 다른 도구: 그것이 필요한 작업이 다른 곳으로 가는 이유
@@ -227,7 +239,8 @@ def body(st, p, width, me, node_state):
     wl = [p.fg("honey", "⧗", bold=True) + " " + p.fg("text", _("Waiting"), bold=True) + " " +
           (p.fg("muted", "(%d)" % len(st["queue"])) if st["queue"] else p.fg("faint", _("none")))]
     for i, q in enumerate(st["queue"][:6], 1):
-        why = "; ".join("%s: %s" % (k, v) for k, v in (q.get("why") or {}).items() if v != "excluded")
+        why = "; ".join("%s: %s" % (k, (q.get("why_text") or {}).get(k, v)) for k, v in (q.get("why") or {}).items()
+                        if v != "excluded")
         wl.append(p.fg("muted", "%d " % i) + p.fg("text", os.path.basename(q.get("project") or "") or "-") + " " +
                   p.fg("honey", ago(q["wait"])) + " " + T.cut_middle(q["cmd"], 30) + "  " + p.fg("faint", why))
     pl = [p.fg("blue", "⇄", bold=True) + " " + p.fg("text", _("Ports"), bold=True) + " " +

@@ -74,14 +74,14 @@ class Said(str):
 
 def _(text, *args):
     s = table().get(text, text)
-    en = text % args if args else text
+    english = text % tuple(en(a) for a in args) if args else text   # what goes in keeps its English too / 넣은 것도 영어로
     if args:
         try:
             s = s % args
         except (TypeError, ValueError):  # a broken translation must not break the command / 번역이 틀려도 명령은 돈다
-            s = en
+            s = english
     out = Said(s)
-    out.en = en
+    out.en = english
     return out
 
 
