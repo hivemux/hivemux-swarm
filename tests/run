@@ -211,55 +211,80 @@ echo "== builds on workers: what comes back, what stays, what follows"
 cd "$P"; CP="$T/pc2$(pwd -P)"
 echo '{}' > "$T/home/data/build-homes.json"
 printf 'node_modules\nout/\n' > .gitignore
-cat > src/app.js <<'EOF'
+cat > src/app.js <<'EOF2'
 const fs = require('fs');
+if (process.env.FAIL) process.exit(2);
 fs.mkdirSync('out/App.app/Contents/MacOS', {recursive: true});
 fs.writeFileSync('out/app', '#!/bin/sh\necho "app ran, home=$HOME"\n', {mode: 0o755});
 fs.writeFileSync('out/App.app/Contents/MacOS/App', 'bin');
 fs.mkdirSync('src/gen', {recursive: true}); fs.writeFileSync('src/gen/api.ts', 'export const v = 1;\n');
 fs.writeFileSync('notes.txt', 'built\n');
-EOF
+if (fs.existsSync('src/ren.txt')) fs.renameSync('src/ren.txt', 'src/ren2.txt');
+EOF2
 python3 -c 'import json; p = json.load(open("package.json")); p["scripts"]["build:app"] = "node src/app.js"; json.dump(p, open("package.json", "w"))'
 echo 'orig' > notes.txt; mkdir -p dist && echo 'committed' > dist/keep.txt; git add notes.txt package.json dist/keep.txt
-"$S" run --on pc2 -c 'true' >/dev/null 2>&1   # the committed dist/ reaches the copy / 커밋한 dist/ 가 사본에 간다
+echo 'renamed by the build' > src/ren.txt; touch -t 202001010000 src/ren.txt
+"$S" run --on pc2 -c 'true' >/dev/null 2>&1   # the files reach the copy / 파일이 사본에 간다
 bh() { python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; e = C.build_home(sys.argv[2]) or {}; print(e.get("node"), bool(e.get("gone")))' "$HERE/../lib" "$(pwd -P)"; }
 out=$("$S" run --on pc2 -c 'npm run build:app' 2>&1); rc=$?
 check "a build runs on a worker" "[ $rc = 0 ]"
 check "  ...generated sources come back: a new file git does not ignore, a tracked file it changed" \
   "[ \"\$(cat src/gen/api.ts 2>/dev/null)\" = 'export const v = 1;' ] && [ \"\$(cat notes.txt)\" = built ]"
+check "  ...a file it renamed comes back under its new name (its old time kept)" \
+  "[ ! -e src/ren.txt ] && [ \"\$(cat src/ren2.txt 2>/dev/null)\" = 'renamed by the build' ]"
 check "  ...its ignored output stays there" "[ ! -e out ] && [ -x $CP/out/app ]"
 check "  ...and pc2 is the project's build home" "[ \"\$(bh)\" = 'pc2 False' ]"
+"$S" run --on pc3 -c 'FAIL=1 npm run build:app' >/dev/null 2>&1; rc=$?
+check "a build that fails elsewhere leaves the build home where it was" "[ $rc = 2 ] && [ \"\$(bh)\" = 'pc2 False' ]"
 out=$("$S" run -c './out/app' 2>&1); rc=$?
 check "./out/app follows the build to pc2" "[ $rc = 0 ] && echo \"\$out\" | grep -q \"app ran, home=$T/home_1\""
 HK="$T/hkhome"; mkdir -p "$HK"
-hk() { printf '{"tool_name":"Bash","tool_input":{"command":"./out/app"},"cwd":"%s"}' "$P" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$HK" "$S" hook; }
-o1=$(hk); mv "$T/home/data/build-homes.json" "$T/bh.json"; o2=$(hk); mv "$T/bh.json" "$T/home/data/build-homes.json"
+hk() { python3 -c 'import json, sys; print(json.dumps({"tool_name": "Bash", "tool_input": {"command": sys.argv[1]}, "cwd": sys.argv[2]}))' "$1" "$P" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$HK" "$S" hook; }
+o1=$(hk ./out/app); mv "$T/home/data/build-homes.json" "$T/bh.json"; o2=$(hk ./out/app); mv "$T/bh.json" "$T/home/data/build-homes.json"
 check "the hook sends ./out/app out only while its build home is a worker" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
-echo 'worker build' > "$CP/dist/keep.txt"; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
-check "a committed output folder is not sent over the newer one of the build home" "[ \"\$(cat $CP/dist/keep.txt)\" = 'worker build' ]"
+out=$(hk 'cd src && cd .. && ./out/app')
+check "  ...and refuses a line that uses them but has to stay here (a cd), saying to build here" \
+  "echo \"\$out\" | grep -q '\"deny\"' && echo \"\$out\" | grep -q 'build here first'"
+echo 'edited here' > dist/keep.txt; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+check "a folder git tracks files in is sources, even named dist: edits reach the build home" "[ \"\$(cat $CP/dist/keep.txt)\" = 'edited here' ]"
 rm -f "$CP/node_modules/.started" "$CP/node_modules/.go"
 "$S" run --on pc2 -c 'mkdir -p node_modules && touch node_modules/.started && while [ ! -f node_modules/.go ]; do sleep 0.2; done; echo worker-edit > notes.txt' >"$T/me" 2>&1 & mp=$!
 for i in $(seq 1 50); do [ -f "$CP/node_modules/.started" ] && break; sleep 0.2; done
 echo 'edited here meanwhile' > notes.txt; touch "$CP/node_modules/.go"; wait $mp
 check "a file this Mac changed meanwhile is not overwritten, and a note names it" \
   "[ \"\$(cat notes.txt)\" = 'edited here meanwhile' ] && grep -q 'kept .*notes.txt' $T/me"
+rm -f "$CP"/node_modules/.a "$CP"/node_modules/.b1 "$CP"/node_modules/.b2
+"$S" run --on pc2 -c 'while [ ! -f node_modules/.a ]; do sleep 0.1; done; echo half > src/gen/two.ts; touch node_modules/.b1; while [ ! -f node_modules/.b2 ]; do sleep 0.1; done; echo full-version > src/gen/two.ts' >"$T/me2" 2>&1 & mp=$!
+"$S" run --on pc2 -c 'touch node_modules/.a; while [ ! -f node_modules/.b1 ]; do sleep 0.1; done; sleep 1' >/dev/null 2>&1
+h1=$(cat src/gen/two.ts 2>/dev/null); touch "$CP/node_modules/.b2"; wait $mp
+check "two jobs in one copy: what the first brought back half made, the second's end replaces" \
+  "[ \"\$h1\" = half ] && [ \"\$(cat src/gen/two.ts 2>/dev/null)\" = full-version ] && ! grep -q kept $T/me2"
 mkdir -p "$T/fakebin"; printf '#!/bin/sh\nfor a; do f=$a; done\n[ -e "$f" ] && echo "opened $f"\n' > "$T/fakebin/open"; chmod +x "$T/fakebin/open"
 out=$(PATH="$T/fakebin:$PATH" SHELL=/bin/sh "$S" run -c 'open out/App.app' 2>&1); rc=$?
 check "open of an app built on pc2: only the .app comes here, then it opens here" \
   "[ $rc = 0 ] && echo \"\$out\" | grep -q 'opened out/App.app' && [ -f out/App.app/Contents/MacOS/App ] && [ ! -e out/app ]"
 rm -rf out
-python3 -c 'import json, sys; p = sys.argv[1]; h = json.load(open(p)); h[sys.argv[2]]["arch"] = "other-cpu"; json.dump(h, open(p, "w"))' "$T/home/data/build-homes.json" "$(pwd -P)"
+python3 -c 'import json, sys; p = sys.argv[1]; h = json.load(open(p)); h[sys.argv[2]]["os"] = "linux"; json.dump(h, open(p, "w"))' "$T/home/data/build-homes.json" "$(pwd -P)"
 out=$(PATH="$T/fakebin:$PATH" SHELL=/bin/sh "$S" run -c 'open out/App.app' 2>&1); rc=$?
-check "  ...from a worker with another CPU: nothing is fetched, it is built here first" \
-  "[ $rc = 0 ] && echo \"\$out\" | grep -q 'pc2 is other-cpu' && echo \"\$out\" | grep -q 'opened out/App.app' && [ \$(grep -c 'fetched out/App.app' $T/home/data/swarmd.log) = 1 ] && [ \"\$(bh)\" = 'master False' ]"
-rm -rf out; "$S" run --on pc2 -c 'npm run build:app' >/dev/null 2>&1
+check "  ...from a worker with another OS or CPU: nothing is fetched or built, it says to build here" \
+  "[ $rc = 1 ] && echo \"\$out\" | grep -q 'pc2 is linux' && echo \"\$out\" | grep -q 'build it here' && [ ! -e out ] && [ \$(grep -c 'fetched out/App.app' $T/home/data/swarmd.log) = 1 ] && [ \"\$(bh)\" = 'pc2 False' ]"
+line=$(hk 'cd src && FAIL=1 npm run build:app' | python3 -c 'import json, sys; print(json.load(sys.stdin)["hookSpecificOutput"]["updatedInput"]["command"])')
+(cd "$P" && sh -c "$line" >/dev/null 2>&1); rc=$?
+check "a build the hook leaves here: failing, it keeps the build home where it was" "[ $rc = 2 ] && [ \"\$(bh)\" = 'pc2 False' ]"
+line=$(hk 'cd src && npm run build:app' | python3 -c 'import json, sys; print(json.load(sys.stdin)["hookSpecificOutput"]["updatedInput"]["command"])')
+(cd "$P" && sh -c "$line" >/dev/null 2>&1); rc=$?
+check "  ...ending well, this Mac is the build home" "[ $rc = 0 ] && [ \"\$(bh)\" = 'master False' ] && [ -x out/app ]"
+"$S" run --on pc2 -c 'npm run build:app' >/dev/null 2>&1
+out=$(PATH="$T/fakebin:$PATH" SHELL=/bin/sh "$S" run -c 'open out/App.app' 2>&1); rc=$?
+check "open never replaces an app this Mac built itself" \
+  "[ $rc = 1 ] && echo \"\$out\" | grep -q \"this Mac's own build\" && [ \$(grep -c 'fetched out/App.app' $T/home/data/swarmd.log) = 1 ]"
 pp=$(cat "$T/sshd_1.pid"); pkill -P "$pp"; kill "$pp"
 for i in $(seq 1 40); do "$S" status --json | python3 -c 'import json, sys; sys.exit(not [n for n in json.load(sys.stdin)["nodes"] if n["name"] == "pc2" and not n["connected"]])' && break; sleep 0.5; done
 out=$("$S" run -c './out/app' 2>&1); rc=$?
 /usr/sbin/sshd -f "$T/sshd_1.conf" -E "$T/sshd_1.log"
-check "the build home offline: the build runs again first, then the line" \
-  "[ $rc = 0 ] && echo \"\$out\" | grep -q 'pc2 is offline); building again on' && echo \"\$out\" | grep -q 'app ran'"
-git rm -q -r --cached dist; rm -rf dist out src/gen src/app.js notes.txt; echo '{}' > "$T/home/data/build-homes.json"
+check "the build home offline: it fails at once, saying to build again, and builds nothing" \
+  "[ $rc = 1 ] && echo \"\$out\" | grep -q 'pc2 is offline); build again' && ! echo \"\$out\" | grep -q 'app ran'"
+git rm -q -r --cached dist; rm -rf dist out src/gen src/app.js src/ren2.txt notes.txt; echo '{}' > "$T/home/data/build-homes.json"
 printf 'node_modules\n' > .gitignore
 
 echo "== hook"
@@ -577,6 +602,79 @@ print(bad or "ok")
 PY
 out=$(py "$(cat $T/sh.py)")
 check "what stays here: writes outside git, signing, open, paths of this Mac, background, cd through the hook; builds go out, Xcode's outputs in the copy" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+# a repository with a tracked build/ (sources), ignored data/ and out/, committed snapshots, and a submodule
+# 추적하는 build/ (소스), 무시하는 data/ 와 out/, 커밋한 스냅숏, 서브모듈이 있는 저장소
+UO="$T/uo"; mkdir -p "$UO/build" "$UO/snap" "$T/uosub" && git -C "$T/uosub" init -q && echo x > "$T/uosub/x.c"
+git -C "$T/uosub" add x.c && git -C "$T/uosub" -c user.name=t -c user.email=t@t commit -qm x
+(cd "$UO" && git init -q && printf 'data/\nout/\n' > .gitignore && echo c > build/webpack.conf.js && echo s > snap/a.snap &&
+  git add .gitignore build snap && git -c protocol.file.allow=always submodule add -q "$T/uosub" vendor/z >/dev/null 2>&1)
+cat > "$T/bo.py" <<'PY'
+import os, signal, threading, time
+import swarm_common as C
+hs = load("hs", sys.argv[1]); R = os.path.realpath(sys.argv[2]); bad = []
+def expect(name, ok):
+    if not ok:
+        bad.append(name)
+home = {"node": "w", "cmd": "make"}
+expect("an ignored folder that is not an output folder does not follow (data/, a log)",
+       not C.uses_outputs("python s.py data/train.csv", {}, R, R, home) and not C.uses_outputs("cat ./x.log", {}, R, R, home))
+expect("a tracked folder named like an output folder is sources", not C.uses_outputs("cat build/webpack.conf.js", {}, R, R, home))
+expect("a path in an output folder follows", C.uses_outputs("./out/app --help", {}, R, R, home))
+expect("[commands] remove keeps a command here",
+       C.uses_outputs("npm start", {}, R, R, home) and not C.uses_outputs("npm start", {"commands": {"remove": ["npm start"]}}, R, R, home))
+expect("open: only paths in the project's output folders", C.opens_output("open out/X.app/Contents/MacOS", R, R, home) == ["out/X.app"]
+       and C.opens_output("open ~/Applications/X.app", R, R, home) is None and C.opens_output("open /Applications/X.app", R, R, home) is None
+       and C.opens_output("open tools/Helper.app", R, R, home) is None and C.opens_output("open $HOME/X.app", R, R, home) is None)
+expect("  ...an .app or a program comes, a page does not", C.fetchable("out/X.app") and C.fetchable("out/tool") and
+       not C.fetchable("out/index.html"))
+expect("builds: make's default target and build targets, not help, clean, -n or install",
+       C.is_build("make") and C.is_build("make -j 4 all") and not C.is_build("make help") and not C.is_build("make clean")
+       and not C.is_build("make -n") and not C.is_build("make install") and not C.is_build("make test"))
+x = C.xcode_derived('xcodebuild -scheme A build 2>&1 | grep -v "xcodebuild warning"', R, R)[0]
+expect("-derivedDataPath goes only after the xcodebuild command", x.count("-derivedDataPath") == 1 and x.startswith("xcodebuild -derivedDataPath"))
+expect("[results] paths git tracks are synced, not cleared", C.results_paths(R, {"results": {"paths": ["snap", "coverage"]}}) == ["coverage"])
+expect("Elixir, Bundler, tox and Angular folders are not searched for new files", {"_build", "deps", "vendor", ".tox", ".angular"} <= set(C.walk_skip()))
+ign, inside = hs.ignored_here(R, ["vendor/z/x.o", "out/a", "src/gen.h"])
+expect("a new file in a submodule leaves the others to git", ign == {"out/a"} and inside == ["vendor/z/x.o"])
+d = os.path.join(sys.argv[3], "bin"); os.makedirs(d)
+open(d + "/elf", "wb").write(b"\x7fELF\x02\x01"); open(d + "/macho", "wb").write(b"\xcf\xfa\xed\xfe\x07\x00\x00\x01")
+open(d + "/class", "wb").write(b"\xca\xfe\xba\xbe\x00\x00\x00\x37"); open(d + "/src.c", "w").write("int x;")
+expect("compiled programs are told apart from sources and Java classes", [hs.native_binary(d + "/" + f) for f in
+       ("elf", "macho", "class", "src.c")] == ["elf", "mach-o", None, None])
+src = os.path.join(sys.argv[3], "src"); os.makedirs(src + "/s"); dst = os.path.join(sys.argv[3], "dst"); os.makedirs(dst)
+for f in "acd":
+    open(src + "/s/" + f, "w").write(f)
+left, err = hs.pull(src + "/", None, ["s/a", "s/b", "s/c", "s/x", "s/d"], dst)
+expect("a file that vanished before coming back drops only itself", left == ["s/b", "s/x"] and not err and
+       sorted(os.listdir(dst + "/got/s")) == ["a", "c", "d"])
+signal.signal(signal.SIGTERM, hs.on_signal); got = []
+stop = threading.Event(); t = threading.Thread(target=stop.wait, daemon=True); t.start()
+try:
+    with hs.held():
+        os.kill(os.getpid(), signal.SIGTERM); time.sleep(0.3); got.append("inside")
+except hs.Stopped:
+    got.append("after")
+stop.set()
+expect("held(): a signal waits for the block's end, with other threads running", got == ["inside", "after"])
+print(bad or "ok")
+PY
+out=$(py "$(cat $T/bo.py)" "$S" "$UO" "$(mktemp -d "$T/bo.XXXX")")
+check "builds: what follows the build home, what open brings, what counts as a build, what comes back" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+cat > "$T/ch.py" <<'PY'
+a = load("agent", sys.argv[1]); r = sys.argv[2]; import os, time
+for p in ("mix.exs", "lib/a.ex", "_build/x/1", "aaa/1", "aaa/2", "aaa/3", "lib/old.ex"):
+    os.makedirs(os.path.dirname(os.path.join(r, p)) or r, exist_ok=True); open(os.path.join(r, p), "w").write(p)
+before = {f: a.stat_of(os.path.join(r, f)) for f in ("mix.exs", "lib/a.ex", "lib/old.ex")}
+t0 = time.time() + 1.5; time.sleep(1.2)
+os.utime(os.path.join(r, "lib/old.ex"), (1e9, 1e9)); os.rename(os.path.join(r, "lib/old.ex"), os.path.join(r, "lib/new.ex"))
+for p in ("_build/x/2", "aaa/4", "aaa/5", "aaa/6", "lib/gen.ex"):
+    open(os.path.join(r, p), "w").write(p)
+a.CHANGES_MAX = 2
+ch = a.changes(r, before, t0, {"skip": ["_build"], "paths": [], "results": []})
+print("ok" if {"lib/new.ex", "lib/gen.ex"} <= {x[0] for x in ch["new"]} and ["lib/old.ex"] == [x[0] for x in ch["changed"]] else ch)
+PY
+out=$(py "$(cat $T/ch.py)" "$AGT" "$(mktemp -d "$T/ch.XXXX")")
+check "the agent tells a renamed file (old time) and searches source folders first, past the cap" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 check "versions: python, swift and go to the minor, others to the major; keg-only formulas named" \
   "py 'import swarm_common as C; sys.exit(not (C.version_key(\"swift\", \"6.2.1\") != C.version_key(\"swift\", \"6.4\") and C.version_key(\"node\", \"22.1\") == C.version_key(\"node\", \"22.9\") and C.spec_env([\"brew:node@22\", \"mise:python@3.12.1\", None]) == {\"HIVEMUX_SWARM_KEGS\": \"node@22\", \"MISE_PYTHON_VERSION\": \"3.12.1\"}))'"
 check "  ...and the agent puts those kegs before Homebrew's bin" \
@@ -743,6 +841,12 @@ async def main():
     D.docker_homes = {root: ["w", time.time()]}; w.connected = True; w.docker_sock = sock; w.docker_windows = []
     t = asyncio.ensure_future(D.docker_ports(w)); await asyncio.sleep(1); t.cancel(); srv.close()
     expect("a compose project started long ago is still swarm's (its ports come back)", w.docker_owned == {"c1"})
+    C.set_build_home("/q", "master", cmd="make")
+    fp = types.SimpleNamespace(req={"est": {"cpu": 0.1, "mem": 0.1, "disk": 0.01}, "kind": "long", "root": "/q",
+                                    "tools": [], "exclude": [], "follow": "w"}, t=time.time())
+    expect("a command that uses outputs goes to the build home now, not the one it read", D.choose(fp)[0] is D.master)
+    C.set_build_home("/q", "w", cmd="make"); C.set_build_home("/q", gone=True)
+    expect("  ...and fails at once, saying to build again, when the copy there is gone", bool(D.choose(fp)[1].get("failed")))
 asyncio.run(main())
 print(bad or "ok")
 PY
@@ -753,6 +857,9 @@ echo f > "$NC/a/p/sub/f"; echo f > "$NC/b/x/f"; echo mine > "$NC/c/mine"
 pr() { HOME="$NC" python3 "$AGT" prep --dir "$NC/$1" | grep -o '"prep": "[a-z]*"'; }
 check "a project inside another's copy is a copy too, either way round; a folder of the worker's own is not" \
   "[ \"\$(pr a/p) \$(pr b) \$(pr c)\" = '\"prep\": \"ok\" \"prep\": \"ok\" \"prep\": \"occupied\"' ]"
+mkdir -p "$NC/b/y" && echo junk > "$NC/b/y/junk"; HOME="$NC" python3 "$AGT" rmcopy --dir "$NC/b" >/dev/null
+check "removing a copy keeps the copies of projects inside it" \
+  "[ -f $NC/b/x/f ] && [ -f $NC/b/x/.hivemux-swarm-copy ] && [ ! -e $NC/b/.hivemux-swarm-copy ] && [ ! -e $NC/b/y ]"
 bad=""; for f in "$HERE"/../lib/*.py "$HERE/../bin/hivemux-swarm" "$HERE/../libexec/hivemux-swarmd" "$HERE/../agent/hivemux-swarm-agent"; do
   python3 -W error -c 'import sys; f = open(sys.argv[1]); compile(f.read(), sys.argv[1], "exec"); f.close()' "$f" 2>/dev/null || bad="$bad $f"; done
 check "no source warns when compiled (invalid escapes)" "[ -z \"$bad\" ] || { echo \"$bad\"; false; }"

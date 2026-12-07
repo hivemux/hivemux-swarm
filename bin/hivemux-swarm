@@ -213,11 +213,16 @@ class Stopped(Exception):
     pass
 
 
-STOP = {"sig": None}
+STOP = {"sig": None, "holding": 0, "late": False}
 
 
 def on_signal(sig, _frame):
     STOP["sig"] = sig
+    if STOP["holding"]:
+        # inside held(): another thread took the signal, and Python runs this in the main thread anyway; it waits
+        # held() 안: 다른 스레드가 신호를 받았고, Python 은 그래도 이것을 주 스레드에서 돌린다. 기다린다
+        STOP["late"] = True
+        return
     raise Stopped()
 
 
@@ -227,15 +232,24 @@ SIGS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 @contextlib.contextmanager
 def held(drop=False):
     """Signals wait until the block ends: cleanup that must not be cut off half way. drop: those that came are
-    already answered. 블록이 끝날 때까지 신호를 미룬다: 중간에 끊기면 안 되는 정리. drop: 온 신호는 이미 처리됐다."""
+    already answered. Blocked for this thread, and deferred when another thread (output pumps, the heartbeat) takes
+    one. 블록이 끝날 때까지 신호를 미룬다: 중간에 끊기면 안 되는 정리. drop: 온 신호는 이미 처리됐다. 이 스레드에서
+    막고, 다른 스레드 (출력 펌프, 심장 박동) 가 받으면 미룬다."""
     old = signal.pthread_sigmask(signal.SIG_BLOCK, SIGS)
+    STOP["holding"] += 1
     try:
         yield
     finally:
         if drop:
             for _i in signal.sigpending() & SIGS:
                 signal.sigwait(SIGS)
+        STOP["holding"] -= 1
+        late = STOP["late"] and not STOP["holding"]
+        if not STOP["holding"]:
+            STOP["late"] = False
         signal.pthread_sigmask(signal.SIG_SETMASK, old)
+        if late and not drop:
+            raise Stopped()
 
 
 def wait_child(p, on_stop=None):
@@ -504,73 +518,182 @@ def _stat(path):
     return [int(st.st_mtime), st.st_size]
 
 
-def ignored_here(root, rels):
-    """Of these paths, the ones git ignores in the project here (build output). None when git cannot say.
-    이 경로들 가운데 여기 프로젝트에서 git 이 무시하는 것 (빌드 산출물). git 이 답하지 못하면 None."""
-    if not rels:
-        return set()
+def _submodules(root):
+    """The paths of the project's submodules (gitlinks). / 프로젝트의 서브모듈 경로"""
     try:
-        r = subprocess.run(["git", "-C", root, "check-ignore", "--stdin", "-z"],
-                           input="\0".join(rels).encode("utf-8", "surrogateescape"), capture_output=True, timeout=60)
+        r = subprocess.run(["git", "-C", root, "ls-files", "-s", "-z"], capture_output=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for ent in r.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        meta, _t, path = ent.partition("\t")
+        if meta.startswith("160000 "):
+            out.append(path)
+    return out
+
+
+def ignored_here(root, rels):
+    """(the paths git ignores in the project here (build output), the paths inside a submodule, which git does not
+    answer for). None when git cannot say. / (여기 프로젝트에서 git 이 무시하는 경로 (빌드 산출물), git 이 답하지 않는
+    서브모듈 안 경로). git 이 답하지 못하면 None."""
+    inside = []
+    for attempt in (1, 2):
+        if not rels:
+            return set(), inside
+        try:
+            r = subprocess.run(["git", "-C", root, "check-ignore", "--stdin", "-z"],
+                               input="\0".join(rels).encode("utf-8", "surrogateescape"), capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode in (0, 1):
+            return {x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x}, inside
+        # one path in a submodule fails the whole question: ask again without those
+        # 서브모듈 안의 경로 하나가 질문 전체를 실패시킨다: 그것들을 빼고 다시 묻는다
+        subs = _submodules(root) if attempt == 1 else []
+        inside = [x for x in rels if any(x.startswith(s + "/") for s in subs)]
+        if not inside:
+            return None
+        rels = [x for x in rels if x not in inside]
+    return None
+
+
+# what a Mac runs, by its first bytes: Mach-O (thin, both orders) and universal / 첫 바이트로 본 Mac 의 실행 파일
+MACHO = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce")
+
+
+def native_binary(path):
+    """'elf' or 'mach-o' for a compiled program or library, else None. / 컴파일한 프로그램이나 라이브러리면 그 종류"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+    except OSError:
         return None
-    if r.returncode not in (0, 1):
-        return None
-    return {x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x}
+    if head.startswith(b"\x7fELF"):
+        return "elf"
+    if head[:4] in MACHO or (head[:4] == b"\xca\xfe\xba\xbe" and 0 < int.from_bytes(head[4:8], "big") < 20):
+        return "mach-o"   # not a Java class (its version number is bigger) / Java 클래스가 아니다
+    return None
+
+
+@contextlib.contextmanager
+def brought_state(root):
+    """What earlier bring-backs wrote in this project, {rel: [mtime, size, t]}, under a lock: one bring-back at a
+    time per project, and a file one of them wrote counts as unchanged here for the next (two jobs in one copy).
+    앞선 가져오기가 이 프로젝트에 쓴 것. 잠근 채로: 프로젝트마다 한 번에 하나, 그리고 그중 하나가 쓴 파일은 다음
+    것에게 여기서 바뀌지 않은 것으로 친다 (한 사본의 두 작업)."""
+    os.makedirs(C.LOCKS, exist_ok=True)
+    path = os.path.join(C.DATA, "brought", C.project_id(root) + ".json")
+    with open(os.path.join(C.LOCKS, "back-" + C.project_id(root)), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        st = C.read_json(path, {}) or {}
+        st = {k: v for k, v in st.items() if isinstance(v, list) and len(v) == 3 and time.time() - v[2] < 86400}
+        before = dict(st)
+        yield st
+        if st != before:
+            try:
+                C.write_json(path, st)
+            except OSError:
+                pass
+
+
+def pull(src, rsh, rels, dest):
+    """rsync rels from src into dest; a file that vanished there on the way only drops itself (macOS's rsync stops
+    at the first one). The ones that did not come. / rels 를 src 에서 dest 로 rsync. 그사이 거기서 사라진 파일은
+    자기만 빠진다 (macOS 의 rsync 는 처음 것에서 멈춘다). 오지 않은 것을 돌려준다."""
+    left, err, vanished = list(rels), "", []
+    for _i in range(10):
+        with tempfile.NamedTemporaryFile("wb", delete=False, dir=dest, prefix=".list-") as f:
+            f.write("\0".join(left).encode("utf-8", "surrogateescape"))
+            lst = f.name
+        try:
+            r = subprocess.run(["rsync", "-a", "-0", "--files-from=" + lst] + (["-e", rsh] if rsh else []) +
+                               [src, os.path.join(dest, "got") + "/"], capture_output=True, text=True)
+        finally:
+            os.unlink(lst)
+        left = [x for x in left if not os.path.lexists(os.path.join(dest, "got", x))]
+        err = r.stderr.strip()
+        if r.returncode == 0 or not left:
+            return vanished + left, ""
+        if r.returncode not in (23, 24):
+            return vanished + left, err[-200:]
+        # openrsync: "error: PATH: stat: ..."; rsync 3: 'link_stat "/ROOT/PATH" failed'
+        named = [x for x in left if " %s: " % x in err or "/%s\"" % x in err or "\"%s\"" % x in err]
+        drop = set(named or sorted(left)[:1])
+        vanished += sorted(drop)
+        left = [x for x in left if x not in drop]
+        if not left:
+            return vanished, ""
+    return vanished + left, err[-200:]
 
 
 def bring_back(placed, root, ch):
-    """Bring back what a job on a worker changed in the project: synced files it changed or deleted, and new files
-    git does not ignore here (generated sources, snapshots); ignored build output stays there. A file this Mac
-    changed since the sync is kept as it is here, and named.
-    일꾼의 작업이 프로젝트에서 바꾼 것을 가져온다: 바꾸거나 지운 맞춘 파일, 그리고 여기 git 이 무시하지 않는 새 파일
-    (만든 소스, 스냅숏). 무시하는 빌드 산출물은 거기 남는다. 맞춘 뒤 이 Mac 이 바꾼 파일은 여기 것을 두고 이름을 알린다."""
-    node, kept, want, gone = placed["node"], [], [], []
+    """Bring back what a job on a worker changed in the project: synced files it changed, renamed or deleted, and
+    new files git does not ignore here (generated sources, snapshots); ignored build output stays there, and so do
+    programs built for another kind of computer. A file this Mac changed since the sync is kept as it is here, and
+    named. All of it is put in place at once, signals held.
+    일꾼의 작업이 프로젝트에서 바꾼 것을 가져온다: 바꾸거나 이름을 바꾸거나 지운 맞춘 파일, 그리고 여기 git 이
+    무시하지 않는 새 파일 (만든 소스, 스냅숏). 무시하는 빌드 산출물과 다른 종류의 컴퓨터용 프로그램은 거기 남는다. 맞춘
+    뒤 이 Mac 이 바꾼 파일은 여기 것을 두고 이름을 알린다. 모두 신호를 미룬 채 한 번에 놓는다."""
+    node, kept, want, gone, notes = placed["node"], [], [], [], []
     if ch.get("more"):
         note(_("%s made more files than swarm brings back; the rest stay there", node))
-    for rel, pre, post in ch.get("changed") or []:
-        if rel.startswith("/") or ".." in rel.split("/"):
-            continue
-        cur = _stat(os.path.join(root, rel))
-        if cur == post:
-            continue
-        if cur != pre:
-            kept.append(rel)
-        elif post is None:
-            gone.append((rel, pre))
+    wos, warch = placed.get("os"), placed.get("arch")
+    foreign = (wos, warch) != ("darwin", platform.machine())
+    safe = lambda rel: not rel.startswith("/") and ".." not in rel.split("/")  # noqa: E731
+    with brought_state(root) as brought:
+        # a file an earlier bring-back wrote is not this Mac's own change / 앞선 가져오기가 쓴 파일은 이 Mac 의 변경이 아니다
+        ours = lambda rel, cur: cur is not None and brought.get(rel, [None])[:2] == cur  # noqa: E731
+        for rel, pre, post in ch.get("changed") or []:
+            if not safe(rel):
+                continue
+            cur = _stat(os.path.join(root, rel))
+            if cur == post:
+                continue
+            if cur != pre and not ours(rel, cur):
+                kept.append(rel)
+            elif post is None:
+                gone.append((rel, cur))
+            else:
+                want.append((rel, cur))
+        new = [(rel, post) for rel, post in ch.get("new") or [] if safe(rel)]
+        res = ignored_here(root, [rel for rel, _p in new])
+        if res is None:
+            if new:
+                notes.append(_("git could not tell which new files of the job on %s to bring back; they stay there",
+                               node))
+            new = []
         else:
-            want.append((rel, pre))
-    new = [(rel, post) for rel, post in ch.get("new") or [] if not rel.startswith("/") and ".." not in rel.split("/")]
-    ign = ignored_here(root, [rel for rel, _p in new])
-    for rel, post in new if ign is not None else []:
-        if rel in ign:
-            continue
-        cur = _stat(os.path.join(root, rel))
-        if cur != post:
-            want.append((rel, cur if cur is None else "differs"))
-    if want:
-        tmp = None
+            ign, inside = res
+            if inside:
+                notes.append(_("%d new files inside submodules stay on %s (%s)", len(inside), node, inside[0]))
+            new = [(rel, post) for rel, post in new if rel not in ign and rel not in inside]
+        for rel, post in new:
+            cur = _stat(os.path.join(root, rel))
+            if cur != post:
+                want.append((rel, cur if cur is None or ours(rel, cur) else "differs"))
+        tmp, put, foreign_left = None, [], []
         try:
-            base = os.path.join(root, C.SWARM_DIR)
-            os.makedirs(base, exist_ok=True)
-            if not os.path.exists(os.path.join(base, ".gitignore")):
-                with open(os.path.join(base, ".gitignore"), "w") as f:
-                    f.write("*\n")
-            tmp = tempfile.mkdtemp(prefix="back-", dir=base)
-            with tempfile.NamedTemporaryFile("wb", delete=False, dir=tmp, prefix=".list-") as f:
-                f.write("\0".join(rel for rel, _x in want).encode("utf-8", "surrogateescape"))
-                lst = f.name
-            ssh = placed["ssh"]
-            rsh = " ".join(shlex.quote(x) for x in ssh[:-1])
-            src = C.rsync_remote(ssh[-1], placed["remote_root"] + "/")
-            r = subprocess.run(["rsync", "-a", "-0", "--files-from=" + lst, "-e", rsh, src, tmp + "/got/"],
-                               capture_output=True, text=True)
-            if r.returncode not in (0, 23, 24):
-                note(_("could not bring back %s: %s", want[0][0], r.stderr.strip()[-200:]))
-            with held():
+            if want:
+                base = os.path.join(root, C.SWARM_DIR)
+                os.makedirs(base, exist_ok=True)
+                if not os.path.exists(os.path.join(base, ".gitignore")):
+                    with open(os.path.join(base, ".gitignore"), "w") as f:
+                        f.write("*\n")
+                tmp = tempfile.mkdtemp(prefix="back-", dir=base)
+                ssh = placed["ssh"]
+                left, err = pull(C.rsync_remote(ssh[-1], placed["remote_root"] + "/"),
+                                 " ".join(shlex.quote(x) for x in ssh[:-1]), [rel for rel, _x in want], tmp)
+                if err:
+                    notes.append(_("could not bring back %s: %s", left[0] if left else want[0][0], err))
+                elif left:
+                    notes.append(_("%s went away on %s before it could come back", ", ".join(left[:3]) +
+                                   (" (+%d)" % (len(left) - 3) if len(left) > 3 else ""), node))
                 for rel, was in want:
                     got, dest = os.path.join(tmp, "got", rel), os.path.join(root, rel)
                     if not os.path.lexists(got):
+                        continue
+                    if foreign and native_binary(got):
+                        foreign_left.append(rel)
                         continue
                     cur = _stat(dest)
                     if was == "differs":
@@ -580,29 +703,39 @@ def bring_back(placed, root, ch):
                         if not same:
                             kept.append(rel)
                         continue
-                    if cur != was:
+                    put.append((rel, was, got, dest))
+            with held():
+                for rel, was, got, dest in put:
+                    if _stat(dest) != was:
                         kept.append(rel)   # changed here while it came / 오는 사이 여기서 바뀌었다
                         continue
                     try:
                         os.makedirs(os.path.dirname(dest), exist_ok=True)
                         os.replace(got, dest)
+                        brought[rel] = (_stat(dest) or [0, 0]) + [time.time()]
                     except OSError:
                         kept.append(rel)
+                for rel, was in gone:
+                    # deleted (or renamed) there, untouched here: as the job would have done here
+                    # 거기서 지웠고 (이름을 바꿨고) 여기선 그대로: 여기서처럼
+                    if _stat(os.path.join(root, rel)) == was:
+                        try:
+                            os.unlink(os.path.join(root, rel))
+                            brought.pop(rel, None)
+                        except OSError:
+                            pass
         finally:
             if tmp:
                 with held():
                     shutil.rmtree(tmp, ignore_errors=True)
-    with held():
-        for rel, pre in gone:
-            # deleted there, untouched here: as the job would have done here / 거기서 지웠고 여기선 그대로: 여기서처럼
-            if _stat(os.path.join(root, rel)) == pre:
-                try:
-                    os.unlink(os.path.join(root, rel))
-                except OSError:
-                    pass
+    if foreign_left:
+        notes.append(_("%s stays on %s: built for %s %s, not for this Mac", ", ".join(foreign_left[:3]), node,
+                       wos or "?", warch or "?"))
     if kept:
-        names = ", ".join(kept[:5]) + (" (+%d)" % (len(kept) - 5) if len(kept) > 5 else "")
-        note(_("kept this Mac's newer %s; the job on %s changed it too", names, node))
+        notes.append(_("kept this Mac's newer %s; the job on %s changed it too",
+                       ", ".join(kept[:5]) + (" (+%d)" % (len(kept) - 5) if len(kept) > 5 else ""), node))
+    for n in notes:
+        note(n)
 
 
 def cmd_run(argv):
@@ -630,7 +763,8 @@ def cmd_run(argv):
     signal.signal(signal.SIGHUP, on_signal)
     if os.environ.get("HIVEMUX_SWARM") == "0":
         rc = run_local(cmd)
-        built_here(cmd, os.getcwd())
+        if rc == 0 and not STOP["sig"]:
+            built_here(cmd, os.getcwd())
         return rc
     cwd = os.path.realpath(os.getcwd())
     root, settings = C.project_of(cwd)
@@ -656,24 +790,29 @@ def cmd_run(argv):
     if home and home["node"] != C.MASTER_NAME and not build:
         arts = C.opens_output(cmd, cwd, root, home)
         if arts:
-            return open_output(cmd, cwd, root, home, arts)
+            try:
+                return open_output(cmd, root, home, arts)
+            except Stopped:
+                return 128 + (STOP["sig"] or signal.SIGTERM)
     follow = None
-    if home and not build and C.uses_outputs(cmd, settings, root, cwd):
+    if home and not build and C.uses_outputs(cmd, settings, root, cwd, home):
         follow = home["node"]
         if kind == "short":
             kind = "long"   # an app or a server: its ports come back here / 앱이나 서버: 포트가 여기로 온다
+    away = home if follow and follow != C.MASTER_NAME else None   # the outputs it uses are on a worker / 일꾼에 있다
     reason = not on and C.stays_here(cmd, settings, cwd, root, kind)
-    rebuild = None
     if reason:
+        if away:
+            # never on the old outputs here, and never a build it did not ask for / 여기의 낡은 산출물로도, 시키지 않은 빌드로도 돌지 않는다
+            print("swarm: " + _("the outputs of `%s` are on %s, and this line has to run on this Mac (%s); build here "
+                                "first", away.get("cmd") or "?", away["node"], reason), file=sys.stderr)
+            return 1
         note(_("running here: %s", reason))
         on = "master"
-        if follow and follow != C.MASTER_NAME:
-            rebuild = _("this line runs here")   # not on the outputs this Mac does not have / 여기 없는 산출물로는 안 된다
         follow = None
     link = connect()
     if not link:
-        return run_here(cmd, cwd, root, home if follow not in (None, C.MASTER_NAME) or rebuild else None,
-                        _("the scheduler did not answer; running here"))
+        return run_here(cmd, cwd, away, _("the scheduler did not answer"), _("the scheduler did not answer; running here"))
     req = {"op": "place", "id": "j%x%04x" % (int(time.time() * 1000), os.getpid() & 0xFFFF), "cwd": cwd,
            "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd) if kind != "docker" else [],
            "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": [], "binds": bool(binds),
@@ -711,8 +850,7 @@ def cmd_run(argv):
             placed = None
         if not placed:
             link.close()
-            return run_here(cmd, cwd, root, home if follow not in (None, C.MASTER_NAME) or rebuild else None,
-                            _("lost the scheduler; running here"))
+            return run_here(cmd, cwd, away, _("lost the scheduler"), _("lost the scheduler; running here"))
         if os.environ.get("HIVEMUX_SWARM_VERBOSE"):
             note(_("on %s (%s cores)", placed["node"], placed.get("cores")))
         for n in placed.get("notes", []):
@@ -720,25 +858,11 @@ def cmd_run(argv):
         if placed.get("why", {}).get("note"):
             note(placed["why"]["note"])
         t0 = time.time()
-        # what runs: the line, after the project's last build when the outputs it uses are not there; what it builds
-        # 도는 것: 줄. 쓰는 산출물이 거기 없으면 프로젝트의 마지막 빌드를 먼저. 그리고 무엇을 빌드하는지
+        # what it builds: the project's build home moves there when it ends well / 무엇을 빌드하는지: 잘 끝나면 빌드 집이 그리로
         run_cmd, built = cmd, ({"cmd": cmd, "cwd": cwd, "derived": None} if build else None)
-        if (placed.get("rebuild") or rebuild) and home:
-            line = C.rebuild_line(cmd, cwd, home, root)
-            if line is None:
-                send_quiet(link, {"op": "done", "exit": 1, "record": False})
-                link.close()
-                print(_("swarm: the outputs of the project's last build are on %s, and swarm does not know how it "
-                        "was built; build it first", home["node"]), file=sys.stderr)
-                return 1
-            note(_("the last build's outputs are on %s (%s); building again on %s first: %s", home["node"],
-                   placed.get("rebuild_why") or rebuild, placed["node"], home["cmd"]))
-            run_cmd = line
-            built = {"cmd": home["cmd"], "cwd": home.get("cwd") or root, "derived": home.get("derived")}
-        elif build and not placed["master"]:
+        if build and not placed["master"]:
             # Xcode's outputs in the copy, where open finds them / Xcode 산출물을 사본 안에: open 이 찾는다
-            run_cmd, derived = C.xcode_derived(cmd, cwd, root)
-            built["derived"] = derived
+            run_cmd, built["derived"] = C.xcode_derived(cmd, cwd, root)
         if placed["master"]:
             env = dict(placed.get("env") or {})
             p = subprocess.Popen([login_shell(), "-c", run_cmd], env=dict(os.environ, HIVEMUX_SWARM="0",
@@ -748,7 +872,8 @@ def cmd_run(argv):
             secs = max(time.time() - t0, 0.01)
             rss = ru.ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20)
             send_quiet(link, {"op": "done", "exit": rc, "secs": secs, "cpu": (ru.ru_utime + ru.ru_stime) / secs,
-                              "rss": rss, "record": not STOP["sig"], "build": built})
+                              "rss": rss, "record": not STOP["sig"],
+                              "build": built if rc == 0 and not STOP["sig"] else None})
             link.close()
             return rc
         if kind == "docker":
@@ -769,7 +894,7 @@ def cmd_run(argv):
             link.close()
             if on:
                 return code
-            return run_here(cmd, cwd, root, home if follow not in (None, C.MASTER_NAME) else None,
+            return run_here(cmd, cwd, away, _("%s has no copy of this folder", placed["node"]),
                             _("%s has no copy of this folder; running here", placed["node"]))
         if state == "exit":
             try:
@@ -779,7 +904,8 @@ def cmd_run(argv):
                     fetch_results(placed, root)
             except Stopped:
                 code, stats = 128 + (STOP["sig"] or signal.SIGTERM), None
-            send_quiet(link, dict(stats or {"exit": code}, op="done", record=bool(stats), build=built))
+            send_quiet(link, dict(stats or {"exit": code}, op="done", record=bool(stats),
+                                  build=built if code == 0 and not STOP["sig"] else None))
             link.close()
             return code
         # the worker went away mid-run: a test or build starts again elsewhere; anything else reports it
@@ -794,61 +920,72 @@ def cmd_run(argv):
         req = dict(req, exclude=req["exclude"] + [placed["node"]], id=req["id"] + "r%d" % tries)
 
 
-def built_here(cmd, cwd, root=None, derived=None):
-    """A build that ran on this Mac makes the master the project's build home again.
-    이 Mac 에서 돈 빌드는 마스터를 다시 프로젝트의 빌드 집으로 만든다."""
+def built_here(cmd, cwd):
+    """A build that ended well on this Mac makes the master the project's build home again.
+    이 Mac 에서 잘 끝난 빌드는 마스터를 다시 프로젝트의 빌드 집으로 만든다."""
     cwd = os.path.realpath(cwd)
-    if root is None:
-        root, settings = C.project_of(cwd)
-        if not root or not C.is_build(cmd, settings):
-            return
+    root, settings = C.project_of(cwd)
+    if not root or not C.is_build(cmd, settings):
+        return
     try:
-        C.set_build_home(root, C.MASTER_NAME, cmd=cmd, cwd=cwd, derived=derived, arch=platform.machine())
+        C.set_build_home(root, C.MASTER_NAME, cmd=cmd, cwd=cwd, os="darwin", arch=platform.machine())
     except OSError:
         pass
 
 
-def run_here(cmd, cwd, root, home, why):
-    """Run the line on this Mac; with home (outputs elsewhere), the project's last build first.
-    이 Mac 에서 돌린다. home 이 있으면 (산출물이 다른 곳) 프로젝트의 마지막 빌드를 먼저."""
-    line = C.rebuild_line(cmd, cwd, home, root) if home else None
-    if line:
-        note(why)
-        note(_("the last build's outputs are on %s (%s); building again on %s first: %s", home["node"],
-               _("this line runs here"), C.MASTER_NAME, home["cmd"]))
-        rc = run_local(line)
-        built_here(home["cmd"], home.get("cwd") or root, root, home.get("derived"))
-        return rc
-    rc = run_local(cmd, why=why)
-    built_here(cmd, cwd)
+def run_here(cmd, cwd, away, why, note_why):
+    """Run the line on this Mac, unless the outputs it uses are on a worker (away): then say so and stop; Claude
+    builds again. 이 Mac 에서 돌린다. 쓰는 산출물이 일꾼에 있으면 (away) 그렇다고 하고 멈춘다: Claude 가 다시 빌드한다."""
+    if away:
+        print("swarm: " + _("the outputs of `%s` are on %s (%s); %s", away.get("cmd") or "?", away["node"], why,
+                            _("build again")), file=sys.stderr)
+        return 1
+    rc = run_local(cmd, why=note_why)
+    if rc == 0 and not STOP["sig"]:
+        built_here(cmd, cwd)
     return rc
 
 
-def open_output(cmd, cwd, root, home, arts):
-    """`open` of outputs whose build ran on a worker: the window is on this Mac's screen, so only what it opens (the
-    .app or the file) comes here first, when it runs on this Mac's kind of CPU; otherwise the project is built here
-    first. 빌드가 일꾼에서 돈 산출물의 `open`: 창은 이 Mac 의 화면에 뜨므로 여는 것 (.app 이나 그 파일) 만 먼저 가져온다.
-    이 Mac 과 CPU 종류가 같을 때만. 아니면 여기서 먼저 빌드한다."""
-    node, mine, arch = home["node"], platform.machine(), home.get("arch")
-    if not arch or not home.get("cmd"):
-        print(_("swarm: %s was built on %s, and swarm cannot tell whether it runs on this Mac; build it here first, "
-                "then open it", ", ".join(arts), node), file=sys.stderr)
+def open_output(cmd, root, home, arts):
+    """`open` of outputs built on a worker: the window is on this Mac's screen, so an .app or a program comes here
+    first, when it runs on this Mac (macOS, the same CPU) and this Mac did not build that path itself. Otherwise it
+    says to build here; it never builds by itself.
+    일꾼에서 빌드한 산출물의 `open`: 창은 이 Mac 의 화면에 뜨므로 .app 이나 프로그램을 먼저 가져온다. 이 Mac 에서 돌 때
+    (macOS, 같은 CPU), 그리고 그 경로를 이 Mac 이 직접 빌드하지 않았을 때만. 아니면 여기서 빌드하라고 한다. 스스로
+    빌드하지는 않는다."""
+    node, bcmd = home["node"], home.get("cmd") or "?"
+    mine = ("darwin", platform.machine())
+    later = _("build it here, then open it")
+    for a in arts:
+        if not C.fetchable(a):
+            print("swarm: " + _("%s is an output of `%s` on %s, with files around it that stay there; %s", a, bcmd,
+                                node, later), file=sys.stderr)
+            return 1
+    if not home.get("arch") or not home.get("os"):
+        print("swarm: " + _("%s was built on %s, and swarm cannot tell whether it runs on this Mac; %s",
+                            ", ".join(arts), node, later), file=sys.stderr)
         return 1
-    if arch != mine:
-        why = _("%s is %s, this Mac is %s", node, arch, mine)
+    why = None
+    if (home["os"], home["arch"]) != mine:
+        why = _("%s is %s, this Mac is %s", node, "%s %s" % (home["os"], home["arch"]), "%s %s" % mine)
     elif home.get("gone"):
         why = _("its copy on %s was removed", node)
-    else:
-        r = ask("fetch", node=node, root=root, paths=arts)
-        if r and r.get("ok"):
-            note(_("brought %s back from %s", ", ".join(arts), node))
-            return run_local(cmd)
+    if why:
+        print("swarm: " + _("the outputs of `%s` are on %s (%s); %s", bcmd, node, why, later), file=sys.stderr)
+        return 1
+    for a in arts:
+        if os.path.lexists(os.path.join(root, a)) and a not in (home.get("fetched") or []):
+            # this Mac's own build: never replaced / 이 Mac 이 직접 빌드한 것: 바꾸지 않는다
+            print("swarm: " + _("%s here is this Mac's own build, and the newer one is on %s; %s", a, node, later),
+                  file=sys.stderr)
+            return 1
+    r = ask("fetch", node=node, root=root, paths=arts)
+    if not r or not r.get("ok"):
         why = (r or {}).get("why") or _("the scheduler did not answer")
-    note(_("the last build's outputs are on %s (%s); building again on %s first: %s", node, why, C.MASTER_NAME,
-           home["cmd"]))
-    rc = run_local(C.rebuild_line(cmd, cwd, home, root))
-    built_here(home["cmd"], home.get("cwd") or root, root, home.get("derived"))
-    return rc
+        print("swarm: " + _("the outputs of `%s` are on %s (%s); %s", bcmd, node, why, later), file=sys.stderr)
+        return 1
+    note(_("brought %s back from %s", ", ".join(arts), node))
+    return run_local(cmd)
 
 
 def send_quiet(link, obj):
@@ -1223,6 +1360,16 @@ def self_command():
     return shlex.quote(stable_path())
 
 
+def cmd_built(argv):
+    """`built --cwd DIR -c CMD`: a build the hook left to run here ended well (the line runs this after it): this
+    Mac is the project's build home again. 훅이 여기서 돌게 둔 빌드가 잘 끝났다 (줄이 뒤에 이것을 부른다): 이 Mac 이
+    다시 프로젝트의 빌드 집이다."""
+    o = dict(zip(argv[::2], argv[1::2]))
+    if o.get("-c") and o.get("--cwd"):
+        built_here(o["-c"], o["--cwd"])
+    return 0
+
+
 def cmd_hook(argv):
     if argv and argv[0] in ("install", "uninstall", "status"):
         return hook_settings(argv[0])
@@ -1255,30 +1402,44 @@ def decide(data):
     if not root:
         return None
     home = C.build_home(root)
-    elsewhere = bool(home) and home["node"] != C.MASTER_NAME
+    away = home if home and home["node"] != C.MASTER_NAME else None
     build = C.is_build(cmd, settings)
     wrap = False
     if "HIVEMUX_SWARM=0" not in cmd:
         kind = C.kind_of(cmd, settings)
-        if elsewhere and not build and kind != "docker" and (C.opens_output(cmd, cwd, root, home) or
-                                                              C.uses_outputs(cmd, settings, root, cwd)):
-            # it uses outputs that are on a worker: never left to run here on old ones (run builds here when it must)
-            # 일꾼에 있는 산출물을 쓴다: 여기의 낡은 것으로 돌게 두지 않는다 (필요하면 run 이 여기서 빌드한다)
-            wrap = True
-        elif C.heavy(cmd, settings) or (C.docker_line(cmd) and C.docker_home(root)):
+        if away and not build and kind != "docker" and C.opens_output(cmd, cwd, root, away):
+            wrap = True   # run brings the app here, or says to build here / run 이 앱을 가져오거나 여기서 빌드하라고 한다
+        elif away and not build and kind != "docker" and C.uses_outputs(cmd, settings, root, cwd, away):
+            # it uses outputs that are on a worker: never left to run here on old ones
+            # 일꾼에 있는 산출물을 쓴다: 여기의 낡은 것으로 돌게 두지 않는다
+            reason = C.stays_here(cmd, settings, cwd, root, kind, hook=True)
+            if reason and not C.denied_by_rules(cmd, cwd):
+                why = _("the outputs of `%s` are on %s, and this line has to run on this Mac (%s); build here first",
+                        away.get("cmd") or "?", away["node"], reason)
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": "hivemux swarm: " + why}}
+            wrap = not reason
+        elif C.heavy(cmd, settings) or (C.docker_line(cmd) and C.docker_home(root) and not C.kept_here(cmd, settings)):
             # a Docker command (logs, ps, down...) of a project whose containers are on a worker goes to that engine
             # 컨테이너가 일꾼에 있는 프로젝트의 Docker 명령 (logs, ps, down...) 은 그 엔진으로 간다
             wrap = not C.stays_here(cmd, settings, cwd, root, kind, hook=True)
-        wrap = wrap and not C.denied_by_rules(cmd, cwd)
-    if not wrap:
-        if build and elsewhere:
-            # it runs here: now this Mac has the newest outputs / 여기서 돈다: 이제 이 Mac 이 가장 새 산출물을 가진다
-            try:
-                C.set_build_home(root, C.MASTER_NAME, cmd=cmd, cwd=os.path.realpath(cwd), arch=platform.machine())
-            except OSError:
-                pass
+    if not wrap and not (build and away) or C.denied_by_rules(cmd, cwd):
         return None
-    new = dict(ti, command="%s run -c %s" % (self_command(), shlex.quote(cmd)))
+    if wrap:
+        return answer(ti, cmd, cwd, data, "%s run -c %s" % (self_command(), shlex.quote(cmd)))
+    # a build that runs here: when it ends well this Mac has the newest outputs, and the line tells swarm then
+    # 여기서 도는 빌드: 잘 끝나면 이 Mac 이 가장 새 산출물을 가지고, 그때 줄이 swarm 에 알린다
+    if C.runs_in_background(cmd):
+        built_here(cmd, cwd)   # its end is never seen; its outputs are here / 끝을 볼 수 없다. 산출물은 여기 있다
+        return None
+    return answer(ti, cmd, cwd, data, "%s\n__swarm_rc=$?; [ \"$__swarm_rc\" != 0 ] || %s built --cwd %s -c %s >/dev/null "
+                  "2>&1; (exit \"$__swarm_rc\")" % (cmd, self_command(), shlex.quote(os.path.realpath(cwd)), shlex.quote(cmd)))
+
+
+def answer(ti, cmd, cwd, data, line):
+    """The hook's answer: the Bash call runs line instead; "allow" only when the user's rules allowed cmd.
+    훅의 답: Bash 호출은 line 을 돌린다. 사용자 규칙이 cmd 를 허용할 때만 "allow"."""
+    new = dict(ti, command=line)
     out = {"hookEventName": "PreToolUse", "updatedInput": new}
     mode = data.get("permission_mode") or ""
     if mode == "bypassPermissions" or (mode != "auto" and C.allowed_by_rules(cmd, cwd)):
@@ -1390,7 +1551,7 @@ def main(argv):
     cmd, rest = argv[0], argv[1:]
     table = {"run": cmd_run, "add": cmd_add, "remove": cmd_remove, "status": cmd_status, "doctor": cmd_doctor,
              "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook,
-             "daemon": cmd_daemon, "join": swarm_pair.join}
+             "daemon": cmd_daemon, "join": swarm_pair.join, "built": cmd_built}
     if cmd not in table:
         print(_("unknown command %s (hivemux swarm help)", cmd), file=sys.stderr)
         return 2

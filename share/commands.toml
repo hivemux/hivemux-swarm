@@ -31,25 +31,30 @@ long = ["npm run dev", "npm start", "pnpm dev", "pnpm run dev", "yarn dev", "bun
         "npx next dev", "next dev", "vite", "npx vite", "python -m http.server", "python3 -m http.server"]
 docker = ["docker build", "docker run", "docker compose up", "docker-compose up", "docker buildx build"]
 
-# builds: their outputs stay on the computer that ran them, the project's build home (make with only test, check,
-# lint or vet targets, tsc --noEmit and go build ./... leave none)
-# 빌드: 산출물은 빌드를 돌린 컴퓨터, 곧 프로젝트의 빌드 집에 남는다 (test, check, lint, vet 대상만 있는 make,
-# tsc --noEmit, go build ./... 는 남기지 않는다)
+# builds: their outputs stay on the computer that ran them, which becomes the project's build home when the build
+# ends well. make counts only with no target or all, build, release, debug (not -n, help, clean, install...);
+# tsc --noEmit and go build ./... leave nothing.
+# 빌드: 산출물은 빌드를 돌린 컴퓨터에 남고, 빌드가 잘 끝나면 그 컴퓨터가 프로젝트의 빌드 집이 된다. make 는 대상이
+# 없거나 all, build, release, debug 일 때만 (-n, help, clean, install... 은 아니다). tsc --noEmit, go build ./... 는
+# 남기는 것이 없다.
 outputs = ["npm run build*", "pnpm build", "pnpm run build*", "yarn build", "yarn run build*", "bun run build*",
            "npx tsc", "tsc", "cargo build", "go build", "make", "cmake --build", "swift build", "mvn package",
            "mvn install", "gradle build", "./gradlew build", "dotnet build", "xcodebuild"]
 
 # commands that use a build's outputs: when the build home is a worker they run there (so does a command naming a
-# path in an output folder git ignores, such as out/app). A project adds more with [commands] uses = [...].
-# 빌드 산출물을 쓰는 명령: 빌드 집이 일꾼이면 거기서 돈다 (git 이 무시하는 산출물 폴더 안 경로, 예: out/app 을
-# 가리키는 명령도). 프로젝트는 [commands] uses = [...] 로 더한다.
+# path inside one of output_dirs below, such as out/app). A project adds more with [commands] uses = [...];
+# [commands] remove keeps a command here.
+# 빌드 산출물을 쓰는 명령: 빌드 집이 일꾼이면 거기서 돈다 (아래 output_dirs 안의 경로, 예: out/app 을 가리키는
+# 명령도). 프로젝트는 [commands] uses = [...] 로 더하고, [commands] remove 는 명령을 여기 둔다.
 uses = ["./target/*", "target/*", "./.build/*", ".build/*", "node dist/*", "node ./dist/*", "npm start",
         "npm run start*", "npm run preview*", "npm run serve*", "pnpm start", "pnpm run start*", "pnpm preview",
         "pnpm run preview*", "yarn start", "yarn preview", "yarn run start*", "yarn run preview*", "bun run start*",
         "bun run preview*", "cargo run", "swift run", "go run", "python -m http.server", "python3 -m http.server"]
 
-# output folders: not searched for new files after a job, and, when git tracks one (a committed dist/) and the
-# build home is a worker, not sent there over its newer outputs
-# 산출물 폴더: 작업 뒤 새 파일을 찾지 않고, git 이 추적하는 것 (커밋한 dist/) 은 빌드 집이 일꾼이면 그 새 산출물
-# 위로 보내지 않는다
+# output folders at the top of a project: a command naming a path inside one follows the build home, and `open`
+# may bring an .app or a program from it. One git tracks files in (a vue-cli build/, a committed dist/) holds
+# sources: it is synced like any folder and is not an output folder.
+# 프로젝트 맨 위의 산출물 폴더: 그 안의 경로를 가리키는 명령은 빌드 집을 따라가고, `open` 은 거기서 .app 이나
+# 프로그램을 가져올 수 있다. git 이 파일을 추적하는 것 (vue-cli 의 build/, 커밋한 dist/) 은 소스다: 다른 폴더처럼
+# 맞추고, 산출물 폴더가 아니다.
 output_dirs = ["dist", "build", "out", "target", ".next", ".nuxt", ".output", ".build", "DerivedData", ".svelte-kit"]

@@ -817,19 +817,16 @@ class Worker(Node):
     async def _sync(self, root, settings):
         t0 = time.time()
         send_env = (settings.get("files", {}) or {}).get("env", True)
-        # results are what jobs make, cleared on the worker before each: not sent / 결과는 작업이 만든다. 보내지 않는다
-        res = [x.strip("/") for x in (settings.get("results", {}) or {}).get("paths", []) if x.strip("/")]
+        # results are what jobs make, cleared on the worker before each: not sent (unless git tracks them)
+        # 결과는 작업이 만든다. 작업마다 일꾼에서 지우므로 보내지 않는다 (git 이 추적하면 보낸다)
+        res = await asyncio.get_event_loop().run_in_executor(None, C.results_paths, root, settings)
         files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env, res)
         dest = self.rpath(root)
-        # output folders git tracks (a committed dist/) stay as the last build here left them: they stay listed (so
-        # prune keeps them) but are not sent / git 이 추적하는 산출물 폴더 (커밋한 dist/) 는 여기서 한 마지막 빌드가 남긴
-        # 그대로: 목록에는 두되 (prune 이 지우지 않게) 보내지 않는다
-        home = C.build_home(root)
-        mine = await asyncio.get_event_loop().run_in_executor(None, C.tracked_outputs, root) \
-            if files is not None and home and home["node"] == self.name and not home.get("gone") else set()
         base = ["rsync", "-a", "--delete" if files is None else "-a", "-e", C.rsh(self.w, self.conns[0].path)]
         if files is None:
-            skip = list(C.NEVER_SEND) + ["/" + x for x in C.NEVER_SEND_PATHS + tuple(res)] + \
+            # outside git: the output folders there stay (a build home's outputs)
+            # git 밖: 거기 산출물 폴더는 남긴다 (빌드 집의 산출물)
+            skip = sorted(set(C.NEVER_SEND) | set(C.output_dirs())) + ["/" + x for x in C.NEVER_SEND_PATHS + tuple(res)] + \
                 ([] if send_env else [".env*"])
             argv = base + ["--exclude=" + x for x in skip] + ["--exclude=.hivemux-swarm-copy",
                                                                       root + "/", C.rsync_remote(self.w["host"], dest + "/")]
@@ -841,9 +838,8 @@ class Worker(Node):
             if src == 0 and same.get("same"):
                 log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged")
                 return True
-            sent = lambda fs: [f for f in fs if f.split("/")[0] not in mine]  # noqa: E731
             with tempfile.NamedTemporaryFile("wb", delete=False, dir=C.DATA, prefix="files-") as f:
-                f.write("\0".join(sent(files)).encode("utf-8", "surrogateescape"))
+                f.write("\0".join(files).encode("utf-8", "surrogateescape"))
                 lst = f.name
             try:
                 # prune first: what the last list had and this one does not goes, and a folder that is now a file
@@ -860,7 +856,7 @@ class Worker(Node):
                     if files is None:
                         raise RuntimeError("sync failed: could not list the files again")
                     with open(lst, "wb") as f:
-                        f.write("\0".join(sent(files)).encode("utf-8", "surrogateescape"))
+                        f.write("\0".join(files).encode("utf-8", "surrogateescape"))
                     rc, err = await self.prune(dest, files)
                     if rc == 0:
                         rc, _x, err = await run(argv, timeout=900)
@@ -868,8 +864,7 @@ class Worker(Node):
                 os.unlink(lst)
         if rc != 0:
             raise RuntimeError("sync failed: %s" % err.decode(errors="replace").strip()[-300:])
-        log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "%s files" % (len(files) if files else "walk") +
-            (" (kept its own %s)" % ", ".join(sorted(mine)) if mine else ""))
+        log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "%s files" % (len(files) if files else "walk"))
         return files is not None
 
     async def prune(self, dest, files):
@@ -1260,15 +1255,17 @@ class Daemon:
         except OSError as e:
             log("docker homes:", e)
 
-    def home_gone(self, root, name):
-        """Why the build home's outputs cannot be used, or None: its worker is gone or offline, or its copy was
-        removed. 빌드 집의 산출물을 쓸 수 없는 이유: 일꾼이 없거나 꺼졌거나 사본이 지워졌다. 쓸 수 있으면 None."""
+    def home_gone(self, home):
+        """Why the outputs of a build home (an entry of build-homes.json) cannot be used, or None: its worker is gone
+        or offline, or its copy was removed. 빌드 집 (build-homes.json 의 항목) 의 산출물을 쓸 수 없는 이유: 일꾼이
+        없거나 꺼졌거나 사본이 지워졌다. 쓸 수 있으면 None."""
+        name = home["node"]
         if name == C.MASTER_NAME:
             return None
         n = self.workers.get(name)
         if n is None:
             return _("%s is not a worker any more", name)
-        if (C.build_home(root) or {}).get("gone"):
+        if home.get("gone"):
             return _("its copy on %s was removed", name)
         if not n.connected:
             return _("%s is offline", name)
@@ -1289,13 +1286,18 @@ class Daemon:
             nodes = [self.master] + nodes   # a line that has to run here / 여기서 돌아야 하는 줄
         # a project's Docker commands go to the engine that has its containers / 프로젝트의 Docker 명령은 컨테이너가 있는 엔진으로
         home = self.docker_home(root) if req["kind"] == "docker" and not req.get("on") else None
-        # a command that uses build outputs waits for the computer that has them, up to queue_wait_s; gone or offline,
-        # it goes anywhere and builds again first / 빌드 산출물을 쓰는 명령은 그것이 있는 컴퓨터를 queue_wait_s 까지
-        # 기다린다. 없거나 꺼졌으면 어디로든 가서 먼저 다시 빌드한다
-        follow = req.get("follow") if not req.get("on") else None
-        if follow and (self.home_gone(root, follow) or
-                       time.time() - getattr(p, "t", time.time()) >= cfg["limits"]["queue_wait_s"]):
-            follow = None
+        # a command that uses build outputs goes to the computer that has them now (a build may have ended since the
+        # client looked), waiting for it up to queue_wait_s; gone, offline or busy that long, it fails: build again
+        # 빌드 산출물을 쓰는 명령은 지금 그것이 있는 컴퓨터로 간다 (클라이언트가 본 뒤 빌드가 끝났을 수 있다). queue_wait_s
+        # 까지 기다린다. 없거나 꺼졌거나 그만큼 바쁘면 실패한다: 다시 빌드하라고
+        follow, bhome = None, {}
+        if req.get("follow") and not req.get("on"):
+            bhome = C.build_home(root) or {}
+            follow = bhome.get("node")
+            bad = self.home_gone(bhome) if follow else None
+            if bad:
+                return None, {"failed": _("the outputs of `%s` are on %s (%s); %s", bhome.get("cmd") or "?", follow,
+                                          bad, _("build again"))}
         if follow == C.MASTER_NAME and self.master not in nodes:
             nodes = [self.master] + nodes
         # builds and tests prefer the computer of the last build: its caches are warm / 빌드와 테스트는 마지막 빌드의
@@ -1385,6 +1387,10 @@ class Daemon:
                 score -= 0.2
             if best is None or score < best[0]:
                 best = (score, n)
+        waited = time.time() - getattr(p, "t", time.time())
+        if follow and follow != C.MASTER_NAME and not best and waited >= cfg["limits"]["queue_wait_s"]:
+            return None, {"failed": _("the outputs of `%s` are on %s (%s); %s", bhome.get("cmd") or "?", follow,
+                                      _("%s has been busy for %ds", follow, waited), _("build again"))}
         return (best[1] if best else None), why
 
     def give_cores(self, n, est):
@@ -1426,6 +1432,10 @@ class Daemon:
                 continue
             try:
                 node, why = self.choose(p)
+                if node is None and why.get("failed"):
+                    self.queue.remove(p)
+                    p.fut.set_result((None, why))
+                    continue
             except Exception:
                 # one bad request (a setting, a lock file it cannot read) must not stop the line: it runs here
                 # 요청 하나의 문제 (설정, 읽을 수 없는 lock 파일) 로 줄 전체가 서면 안 된다: 여기서 돌린다
@@ -1580,7 +1590,8 @@ class Daemon:
                     await asyncio.wait([gone])   # let the read end before anyone reads again / 읽기가 끝나게
             node, why = p.fut.result()
             if node is None:
-                await send(w, {"op": "failed", "text": _("%s cannot run this job: %s", msg["on"], why["never"])})
+                await send(w, {"op": "failed", "text": why.get("failed") or
+                               _("%s cannot run this job: %s", msg["on"], why["never"])})
                 return None
             job = {"id": msg["id"], "node": node.name, "root": root, "project": msg.get("project", ""), "key": key,
                    "kind": msg["kind"], "t": time.time(), "ports": set(), "cmd": msg["cmd"][:200],
@@ -1608,10 +1619,6 @@ class Daemon:
         if node.master:
             if msg["kind"] == "docker":
                 reply["docker"] = "local"
-            follow = msg.get("follow")
-            if follow and follow != node.name:
-                reply["rebuild"] = True
-                reply["rebuild_why"] = self.home_gone(root, follow) or _("%s is busy", follow)
             await send(w, reply)
             return job
         # a worker: sync, ports, then hand over the ssh command / 일꾼: 맞추고, 포트 잇고, ssh 명령을 넘긴다
@@ -1659,13 +1666,10 @@ class Daemon:
             await send(w, {"op": "note", "text": _("%s: %s; choosing again", node.name, str(e)[:200])})
             return await self.place(msg, w, r)
         reply["env"].update(C.spec_env(self.specs.get(t) for t in msg.get("tools", [])))
-        follow = msg.get("follow")
-        if follow and (follow != node.name or self.home_gone(root, follow)):
-            reply["rebuild"] = True
-            reply["rebuild_why"] = self.home_gone(root, follow) or _("%s is busy", follow)
         reply.update({"ssh": C.ssh_on(node.w, conn.path) + [node.w["host"]], "agent": C.agent_remote(node.w),
                       "cwd": node.rpath(msg["cwd"]), "map": path_map(node.rpath(root), root) if root else None,
-                      "results": (settings.get("results", {}) or {}).get("paths", []),
+                      "results": await asyncio.get_event_loop().run_in_executor(None, C.results_paths, root, settings),
+                      "os": node.tools.get("_os"), "arch": node.tools.get("_arch"),
                       "remote_root": node.rpath(root) if root else None})
         if root:
             node.used_roots[root] = time.time()
@@ -1695,12 +1699,14 @@ class Daemon:
         except Exception as e:
             log("history:", e)
         b = msg.get("build")
-        if isinstance(b, dict) and b.get("cmd") and job["root"]:
+        if isinstance(b, dict) and b.get("cmd") and job["root"] and msg.get("exit") == 0:
+            # a build that ended well moves the build home / 잘 끝난 빌드가 빌드 집을 옮긴다
             n = self.workers.get(job["node"])
-            arch = platform.machine() if job["node"] == C.MASTER_NAME else (n.tools.get("_arch") if n else None)
+            tools = {"_os": "darwin", "_arch": platform.machine()} if job["node"] == C.MASTER_NAME else \
+                (n.tools if n else {})
             try:
                 C.set_build_home(job["root"], job["node"], cmd=b["cmd"], cwd=b.get("cwd") or job["root"],
-                                 derived=b.get("derived"), arch=arch)
+                                 derived=b.get("derived"), os=tools.get("_os"), arch=tools.get("_arch"))
             except OSError as e:
                 log("build homes:", e)
         if msg.get("nodir") and job["root"]:
@@ -1809,18 +1815,41 @@ class Daemon:
         return {"op": "rmcopy", "ok": rc == 0, "data": data}
 
     async def fetch(self, name, root, paths):
-        """Bring paths of a project (an .app bundle, a file) from a worker's copy to the master, each swapped in
-        whole. 일꾼 사본의 경로 (.app 묶음, 파일) 를 마스터로 가져온다. 하나씩 통째로 바꿔 끼운다."""
+        """Bring paths of a project (an .app bundle, a program in an output folder) from a worker's copy to the
+        master, each swapped in whole. Only outputs of the build home, inside the project, and never over a path
+        this Mac built itself. / 일꾼 사본의 경로 (.app 묶음, 산출물 폴더 안의 프로그램) 를 마스터로 가져온다. 하나씩
+        통째로 바꿔 끼운다. 빌드 집의 산출물만, 프로젝트 안에서만, 이 Mac 이 직접 빌드한 경로 위로는 결코 아니다."""
         n = self.workers.get(name)
+        home = C.build_home(root) if root else None
         if not n or not n.connected or not n.conns:
             return {"op": "fetch", "ok": False, "why": _("%s is offline", name)}
+        if not home or home["node"] != name or home.get("gone"):
+            return {"op": "fetch", "ok": False, "why": _("the project's build outputs are not on %s", name)}
+        real = os.path.realpath(root)
         for rel in paths:
             rel = str(rel).strip("/")
-            if not rel or ".." in rel.split("/") or not root:
-                return {"op": "fetch", "ok": False, "why": _("not in a project swarm sends out")}
             dest = os.path.join(root, rel)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            tmp = tempfile.mkdtemp(prefix=".swarm-", dir=os.path.dirname(dest))
+            up = os.path.dirname(dest)
+            while not os.path.lexists(up) and up != root:
+                up = os.path.dirname(up)
+            # inside the project, also through links / 링크를 따라가도 프로젝트 안
+            if not rel or ".." in rel.split("/") or not C.in_outputs([rel], root, home) or \
+                    not (os.path.realpath(up) + "/").startswith(real + "/"):
+                return {"op": "fetch", "ok": False, "why": _("%s is not an output of the project's build", rel)}
+            if os.path.lexists(dest) and rel not in (home.get("fetched") or []):
+                return {"op": "fetch", "ok": False, "why": _("%s here is this Mac's own build", rel)}
+        base = os.path.join(root, C.SWARM_DIR)
+        os.makedirs(base, exist_ok=True)
+        gi = os.path.join(base, ".gitignore")
+        if not os.path.exists(gi):
+            with open(gi, "w") as f:
+                f.write("*\n")   # swarm's folder ignores itself / swarm 의 폴더는 스스로를 무시한다
+        for rel in paths:
+            rel = str(rel).strip("/")
+            dest = os.path.join(root, rel)
+            # fetched next to the project first; folders here are made only once it came
+            # 먼저 프로젝트 안 swarm 의 폴더로 받는다. 여기 폴더는 받은 뒤에만 만든다
+            tmp = tempfile.mkdtemp(prefix="fetch-", dir=base)
             try:
                 src = C.rsync_remote(n.w["host"], "%s/%s" % (n.rpath(root), rel))
                 rc, _x, err = await run(["rsync", "-a", "-e", C.rsh(n.w, n.conns[0].path), src, tmp + "/"],
@@ -1829,6 +1858,7 @@ class Daemon:
                 if rc != 0 or not os.path.lexists(got):
                     return {"op": "fetch", "ok": False, "why": _("could not bring back %s: %s", rel,
                                                                  err.decode(errors="replace").strip()[-200:])}
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
                 old = dest + ".swarm-old-%d" % os.getpid() if os.path.lexists(dest) else None
                 if old:
                     os.rename(dest, old)
@@ -1841,11 +1871,12 @@ class Daemon:
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
             log(name, "fetched", rel, "for", root)
-            if rel.startswith(C.SWARM_DIR + "/"):
-                gi = os.path.join(root, C.SWARM_DIR, ".gitignore")
-                if not os.path.exists(gi):
-                    with open(gi, "w") as f:
-                        f.write("*\n")   # swarm's folder ignores itself / swarm 의 폴더는 스스로를 무시한다
+            try:
+                cur = C.build_home(root) or {}
+                if cur.get("node") == name:
+                    C.set_build_home(root, fetched=sorted(set(cur.get("fetched") or []) | {rel}))
+            except OSError as e:
+                log("build homes:", e)
         return {"op": "fetch", "ok": True}
 
     async def housekeeping(self):
