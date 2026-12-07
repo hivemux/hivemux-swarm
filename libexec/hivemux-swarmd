@@ -1663,16 +1663,17 @@ class Daemon:
 
     def idle(self):
         """Nothing would be cut off by a restart: no client connected, no job, queue or reservation, no relayed port
-        or Docker containers being watched, no copy, install or sync on its way.
-        다시 띄워도 끊기는 것이 없다: 붙은 클라이언트, 작업, 줄, 잡아 둔 자리, 중계하는 포트, 지켜보는 Docker 컨테이너,
-        진행 중인 사본·설치·동기화가 없다."""
+        or Docker engine being watched, no copy, install or sync on its way. (Which containers are swarm's is kept in
+        the workers' state: a restart keeps that.) / 다시 띄워도 끊기는 것이 없다: 붙은 클라이언트, 작업, 줄, 잡아 둔
+        자리, 중계하는 포트, 지켜보는 Docker 엔진, 진행 중인 사본·설치·동기화가 없다. (어느 컨테이너가 swarm 의 것인지는
+        일꾼 상태에 남는다: 다시 떠도 그대로다.)"""
         if self.clients or self.queue or self.jobs or self.ports:
             return False
         for n in [self.master] + list(self.workers.values()):
             if n.reserved:
                 return False
         for n in self.workers.values():
-            if n.docker_owned or getattr(n, "_docker_watch", False) or n.deps_busy or \
+            if getattr(n, "_docker_watch", False) or n.deps_busy or \
                     "preparing" in n.ready.values() or \
                     any(v in ("queued", "installing") for v in n.installing.values()) or \
                     any(not f.done() for _t, f in n.syncing.values()):

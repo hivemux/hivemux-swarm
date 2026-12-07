@@ -553,6 +553,9 @@ echo "== an upgrade: the older scheduler and its agent, busy, then idle"
 OLD="$T/old"; spid() { python3 -c "import json,sys;print(json.load(sys.stdin)['pid'])"; }
 if git -C "$HERE/.." rev-parse -q --verify main >/dev/null; then
   mkdir -p "$OLD" && git -C "$HERE/.." archive main | tar -x -C "$OLD"
+  # that release's agent probes xcodebuild, which leaves result bundles in the user's temp folder: taken away below
+  # 그 릴리스의 에이전트는 xcodebuild 를 불러 사용자 임시 폴더에 결과 묶음을 남긴다: 아래에서 치운다
+  RB="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)"; ls -d "$RB"ResultBundle_* 2>/dev/null | sort > "$T/rb0"
   cd "$P"; "$S" daemon stop >/dev/null
   python3 "$OLD/libexec/hivemux-swarmd" >/dev/null 2>&1 & op=$!
   for i in $(seq 1 50); do [ -S "$T/home/data/sock" ] && break; sleep 0.2; done; sleep 3
@@ -584,6 +587,7 @@ PY
   out=$(HOME="$T/ow" py "import os, types; $(cat $T/ow.py)" "$S" "$T/old-agent" "$T/ow" "$HERE/../agent/hivemux-swarm-agent" 2>&1)
   check "  ...a job goes in the last release's form to its agent, in this one's to this agent" "[ \"\$out\" = True ] || { echo \"\$out\"; false; }"
   rm -f "$T"/up.*
+  [ -n "$RB" ] && ls -d "$RB"ResultBundle_* 2>/dev/null | sort | comm -13 "$T/rb0" - | while read -r rb; do rm -rf "$rb"; done
 fi
 # a scheduler restarts itself into new code when idle: never under a running job / 한가할 때 새 코드로 스스로 다시 뜬다
 RN="$T/rn"; mkdir -p "$RN" "$T/rnh/config" && cp -R "$HERE/../bin" "$HERE/../lib" "$HERE/../libexec" "$HERE/../agent" "$HERE/../share" "$RN/"
@@ -1133,6 +1137,7 @@ async def main():
     cs[0]["id"] = "mine2"; cs[0]["created"] = 1000; a2.docker_windows = []
     D.claim(a2, cs)
     expect("  ...and compose starting its old container again is still swarm's", a2.docker_owned == {"mine2"})
+    expect("  ...which, kept in the state, does not hold a restart off", a.docker_owned and D.idle())
     expect("deps are read off the event loop", D.deps_list("/nowhere") is None)
     await asyncio.sleep(0.5)
     expect("  ...and are there a moment later", D.deps_list("/nowhere") == [])
