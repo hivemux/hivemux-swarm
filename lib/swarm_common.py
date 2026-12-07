@@ -1986,7 +1986,12 @@ def heavy_segment(cmd, project_settings=None, cwd=None, root=None):
     pieces = plain_pieces(cmd)
     if not pieces or not heavy(cmd, project_settings) or docker_line(cmd):
         return None
-    hits = [k for k, (p, _sep) in enumerate(pieces) if heavy(p.strip(), project_settings)]
+    # each piece by itself, as the shell splits the line (heavy() splits roughly, inside quotes too)
+    # 셸이 나누는 대로 조각마다 (heavy() 는 따옴표 안에서도 대충 나눈다)
+    send, remove = command_patterns(project_settings)
+    if any(matches(r, p) for p, _sep in pieces for r in remove):
+        return None
+    hits = [k for k, (p, _sep) in enumerate(pieces) if any(matches(x, p) for x in send)]
     if len(hits) != 1:
         return None
     k = hits[0]

@@ -367,9 +367,10 @@ check "hook sends out the test of a line with tee or a redirect into a file; tee
   "onlyheavy \"\$o2\" '' \"'npm test' | tee log\" && onlyheavy \"\$o3\" '' \"'npm test' > /tmp/t.txt\""
 o1=$(hj 'npm test > a.txt && npm run build > b.txt'); o2=$(hj 'cat x | npm test > f'); o3=$(hj 'npm test < in.txt > f')
 o4=$(hj 'cd src && npm test > f'); o5=$(hj 'npm test > f; (rm -rf x)'); o6=$(hj 'npm run build > b.txt && node dist/x.js')
-o7=$(hj 'npm >f test'); o8=$(hj 'npm run dev > f')
-check "  ...not two heavy commands, input from a pipe or a file, after a cd, a subshell, a build whose outputs the line uses, a redirect amid the words, a dev server" \
-  "[ -z \"\$o1\$o2\$o3\$o4\$o5\$o6\$o7\$o8\" ]"
+o7=$(hj 'npm >f test'); o8=$(hj 'npm run dev > f'); o9=$(hj "git commit -m 'fix; make lint' > f")
+o10=$(hj "git log --grep 'a | npm test' | tee log")
+check "  ...not two heavy commands, input from a pipe or a file, after a cd, a subshell, a build whose outputs the line uses, a redirect amid the words, a dev server, a heavy word in quotes" \
+  "[ -z \"\$o1\$o2\$o3\$o4\$o5\$o6\$o7\$o8\$o9\$o10\" ]"
 o1=$(hj 'npm test > t.log'); o2=$(hj 'npm test > t.log; echo done'); o3=$(HJ="$FA" hj 'npm test > t.log')
 check "  ...allowed only as the whole line was: by the rules, never past an ask rule" \
   "echo \"\$o1\" | grep -q '\"allow\"' && echo \"\$o2\" | grep -q 'run -c' && ! echo \"\$o2\" | grep -q '\"allow\"' && [ -z \"\$o3\" ]"
