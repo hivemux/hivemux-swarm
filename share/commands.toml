@@ -32,11 +32,11 @@ long = ["npm run dev", "npm start", "pnpm dev", "pnpm run dev", "yarn dev", "bun
 docker = ["docker build", "docker run", "docker compose up", "docker-compose up", "docker buildx build"]
 
 # builds: their outputs stay on the computer that ran them, which becomes the project's build home when the build
-# ends well. make counts only with no target or all, build, release, debug (not -n, help, clean, install...);
-# tsc --noEmit and go build ./... leave nothing.
-# 빌드: 산출물은 빌드를 돌린 컴퓨터에 남고, 빌드가 잘 끝나면 그 컴퓨터가 프로젝트의 빌드 집이 된다. make 는 대상이
-# 없거나 all, build, release, debug 일 때만 (-n, help, clean, install... 은 아니다). tsc --noEmit, go build ./... 는
-# 남기는 것이 없다.
+# ends well. make counts unless -n or every target is one such as clean, help, install, test, check, lint (make
+# clean all and make server count); tsc --noEmit and go build ./... leave nothing.
+# 빌드: 산출물은 빌드를 돌린 컴퓨터에 남고, 빌드가 잘 끝나면 그 컴퓨터가 프로젝트의 빌드 집이 된다. make 는 -n 이거나
+# 대상이 모두 clean, help, install, test, check, lint 같은 것일 때 말고는 빌드다 (make clean all, make server 는 빌드).
+# tsc --noEmit, go build ./... 는 남기는 것이 없다.
 outputs = ["npm run build*", "pnpm build", "pnpm run build*", "yarn build", "yarn run build*", "bun run build*",
            "npx tsc", "tsc", "cargo build", "go build", "make", "cmake --build", "swift build", "mvn package",
            "mvn install", "gradle build", "./gradlew build", "dotnet build", "xcodebuild"]

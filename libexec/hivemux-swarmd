@@ -39,6 +39,7 @@ def copy_word(st, said=None):
 
 
 EST_DEFAULT = {"cpu": 2.0, "mem": 2.0, "disk": 1.0}
+OFFLINE_GRACE_S = 20           # how long a worker that is reconnecting is waited for / 다시 잇는 일꾼을 기다리는 시간
 CONTROL_SESSIONS = 3          # sessions kept free on connection 0 for watch, sync, installs / 연결 0 에 남겨 둘 세션
 
 
@@ -1003,10 +1004,12 @@ class Worker(Node):
             self.d.kick()
 
     def deps_current(self, root, deps):
-        """The installs made before the first job are there for these lock files (or failed for them lately).
-        첫 작업 전의 설치가 이 잠금 파일들로 되어 있다 (또는 최근에 실패했다)."""
+        """The installs made before the first job are there for these lock files, or failed for them: a failed one is
+        tried again for the jobs that need it (deps_block), never by preparing the whole copy again.
+        첫 작업 전의 설치가 이 잠금 파일들로 되어 있거나 실패했다: 실패한 것은 그것이 필요한 작업을 위해 다시 해 본다
+        (deps_block). 사본 전체를 다시 준비하지는 않는다."""
         have, bad = self.deps.get(root, {}), self.deps_bad.get(root, {})
-        return all(have.get(lock) == h or (lock in bad and bad[lock][0] == h and time.time() - bad[lock][3] < 600)
+        return all(have.get(lock) == h or (lock in bad and bad[lock][0] == h)
                    for lock, _x, cmd, h in deps if C.deps_upfront(lock, cmd))
 
     def deps_block(self, root, deps, req):
@@ -1366,17 +1369,27 @@ class Daemon:
         if home in req.get("exclude", []):
             home = None
         # a command that uses build outputs goes to the computer that has them now (a build may have ended since the
-        # client looked), waiting for it up to queue_wait_s; gone, offline or busy that long, it fails: build again
-        # 빌드 산출물을 쓰는 명령은 지금 그것이 있는 컴퓨터로 간다 (클라이언트가 본 뒤 빌드가 끝났을 수 있다). queue_wait_s
-        # 까지 기다린다. 없거나 꺼졌거나 그만큼 바쁘면 실패한다: 다시 빌드하라고
+        # client looked), waiting for it up to queue_wait_s; gone, never able to take it, or busy that long, it
+        # fails: build again. An offline home is waited for a while longer: it is back soon after a restart or a
+        # short drop. / 빌드 산출물을 쓰는 명령은 지금 그것이 있는 컴퓨터로 간다 (클라이언트가 본 뒤 빌드가 끝났을 수
+        # 있다). queue_wait_s 까지 기다린다. 없거나 결코 못 받거나 그만큼 바쁘면 실패한다: 다시 빌드하라고. 꺼진 집은
+        # 조금 더 기다린다: 재시작이나 짧은 끊김 뒤에는 곧 돌아온다
         follow, bhome = None, {}
+        p.follow_wait = False
+        waited = time.time() - getattr(p, "t", time.time())
         if req.get("follow") and not req.get("on"):
             bhome = C.build_home(root) or {}
             follow = bhome.get("node")
             bad = self.home_gone(bhome) if follow else None
             if bad:
+                n = self.workers.get(follow)
+                if n and not bhome.get("gone") and not n.connected and \
+                        waited < max(cfg["limits"]["queue_wait_s"], OFFLINE_GRACE_S):
+                    p.follow_wait = True   # not the master after queue_wait_s either / queue_wait_s 뒤에도 마스터로 가지 않는다
+                    return None, {follow: bad}
                 return None, {"failed": _("the outputs of `%s` are on %s (%s); %s", bhome.get("cmd") or "?", follow,
                                           bad, _("build again"))}
+            p.follow_wait = bool(follow) and follow != C.MASTER_NAME
         if follow == C.MASTER_NAME and self.master not in nodes:
             nodes = [self.master] + nodes
         # builds and tests prefer the computer of the last build: its caches are warm / 빌드와 테스트는 마지막 빌드의
@@ -1478,10 +1491,11 @@ class Daemon:
                 score -= 0.2
             if best is None or score < best[0]:
                 best = (score, n)
-        waited = time.time() - getattr(p, "t", time.time())
-        if follow and follow != C.MASTER_NAME and not best and waited >= cfg["limits"]["queue_wait_s"]:
+        if follow and follow != C.MASTER_NAME and not best and (follow in never or
+                                                                 waited >= cfg["limits"]["queue_wait_s"]):
             return None, {"failed": _("the outputs of `%s` are on %s (%s); %s", bhome.get("cmd") or "?", follow,
-                                      _("%s has been busy for %ds", follow, waited), _("build again"))}
+                                      never.get(follow) or _("%s has been busy for %ds", follow, waited),
+                                      _("build again"))}
         return (best[1] if best else None), why
 
     def deps_list(self, root):
@@ -1553,7 +1567,8 @@ class Daemon:
                 node, why = self.master, {"note": _("could not choose a computer: running on the master")}
             waited = time.time() - p.t
             on = p.req.get("on")
-            if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and (not on or on == C.MASTER_NAME):
+            if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and (not on or on == C.MASTER_NAME) and \
+                    not getattr(p, "follow_wait", False):
                 # a line that has to run here runs here after the wait, whatever the master's room
                 # 여기서 돌아야 하는 줄은 기다린 뒤 마스터의 여유와 상관없이 여기서 돈다
                 if C.MASTER_NAME not in p.req.get("exclude", []) or not self.workers or on == C.MASTER_NAME:
@@ -1616,6 +1631,11 @@ class Daemon:
                 except ValueError:
                     continue
                 op = msg.get("op")
+                if self.renewing:
+                    # stopping to start again with new code: the client asks the new one / 새 코드로 다시 뜨려고 멈추는
+                    # 중: 클라이언트는 새것에 묻는다
+                    await send(w, {"op": "renewing"})
+                    break
                 if op == "ping":
                     # proto: what the client may speak (2: the job's environment and command on the agent's stdin,
                     # fetch) / proto: 클라이언트가 쓸 수 있는 말
@@ -1985,7 +2005,7 @@ class Daemon:
         finally:
             n._docker_watch = False
 
-    async def connected(self, name, wait=20):
+    async def connected(self, name, wait=OFFLINE_GRACE_S):
         """The worker, once connected: a scheduler that just started (an upgrade) is still connecting. None when it
         is not a worker, or not connected within wait s. / 연결된 일꾼. 막 뜬 배정 담당 (업그레이드) 은 아직 잇는 중이다.
         일꾼이 아니거나 wait 초 안에 이어지지 않으면 None."""
@@ -2023,6 +2043,7 @@ class Daemon:
             return {"op": "fetch", "ok": False, "why": _("%s is offline", name)}
         if not home or home["node"] != name or home.get("gone"):
             return {"op": "fetch", "ok": False, "why": _("the project's build outputs are not on %s", name)}
+        loop = asyncio.get_event_loop()
         real = os.path.realpath(root)
         for rel in paths:
             rel = str(rel).strip("/")
@@ -2031,12 +2052,13 @@ class Daemon:
             while not os.path.lexists(up) and up != root:
                 up = os.path.dirname(up)
             # inside the project, also through links / 링크를 따라가도 프로젝트 안
-            if not rel or ".." in rel.split("/") or not C.in_outputs([rel], root, home) or \
+            # git ls-files: off the event loop / 이벤트 루프 밖에서
+            if not rel or ".." in rel.split("/") or \
+                    not await loop.run_in_executor(None, C.in_outputs, [rel], root, home) or \
                     not (os.path.realpath(up) + "/").startswith(real + "/"):
                 return {"op": "fetch", "ok": False, "why": _("%s is not an output of the project's build", rel)}
             if os.path.lexists(dest) and rel not in (home.get("fetched") or []):
                 return {"op": "fetch", "ok": False, "why": _("%s here is this Mac's own build", rel)}
-        loop = asyncio.get_event_loop()
         base = os.path.join(root, C.SWARM_DIR)
         os.makedirs(base, exist_ok=True)
         gi = os.path.join(base, ".gitignore")

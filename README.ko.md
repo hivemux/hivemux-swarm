@@ -24,23 +24,24 @@ Claude Code가 돌리는 테스트, 빌드, 개발 서버, Docker를 여러 Mac 
   - 실행 전에 일꾼의 사본을 맞춥니다. git이 추적하는 파일(서브모듈과 안에 든 저장소의 것 포함)과 `.env*`를 rsync로
     보내며, 보통 0.1초 안에 끝납니다.
   - 잠금 파일이 바뀌면 일꾼에서 의존성을 다시 설치합니다. 루트와 그 아래 두 단계까지의 폴더 가운데 사본에 가는 것에서
-    찾습니다(npm, pnpm, yarn, bun, uv, poetry). Bundler와 mix의 것, 그리고 `examples/`, `docs/` 같은 폴더의 것은 그것이
-    필요한 작업이 올 때만 설치합니다. 설치가 실패하면 그것이 필요한 작업(그 폴더, 그 위, 그 아래의 작업)만 그 일꾼에서
-    빠집니다.
+    찾습니다(npm, pnpm, yarn, bun, uv, poetry, 그리고 루트의 Bundler와 mix). 루트 아래 폴더의 Bundler와 mix의
+    것(CocoaPods용 `ios/` Gemfile 등), 그리고 `examples/`, `docs/` 같은 폴더의 것은 그것이 필요한 작업이 올 때만
+    설치합니다. 설치가 실패하면 그것이 필요한 작업(그 폴더, 그 위, 그 아래의 작업. Bundler와 mix의 것은 그것을 쓰는
+    작업)만 그 일꾼에서 빠집니다.
   - `node_modules`, `target`, `.venv` 같은 것은 복사하지 않고 컴퓨터마다 따로 둡니다.
 - **여기서와 같은 작업:** 일꾼의 작업은 Claude 셸의 환경(`settings.json`의 `env`, `DATABASE_URL` 등. 이 Mac 자신의
-  `PATH`, `HOME`, `JAVA_HOME`, `CC`, `LDFLAGS`, `RUSTC_WRAPPER` 같은 툴체인 설정, 프로젝트 밖의 이 Mac 경로를 가리키는
-  값은 빼고), 프로젝트의 `.venv`, 마스터와 같은 도구 버전(Python, Swift, Go는 작은 버전까지. 자신의 Python을 가져오는
-  uv나 Poetry 프로젝트에서 Python은 큰 버전만)으로 돕니다. 거기서 같게 돌지 않을 명령은 마스터에 남습니다. 출력을
-  파일로 쓰는 명령(`> 파일`, `tee`), 마스터나 프로젝트 밖의 경로를 가리키는 명령, 창을 여는 명령(`open`), 기기용으로
-  서명하거나 아카이브를 만드는 명령(`xcodebuild -sdk iphoneos`, `archive`, `-exportArchive`, `CODE_SIGN_IDENTITY=`,
-  `-allowProvisioningUpdates`), 시뮬레이터용이나
+  `PATH`, `HOME`, `JAVA_HOME`, `CC`, `LDFLAGS`, `RUSTC_WRAPPER` 같은 툴체인 설정, 프로젝트 밖에 있는 이 Mac 경로를
+  가리키는 값은 빼고. URL의 `/app`이나 `/dev/null`은 갑니다), 프로젝트의 `.venv`, 마스터와 같은 도구 버전(Python,
+  Swift, Go는 작은 버전까지. 자신의 Python을 가져오는 uv나 Poetry 프로젝트에서 Python은 큰 버전만)으로 돕니다. 거기서
+  같게 돌지 않을 명령은 마스터에 남습니다. 출력을 파일로 쓰는 명령(`> 파일`, `tee`), 마스터나 프로젝트 밖의 경로를
+  가리키는 명령, 창을 여는 명령(`open`), 기기용으로 서명하거나 아카이브를 만드는 명령(`xcodebuild -sdk iphoneos`,
+  `archive`, `-exportArchive`, `CODE_SIGN_IDENTITY=`, `-allowProvisioningUpdates`), 시뮬레이터용이나
   `CODE_SIGNING_ALLOWED=NO`가 아닌 다른 `xcodebuild`(프로젝트에 둔 서명은 명령줄에 보이지 않습니다), `xcodebuild`
   조회(`-list`, `-show...`, `-version`, `-download...`), `cargo fix`와 `cargo clippy --fix`(사본에 없는 git 기록이
   필요합니다. `--allow-no-vcs`면 나갑니다), `jest -o`/`--changedSince`, `&`로 뒤에서 도는 명령이 그렇습니다(`run --on
-  이름`은 이런 줄을 거절합니다. 거기서 띄운 것이 줄과 함께 끝나기 때문입니다). git
-  프로젝트가 아니면 `-u` 스냅숏 갱신과 `--fix`도 남습니다. 훅을 거칠 때는 `cd`가 든 줄도 남습니다. Claude Code는 돌린
-  명령의 폴더를 따라가기 때문입니다.
+  이름`은 이런 줄을 거절합니다. 거기서 띄운 것이 줄과 함께 끝나기 때문입니다). git 프로젝트가 아니면 `-u` 스냅숏
+  갱신과 `--fix`도 남습니다. 훅을 거칠 때는 `cd`가 든 줄도 남습니다. Claude Code는 돌린 명령의 폴더를 따라가기
+  때문입니다.
 - **돌아오는 것:** git 프로젝트에서는 일꾼의 작업이 소스에서 바꾼 것이 작업 뒤에 돌아옵니다. 맞춘 파일 가운데 바꾸거나
   이름을 바꾸거나 지운 것, 그리고 git이 무시하지 않는 새 파일(만든 코드, `node_modules` 밖의 Prisma 클라이언트, 소스
   옆의 `.d.ts`, `go generate`, `-u`가 쓴 스냅숏, `--fix`)입니다. 에이전트가 사본을 맞춘 때와 비교하므로(파일 목록과
@@ -49,16 +50,18 @@ Claude Code가 돌리는 테스트, 빌드, 개발 서버, Docker를 여러 Mac 
   만든 곳에 남습니다. 서브모듈 안의 새 파일과 다른 OS나 CPU용으로 빌드된 프로그램도 남습니다(알림에 이름이 나옵니다).
 - **빌드:** 테스트처럼 일꾼으로 갑니다. 프로젝트에서 마지막으로 잘 끝난(종료 코드 0) 빌드가 돈 컴퓨터가 빌드
   집입니다(`build-homes.json`). 마스터에서 빌드하면 다시 마스터가 집입니다. 빌드는
-  [share/commands.toml](share/commands.toml)의 `outputs` 패턴이고, `make`는 대상이 없거나 `all`, `build`,
-  `release`, `debug`일 때만입니다. 산출물을 쓰는 명령은 빌드 집으로 따라갑니다. `./target/...`, `node dist/...`,
-  `npm start`, `npm run start|preview|serve`, `cargo run`, `swift run`, `go run`, `python -m http.server`(`uses`,
-  `[commands] uses`로 더함), 그리고 산출물 폴더 안 경로를 가리키는 명령입니다(`output_dirs`: git이 아무것도 추적하지
-  않는 `dist/`, `build/`, `out/`, `target/` 등, 그리고 Xcode 산출물 경로). `[commands] remove`에 적은 명령은 여기
-  남습니다. 포트와 출력은 다른 작업처럼 돌아옵니다. 프로젝트의 다음 빌드와 테스트는 들어갈 수 있으면 빌드 집을
-  고릅니다. 캐시를 다시 쓰기 위해서입니다. 빌드 집이 꺼졌거나 없어졌거나 `queue_wait_s`가 지나도록 바쁘면, 산출물이
-  필요한 명령은 바로 실패하며 "`<빌드>`의 산출물은 <일꾼>에 있습니다 (...). 다시 빌드하세요"라고 알리고, Claude가
-  빌드를 다시 돌립니다. swarm이 스스로 다시 빌드하지는 않고, 다른 컴퓨터의 낡은 산출물로 돌지도 않습니다. 훅을 거칠
-  때 산출물을 쓰지만 여기 남아야 하는 줄(`cd`, 파일로 보내는 출력)은 같은 안내와 함께 거절합니다.
+  [share/commands.toml](share/commands.toml)의 `outputs` 패턴이고, `make`는 `-n`이거나 대상이 모두 `clean`, `help`,
+  `install`, `test`, `check`, `lint` 같은 것일 때 말고는 빌드입니다(`make clean all`, `make server`는 빌드). 산출물을
+  쓰는 명령은 빌드 집으로 따라갑니다. `./target/...`, `node dist/...`, `npm start`, `npm run start|preview|serve`,
+  `cargo run`, `swift run`, `go run`, `python -m http.server`(`uses`, `[commands] uses`로 더함), 그리고 산출물 폴더 안
+  경로를 가리키는 명령입니다(`output_dirs`: git이 아무것도 추적하지 않는 `dist/`, `build/`, `out/`, `target/` 등,
+  그리고 Xcode 산출물 경로). `[commands] remove`에 적은 명령은 여기 남습니다. 포트와 출력은 다른 작업처럼 돌아옵니다.
+  프로젝트의 다음 빌드와 테스트는 들어갈 수 있으면 빌드 집을 고릅니다. 캐시를 다시 쓰기 위해서입니다. 빌드 집이
+  없어졌거나, 그 명령을 결코 받을 수 없거나, `queue_wait_s`가 지나도록 바쁘면 산출물이 필요한 명령은 실패하며(꺼진
+  빌드 집은 20초와 `queue_wait_s` 가운데 긴 만큼 기다립니다. 재시작이나 짧은 끊김 뒤에는 곧 돌아오기 때문입니다)
+  "`<빌드>`의 산출물은 <일꾼>에 있습니다 (...). 다시 빌드하세요"라고 알리고, Claude가 빌드를 다시 돌립니다. swarm이
+  스스로 다시 빌드하지는 않고, 다른 컴퓨터의 낡은 산출물로 돌지도 않습니다. 훅을 거칠 때 산출물을 쓰지만 여기 남아야
+  하는 줄(`cd`, 파일로 보내는 출력)은 같은 안내와 함께 거절합니다.
 - **앱:** 일꾼에서 빌드한 `.app`이나 산출물 폴더 안의 프로그램을 `open`하면 그것만 가져와 마스터 화면에서 엽니다.
   일꾼이 macOS이고 CPU 종류가 마스터와 같을 때만입니다. 아니면, 산출물 폴더의 다른 것(페이지는 주변 파일이
   필요합니다)이나 마스터가 직접 빌드한 앱 위로는 가져오지 않고 여기서 빌드하라고 알립니다. 시뮬레이터용 Xcode

@@ -476,6 +476,16 @@ TOOLCHAIN_ENV = {"JAVA_HOME", "JDK_HOME", "GRAALVM_HOME", "ANDROID_HOME", "ANDRO
 TOOLCHAIN_PREFIX = ("DYLD_", "RBENV_", "JENV_", "SDKMAN_", "ASDF_", "CCACHE_", "SCCACHE_")
 
 
+def _mac_path(p):
+    """True when p names something on this Mac outside SAME_PATHS: it is there, or the folder it would be in is.
+    p 가 SAME_PATHS 밖의 이 Mac 의 것을 가리키면 True: 있거나, 들어갈 폴더가 있다."""
+    p = p.rstrip("/") or "/"
+    if p == "/" or (p + "/").startswith(SAME_PATHS):
+        return False
+    up = os.path.dirname(p)
+    return os.path.exists(p) or (up != "/" and os.path.isdir(up))
+
+
 def forward_env(base, root=None, remote_root=None):
     """The caller's environment for a job on a worker (settings.json env, DATABASE_URL, NODE_OPTIONS, ...): without
     what belongs to this Mac's session or its toolchains, or names a path of this Mac (its home or any folder outside
@@ -491,8 +501,11 @@ def forward_env(base, root=None, remote_root=None):
         rest = inside.sub("\0", v) if inside else v
         if home and home + "/" in rest + "/":
             continue
-        # another absolute path (/opt/homebrew/..., /Applications/...): this Mac's / 다른 절대 경로: 이 Mac 의 것
-        if re.search(r"(^|[:=;,\s])/(?!/)[A-Za-z]", rest):
+        # another path that is there on this Mac (/opt/homebrew/..., /Applications/...): this Mac's. Not one only
+        # like a path (PUBLIC_URL=/app, API_PREFIX=/api/v1) nor one the same everywhere (/dev/null)
+        # 이 Mac 에 있는 다른 경로: 이 Mac 의 것. 경로처럼 보이기만 하는 것 (PUBLIC_URL=/app) 이나 어디서나 같은 것
+        # (/dev/null) 은 아니다
+        if any(_mac_path(m.group(1)) for m in re.finditer(r"(?:^|[:=;,\s])(/(?!/)[^:;,\s\"']*)", rest)):
             continue
         out[k] = inside.sub(lambda _m: remote_root, v) if inside and remote_root else v
     return out
@@ -512,9 +525,9 @@ DEPS = [
 ]
 # folders not searched for lock files: what installs fill, and other people's code / 잠금 파일을 찾지 않는 폴더
 DEPS_SKIP = {"deps", "_build", "vendor", ".bundle"}
-# installs only the jobs that use these tools need (a Gemfile for CocoaPods in a React Native app): made when such a
-# job comes, and a failure keeps only those jobs here / 이 도구를 쓰는 작업만 필요한 설치 (React Native 앱의 CocoaPods 용
-# Gemfile): 그런 작업이 올 때 하고, 실패해도 그 작업만 여기 남는다
+# installs only the jobs that use these tools need (a Gemfile for CocoaPods in a React Native app): below the root
+# made when such a job comes; a failure keeps only those jobs here / 이 도구를 쓰는 작업만 필요한 설치 (React Native
+# 앱의 CocoaPods 용 Gemfile): 루트 아래의 것은 그런 작업이 올 때 한다. 실패해도 그 작업만 여기 남는다
 DEPS_FOR = {"bundle install": {"bundle", "rake"}, "mix deps.get": {"mix"}}
 # folders of examples and docs: their installs are made only for a job inside them
 # 예제와 문서 폴더: 그 설치는 그 안의 작업을 위해서만 한다
@@ -558,8 +571,9 @@ def deps_of(root):
                 seen_dirs.add(d)
     if git and found:
         # what git ignores is not in the copy / git 이 무시하는 것은 사본에 없다
-        sent = set(_git_files(root, "--cached", "--others", "--exclude-standard", "--", *[f[0] for f in found]) or [])
-        found = [f for f in found if f[0] in sent]
+        sent = _git_files(root, "--cached", "--others", "--exclude-standard", "--", *[f[0] for f in found])
+        if sent is not None:   # git did not answer: every install, not none / git 이 답하지 않았다: 없음이 아니라 전부
+            found = [f for f in found if f[0] in set(sent)]
     out = []
     for lock, d, cmd in found:
         try:
@@ -573,9 +587,12 @@ def deps_of(root):
 
 
 def deps_upfront(lock, cmd):
-    """True for an install a copy makes before its first job: not one only some tools need, nor one of examples.
-    사본이 첫 작업 전에 하는 설치면 True: 일부 도구만 필요한 것도, 예제의 것도 아니다."""
-    return cmd not in DEPS_FOR and not set(lock.split("/")[:-1]) & EXAMPLE_DIRS
+    """True for an install a copy makes before its first job: not one of examples, nor one only some tools need in a
+    folder below (a Gemfile for CocoaPods in ios/). The root's Gemfile.lock and mix.lock are: make test, bin/rails
+    test and ruby -Itest use those gems too. / 사본이 첫 작업 전에 하는 설치면 True: 예제의 것도, 아래 폴더에서 일부
+    도구만 필요한 것 (ios/ 의 CocoaPods 용 Gemfile) 도 아니다. 루트의 Gemfile.lock 과 mix.lock 은 한다: make test,
+    bin/rails test, ruby -Itest 도 그 gem 을 쓴다."""
+    return (cmd not in DEPS_FOR or "/" not in lock) and not set(lock.split("/")[:-1]) & EXAMPLE_DIRS
 
 
 def deps_needed(deps, root, cwd, tools):
@@ -1147,9 +1164,48 @@ def claude_rules(cwd):
     return out
 
 
+def _claude_pid():
+    """The pid of the Claude Code above the hook (the first ancestor named claude), else the hook's parent.
+    훅 위의 Claude Code 의 pid (claude 라는 이름의 첫 조상), 없으면 훅의 부모."""
+    pid = os.getppid()
+    for _i in range(4):
+        if pid <= 1:
+            break
+        try:
+            r = subprocess.run(["ps", "-ww", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True,
+                               timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            break
+        ppid, _s, args = r.stdout.strip().partition(" ")
+        if re.search(r"(^|/|\s)claude(\s|$)", args.strip()):
+            return pid
+        try:
+            pid = int(ppid)
+        except ValueError:
+            break
+    return os.getppid()
+
+
 def hook_log(text):
     """A line in the scheduler's log (English) when the hook leaves a session's commands alone, so doctor and the
-    log say why. / 훅이 세션의 명령을 내버려 둘 때 배정 담당의 로그에 한 줄 (영어): 왜인지 남긴다."""
+    log say why; once per Claude Code (a marker per pid and line in the data folder), not on every command.
+    훅이 세션의 명령을 내버려 둘 때 배정 담당의 로그에 한 줄 (영어): 왜인지 남긴다. Claude Code 마다 한 번 (데이터
+    폴더에 pid 와 줄마다 표시), 명령마다가 아니다."""
+    said = os.path.join(DATA, "hook-said")
+    mark = os.path.join(said, "%d-%s" % (_claude_pid(), hashlib.sha1(text.encode()).hexdigest()[:8]))
+    try:
+        os.makedirs(said, exist_ok=True)
+        if os.path.exists(mark) and time.time() - os.path.getmtime(mark) < 86400:
+            return
+        for f in os.listdir(said):   # a pid used again after a day logs again / 하루 뒤 다시 쓰인 pid 는 다시 남긴다
+            try:
+                if time.time() - os.path.getmtime(os.path.join(said, f)) >= 86400:
+                    os.unlink(os.path.join(said, f))
+            except OSError:
+                pass
+        open(mark, "w").close()
+    except OSError:
+        pass
     try:
         with open(LOG, "a") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + "hook: " + text + "\n")
@@ -1543,9 +1599,11 @@ def xcode_derived(cmd, cwd, root):
             return cmd, None
         if signs(raw) or _no_output(w, {}):
             return cmd, None
-        pieces[k] = re.sub(r"^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)xcodebuild(?=\s|$)",
-                           lambda m: m.group(1) + "xcodebuild -derivedDataPath " + shlex.quote(rel), part, count=1)
-        found = True
+        put = lambda m: m.group(1) + "xcodebuild -derivedDataPath " + shlex.quote(rel)  # noqa: E731
+        pieces[k], hit = re.subn(r"^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)xcodebuild(?=\s|$)", put, part, count=1)
+        # not placed (a quoted prefix with spaces): the outputs stay where Xcode puts them, nothing claimed
+        # 넣지 못했다 (공백 든 따옴표 접두어): 산출물은 Xcode 가 두는 곳에. 아무것도 주장하지 않는다
+        found = found or bool(hit)
     if not found:
         return cmd, None
     return "".join(pieces), DERIVED
@@ -1587,9 +1645,11 @@ def kind_of(cmd, project_settings=None):
 # 테스트나 린트가 프로젝트 파일을 쓰게 하는 옵션과 변수 (스냅숏, 골든 파일, 고치기)
 WRITE_FLAGS = {"-u", "--fix", "--write", "--snapshot-update", "--accept", "-update", "--bless", "--overwrite"}
 WRITE_ENV = re.compile(r"^(?:[A-Z0-9_]*UPDATE[A-Z0-9_]*|TRYBUILD)=(?!(?:0|no|false|never)?$)", re.I)
-# make targets that are a build: the default one (no target) and these; help, clean, install, deploy... are not
-# 빌드인 make 대상: 기본 대상 (대상 없음) 과 이것들. help, clean, install, deploy... 는 아니다
-BUILD_TARGETS = {"all", "build", "release", "debug"}
+# make targets that are not a build: a make is one unless all its targets are these (make clean all, make server are)
+# 빌드가 아닌 make 대상: 대상이 모두 이것이 아니면 make 는 빌드다 (make clean all, make server 는 빌드다)
+MAKE_NOT_BUILD = {"clean", "distclean", "mostlyclean", "realclean", "maintainer-clean", "help", "install",
+                  "uninstall", "test", "tests", "check", "installcheck", "lint", "vet", "fmt", "format", "deploy",
+                  "publish", "tags", "TAGS", "doc", "docs", "info"}
 MAKE_NO_RUN = {"-n", "--dry-run", "--just-print", "--recon", "-q", "--question", "-p", "--print-data-base", "-v",
                "--version", "-h", "--help"}
 MAKE_VALUE = {"-C", "-f", "-I", "-o", "-W", "--directory", "--file", "--include-dir"}
@@ -1599,9 +1659,9 @@ SAME_PATHS = ("/dev/", "/usr/", "/bin/", "/sbin/", "/System/")
 
 
 def _no_output(w, project_settings):
-    """True when a build (by commands.toml's outputs) leaves nothing anyone would use; for make, anything but the
-    default target and BUILD_TARGETS. 빌드가 (commands.toml 의 outputs) 쓸 것을 남기지 않으면 True. make 는 기본
-    대상과 BUILD_TARGETS 말고는 모두."""
+    """True when a build (by commands.toml's outputs) leaves nothing anyone would use; for make, a dry run or only
+    MAKE_NOT_BUILD targets. 빌드가 (commands.toml 의 outputs) 쓸 것을 남기지 않으면 True. make 는 시늉만 하거나 대상이
+    모두 MAKE_NOT_BUILD 일 때."""
     if w[0] == "xcodebuild":
         return xcode_local(w)
     if w[0] == "make":
@@ -1615,7 +1675,7 @@ def _no_output(w, project_settings):
             if not w[i].startswith("-") and "=" not in w[i] and not w[i].isdigit():
                 targets.append(w[i])
             i += 1
-        return not all(t in BUILD_TARGETS for t in targets)
+        return bool(targets) and all(t in MAKE_NOT_BUILD or t.startswith("print-") for t in targets)
     if "tsc" in w[:2]:
         return "--noEmit" in w
     if w[:2] == ["go", "build"]:
@@ -1674,7 +1734,8 @@ def xcode_unsigned(raw):
     dests = [raw[i + 1] for i, x in enumerate(raw[:-1]) if x == "-destination"]
     if any(re.match(r"^CODE_SIGNING_ALLOWED=(NO|no|0|false)$", x) for x in raw):
         return True
-    sim = lambda d: re.search(r"(^|,)\s*platform=(iOS|tvOS|watchOS|visionOS|xrOS) Simulator\s*(,|$)", d)  # noqa: E731
+    sim = lambda d: re.search(  # noqa: E731
+        r"(^|,)\s*(generic/)?platform=(iOS|tvOS|watchOS|visionOS|xrOS) Simulator\s*(,|$)", d)
     if sdks and all(re.match(r"^(iphone|appletv|watch|xr)simulator", x) for x in sdks):
         return all(sim(d) for d in dests)
     return bool(dests) and all(sim(d) for d in dests)

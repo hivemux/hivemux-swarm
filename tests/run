@@ -281,12 +281,17 @@ check "  ...ending well, this Mac is the build home" "[ $rc = 0 ] && [ \"\$(bh)\
 out=$(PATH="$T/fakebin:$PATH" SHELL=/bin/sh "$S" run -c 'open out/App.app' 2>&1); rc=$?
 check "open never replaces an app this Mac built itself" \
   "[ $rc = 1 ] && echo \"\$out\" | grep -q \"this Mac's own build\" && [ \$(grep -c 'fetched out/App.app' $T/home/data/swarmd.log) = 1 ]"
+b0=$(bh); mkdir -p "$HK/.claude"; echo '{"permissions":{"deny":["Bash(npm run build:app)"]}}' > "$HK/.claude/settings.json"
+out=$(hk 'npm run build:app'); rm -f "$HK/.claude/settings.json"
+check "a build a deny rule keeps as it is: the line is not changed, and this Mac is the build home (it runs here)" \
+  "[ \"$b0\" = 'pc2 False' ] && [ -z \"\$out\" ] && [ \"\$(bh)\" = 'master False' ]"
+"$S" run --on pc2 -c 'npm run build:app' >/dev/null 2>&1
 pp=$(cat "$T/sshd_1.pid"); pkill -P "$pp"; kill "$pp"
 for i in $(seq 1 40); do "$S" status --json | python3 -c 'import json, sys; sys.exit(not [n for n in json.load(sys.stdin)["nodes"] if n["name"] == "pc2" and not n["connected"]])' && break; sleep 0.5; done
-out=$("$S" run -c './out/app' 2>&1); rc=$?
-/usr/sbin/sshd -f "$T/sshd_1.conf" -E "$T/sshd_1.log"
-check "the build home offline: it fails at once, saying to build again, and builds nothing" \
-  "[ $rc = 1 ] && echo \"\$out\" | grep -q 'pc2 is offline); build again' && ! echo \"\$out\" | grep -q 'app ran'"
+"$S" run -c './out/app' >"$T/off" 2>&1 & op=$!
+sleep 1; /usr/sbin/sshd -f "$T/sshd_1.conf" -E "$T/sshd_1.log"; wait $op; rc=$?
+check "the build home offline for a moment (a restart, a short drop): a command that uses its outputs waits and runs there" \
+  "[ $rc = 0 ] && grep -q \"app ran, home=$T/home_1\" $T/off && [ \"\$(bh)\" = 'pc2 False' ]"
 git rm -q -r --cached dist; rm -rf dist out src/gen src/app.js src/ren2.txt notes.txt; echo '{}' > "$T/home/data/build-homes.json"
 printf 'node_modules\n' > .gitignore
 
@@ -728,9 +733,11 @@ expect("open: only paths in the project's output folders", C.opens_output("open 
        and C.opens_output("open tools/Helper.app", R, R, home) is None and C.opens_output("open $HOME/X.app", R, R, home) is None)
 expect("  ...an .app or a program comes, a page does not", C.fetchable("out/X.app") and C.fetchable("out/tool") and
        not C.fetchable("out/index.html"))
-expect("builds: make's default target and build targets, not help, clean, -n or install",
+expect("builds: make's default target and any other, not -n nor only help, clean, install, test...",
        C.is_build("make") and C.is_build("make -j 4 all") and not C.is_build("make help") and not C.is_build("make clean")
-       and not C.is_build("make -n") and not C.is_build("make install") and not C.is_build("make test"))
+       and not C.is_build("make -n") and not C.is_build("make install") and not C.is_build("make test")
+       and C.is_build("make clean all") and C.is_build("make server") and not C.is_build("make clean lint")
+       and not C.is_build("make -j 4 check fmt"))
 x = C.xcode_derived('xcodebuild -scheme A build 2>&1 | grep -v "xcodebuild warning"', R, R)[0]
 expect("-derivedDataPath goes only after the xcodebuild command", x.count("-derivedDataPath") == 1 and x.startswith("xcodebuild -derivedDataPath"))
 expect("[results] paths git tracks are synced, not cleared", C.results_paths(R, {"results": {"paths": ["snap", "coverage"]}}) == ["coverage"])
@@ -788,8 +795,9 @@ expect("  ...Bundler's for a bundle job", "Gemfile.lock" in need("", ["bundle"])
 expect("  ...a job in a folder needs that folder's and the root's, not a sibling's",
        need("server/app", ["python3"]) == ["package-lock.json", "server/uv.lock"])
 expect("  ...and one in an example needs the example's", "examples/basic/package-lock.json" in need("examples/basic", ["node"]))
-expect("only upfront installs before the first job", sorted(x[0] for x in deps if C.deps_upfront(x[0], x[2])) ==
-       ["client/package-lock.json", "package-lock.json", "server/uv.lock"])
+expect("only upfront installs before the first job (the root's Gemfile.lock too)",
+       sorted(x[0] for x in deps if C.deps_upfront(x[0], x[2])) ==
+       ["Gemfile.lock", "client/package-lock.json", "package-lock.json", "server/uv.lock"])
 expect("python3's minor version does not matter in a uv or Poetry project", C.own_python(deps) and
        C.version_key("python3", "3.9.6", True) == C.version_key("python3", "3.13.1", True) and
        C.version_key("python3", "3.9.6") != C.version_key("python3", "3.13.1"))
@@ -842,6 +850,71 @@ print(bad or "ok")
 PY
 out=$(HIVEMUX_SWARM_HOME="$T/cuh" py "$(cat $T/cu.py)" "$S" "$UO" "$AGT" "$(mktemp -d "$T/cu.XXXX")" 2>&1)
 check "deps per folder, forwarded env, Python versions, the login item, keys, tcsh, ssh options, the live view, names, Xcode" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+cat > "$T/rv.py" <<'PY'
+import asyncio, os, subprocess, time, types
+import swarm_common as C
+hs = load("hs", sys.argv[1]); d = load("swarmd", sys.argv[2]); tmp = sys.argv[3]; bad = []
+def expect(name, ok):
+    if not ok:
+        bad.append(name)
+proj, there = os.path.join(tmp, "proj"), os.path.join(tmp, "tools")
+os.makedirs(proj); os.makedirs(there)
+fe = C.forward_env({"PUBLIC_URL": "/app", "NEXT_PUBLIC_BASE_PATH": "/blog", "API_PREFIX": "/api/v1", "LOG": "/dev/null",
+                    "TOOL": there + "/x", "DIR": "--dir=" + there, "IN": proj + "/x"}, proj, "/w/proj")
+expect("env: values only like a path and paths the same everywhere go; what is there on this Mac stays", fe == {
+    "PUBLIC_URL": "/app", "NEXT_PUBLIC_BASE_PATH": "/blog", "API_PREFIX": "/api/v1", "LOG": "/dev/null", "IN": "/w/proj/x"})
+expect("deps: the root's Gemfile.lock and mix.lock upfront, a Gemfile below only for Ruby jobs",
+       C.deps_upfront("Gemfile.lock", "bundle install") and C.deps_upfront("mix.lock", "mix deps.get") and
+       not C.deps_upfront("ios/Gemfile.lock", "bundle install"))
+ent = ("Gemfile.lock", ".bundle", "bundle install", "h")
+expect("  ...and its failure keeps only Ruby jobs off", C.deps_needed([ent], proj, proj, ["make"]) == [] and
+       C.deps_needed([ent], proj, proj, ["bundle"]) == [ent])
+D = os.path.join(tmp, "dg"); os.makedirs(D + "/client"); open(D + "/client/package-lock.json", "w").write("{}")
+open(D + "/package-lock.json", "w").write("{}"); subprocess.run(["git", "init", "-q", D])
+git = C._git_files; C._git_files = lambda *a: None; C._deps_seen.clear()
+try:
+    got = sorted(x[0] for x in C.deps_of(D))
+finally:
+    C._git_files = git
+expect("deps: git not answering keeps every install", got == ["client/package-lock.json", "package-lock.json"])
+try:
+    with hs.brought_state(proj) as st:
+        st["a.txt"] = [1, 2, time.time()]
+        raise hs.Stopped()
+except hs.Stopped:
+    pass
+with hs.brought_state(proj) as st:
+    expect("a bring-back cut short still records what it wrote", "a.txt" in st)
+cmd = 'FOO="a b" xcodebuild -scheme A build'
+expect("Xcode: no derived path claimed where none was put in", C.xcode_derived(cmd, proj, proj) == (cmd, None))
+expect("Xcode: a generic simulator destination is unsigned",
+       C.xcode_unsigned(["xcodebuild", "-destination", "generic/platform=iOS Simulator"]) and
+       not C.stays_here("xcodebuild -scheme A -destination 'generic/platform=iOS Simulator' build", {}, proj, proj))
+C.ensure_dirs()
+for _i in range(3):
+    C.hook_log("rv-test line")
+expect("the hook says a thing once per Claude Code, not on every command",
+       open(C.LOG).read().count("rv-test line") == 1)
+deps = C.deps_of(D); h = dict((x[0], x[3]) for x in deps)
+w = types.SimpleNamespace(deps={D: {"package-lock.json": h["package-lock.json"]}}, deps_busy=set(),
+                          deps_bad={D: {"client/package-lock.json": [h["client/package-lock.json"], "x", "x",
+                                                                      time.time() - 3600]}})
+expect("a failed install long ago does not make the whole copy prepare again", d.Worker.deps_current(w, D, deps))
+async def retry():
+    tried = []
+    async def one(root, e):
+        tried.append(e[0])
+    w.install_one = one
+    r = d.Worker.deps_block(w, D, deps, {"cwd": D + "/client", "tools": ["node"]})
+    await asyncio.sleep(0)
+    return r, tried
+r, tried = asyncio.run(retry())
+expect("  ...it is tried again in the background for a job that needs it, which waits", r[0] and not r[1] and
+       tried == ["client/package-lock.json"])
+print(bad or "ok")
+PY
+out=$(HIVEMUX_SWARM_HOME="$T/rvh" py "$(cat $T/rv.py)" "$S" "$HERE/../libexec/hivemux-swarmd" "$(mktemp -d "$T/rv.XXXX")" 2>&1)
+check "env paths, root Gemfiles, git not answering, cut-short bring-backs, Xcode, hook log once, failed installs" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 cat > "$T/ch.py" <<'PY'
 a = load("agent", sys.argv[1]); r = sys.argv[2]; import os, time
 for p in ("mix.exs", "lib/a.ex", "_build/x/1", "aaa/1", "aaa/2", "aaa/3", "lib/old.ex"):

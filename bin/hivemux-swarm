@@ -83,7 +83,7 @@ def connect(timeout=None, start=True):
     cfg = C.load_config()
     timeout = timeout or float(cfg["limits"]["answer_s"])
 
-    hung, pong = [], {}
+    hung, pong, renewing = [], {}, []
 
     def attempt():
         pong.clear()
@@ -98,6 +98,11 @@ def connect(timeout=None, start=True):
             link = Link(s)
             link.send({"op": "ping"})
             r = link.recv() or {}
+            if r.get("op") == "renewing":
+                # it is starting again with new code: the new one answers in a moment / 새 코드로 다시 뜨는 중: 곧 새것이 답한다
+                s.close()
+                renewing.append(1)
+                return None
             if r.get("op") == "pong":
                 s.settimeout(None)
                 pong.update(r)
@@ -117,8 +122,9 @@ def connect(timeout=None, start=True):
     if link or not start or hung:
         return link
     start_daemon()
-    deadline = time.time() + max(timeout, 1.0)
-    while time.time() < deadline:
+    t0 = time.time()
+    # a scheduler starting again with new code takes a few seconds / 새 코드로 다시 뜨는 배정 담당은 몇 초 걸린다
+    while time.time() < t0 + max(timeout, 10.0 if renewing else 1.0):
         time.sleep(0.1)
         link = attempt()
         if link:
@@ -675,12 +681,15 @@ def brought_state(root):
         st = C.read_json(path, {}) or {}
         st = {k: v for k, v in st.items() if isinstance(v, list) and len(v) == 3 and time.time() - v[2] < 86400}
         before = dict(st)
-        yield st
-        if st != before:
-            try:
-                C.write_json(path, st)
-            except OSError:
-                pass
+        try:
+            yield st
+        finally:
+            # also when cut short (Stopped, an error): what it wrote so far is here / 끊겨도 (Stopped, 오류) 쓴 만큼은 여기 있다
+            if st != before:
+                try:
+                    C.write_json(path, st)
+                except OSError:
+                    pass
 
 
 def pull(src, rsh, rels, dest):
@@ -917,12 +926,15 @@ def cmd_run(argv):
            "follow": follow}
     tries = 0
     while True:
+        placed, renewing = None, False
         try:
             link.send(req)
-            placed = None
             while True:
                 r = link.recv()
                 if r is None:
+                    break
+                if r.get("op") == "renewing":
+                    renewing = True   # it is starting again with new code / 새 코드로 다시 뜨는 중
                     break
                 if r.get("op") == "queued":
                     why = r.get("why") or {}
@@ -946,6 +958,14 @@ def cmd_run(argv):
             return 128 + (STOP["sig"] or signal.SIGTERM)
         except (OSError, ValueError):
             placed = None
+        if renewing:
+            # the same request to the new scheduler / 같은 요청을 새 배정 담당에
+            link.close()
+            link = connect()
+            if not link:
+                return run_here(cmd, cwd, away, _("the scheduler did not answer"),
+                                _("the scheduler did not answer; running here"))
+            continue
         if not placed:
             link.close()
             return run_here(cmd, cwd, away, _("lost the scheduler"), _("lost the scheduler; running here"))
@@ -1530,7 +1550,13 @@ def decide(data):
             # a Docker command (logs, ps, down...) of a project whose containers are on a worker goes to that engine
             # 컨테이너가 일꾼에 있는 프로젝트의 Docker 명령 (logs, ps, down...) 은 그 엔진으로 간다
             wrap = not C.stays_here(cmd, settings, cwd, root, kind, hook=True)
-    if not wrap and not (build and away) or C.denied_by_rules(cmd, cwd):
+    if not wrap and not (build and away):
+        return None
+    if C.denied_by_rules(cmd, cwd):
+        if build and away:
+            # the line stays as it is, and if it runs it runs here: the outputs followers should use are here then
+            # 줄은 그대로 두고, 돌면 여기서 돈다: 그러면 뒤따르는 명령이 쓸 산출물은 여기 있다
+            built_here(cmd, cwd)
         return None
     if wrap:
         return answer(ti, cmd, cwd, data, "%s run -c %s" % (self_command(), shlex.quote(cmd)))
