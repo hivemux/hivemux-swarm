@@ -27,10 +27,31 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
 - **The same job as here**: a job on a worker gets the environment of Claude's shell (`settings.json` `env`,
   `DATABASE_URL`, ...; not this Mac's own `PATH`, `HOME` and the like), the project's `.venv`, and the master's
   tool versions (Python, Swift and Go down to the minor version). What would not do the same there stays on the
-  master: commands that write files the master needs (`-u` snapshot updates, `--fix`, output redirected into a
-  file, builds whose output `[results] paths` does not bring back), that name paths of the master or outside the
-  project, or that run in the background with `&` (`run --on NAME` refuses those: what they start would end with
-  the line there); and, through the hook, a line with `cd`, since Claude Code follows the folder of what it ran.
+  master: commands that write a file of their output (`> file`, `tee`), that name paths of the master or outside the
+  project, that open a window (`open`), that sign for a device or archive (`xcodebuild -sdk iphoneos`, `archive`,
+  `-exportArchive`, `CODE_SIGN_IDENTITY=`, `-allowProvisioningUpdates`), or that run in the background with `&`
+  (`run --on NAME` refuses those: what they start would end with the line there); outside a git project, also
+  `-u` snapshot updates and `--fix`; and, through the hook, a line with `cd`, since Claude Code follows the folder
+  of what it ran.
+- **What comes back**: in a git project, what a job on a worker changed in the sources comes back after it: the
+  synced files it changed or deleted, and new files git does not ignore (generated code, a Prisma client outside
+  `node_modules`, `.d.ts` files next to the sources, `go generate`, snapshots written by `-u`, `--fix`). The agent
+  compares the copy with what was synced (the file list and each file's time and size), so only those files travel.
+  A file you changed on the master meanwhile is kept, and a short note names it. Build output git ignores
+  (`dist/`, `target/`, `.next/`, `build/`, `.build/`, `node_modules`) stays where it was made.
+- **Builds** go to workers like tests. The computer of a project's last build is its build home
+  (`build-homes.json`); a build on the master makes the master the home again. Commands that use the outputs follow
+  it there: `./target/...`, `node dist/...`, `npm start`, `npm run start|preview|serve`, `cargo run`, `swift run`,
+  `go run`, `python -m http.server`, and any command naming a path in one of the project's ignored output folders
+  (`uses` in [share/commands.toml](share/commands.toml); `[commands] uses` adds more). Their ports and output come
+  back as for any job. The next build or test of the project prefers the build home when it fits, so its caches
+  are reused. When the home is offline or its copy is gone, the last build runs again first, wherever the command
+  lands; when it is only busy, the command waits for it up to `queue_wait_s`. Never on old outputs of another
+  computer. Output folders git tracks (a committed `dist/`) are not sent over the build home's newer ones.
+- **Apps**: `open` of an `.app` (or of a path in an output folder) built on a worker brings only that back and
+  opens it on the master's screen, when the worker has the master's CPU type (`uname -m`); otherwise the project
+  is built on the master first. Xcode builds for the simulator or the Mac go out with `-derivedDataPath` inside the
+  copy (`.hivemux/swarm/DerivedData`, unless the command names one), so `open` finds the app.
 - **Tools**: a tool missing on a worker is installed there the way it is installed on the master (Homebrew,
   mise, rustup, cargo, npm -g, uv, pipx), in the background; meanwhile the job runs elsewhere.
 - **Dev servers** stay on the computer they started on; their ports open on the master's `localhost` (and with
@@ -166,10 +187,10 @@ In a project, `.hivemux-swarm.toml` (optional; having one also turns the project
 [commands]
 add = ["make e2e"]          # more commands to send out
 remove = ["npm run dev"]    # keep these here
+uses = ["./bin/server"]     # more commands that use build outputs: they follow the build home
 
 [results]
-paths = ["coverage", "test-results"]   # brought back after a run (cleared on the worker before it);
-                                       # with paths set, builds go out too
+paths = ["coverage", "test-results"]   # brought back after a run, ignored or not (cleared on the worker before it)
 
 [ports]
 needs = [5432, 6379]        # master ports a worker must reach as localhost (your database)
