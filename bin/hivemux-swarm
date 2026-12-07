@@ -373,6 +373,17 @@ def run_remote(link, placed, cmd, kind, root=None):
         p.stdin.flush()
     except OSError:
         pass
+
+    def heartbeat():
+        while p.poll() is None:
+            try:
+                p.stdin.write(b"\n")
+                p.stdin.flush()
+            except (OSError, ValueError):
+                return
+            time.sleep(beat / 6)
+
+    threading.Thread(target=heartbeat, daemon=True).start()
     result = {}
     blocked = []
 
@@ -513,6 +524,12 @@ def cmd_run(argv):
     if on and binds and on != "master":
         print(_("swarm: this Docker command mounts folders of this Mac, which %s does not have at those paths; "
                 "run it without --on", on), file=sys.stderr)
+        return 2
+    if on and on != C.MASTER_NAME and C.runs_in_background(cmd):
+        # the job's processes end with the line there (and with the master gone): nothing would be left running
+        # 작업의 프로세스는 거기서 줄과 함께 (그리고 마스터가 사라지면) 끝난다: 뒤에 남을 것이 없다
+        print(_("swarm: a line that runs in the background cannot go to %s: what it starts there ends with the line; "
+                "run it without & (it keeps running there, its ports reach this computer)", on), file=sys.stderr)
         return 2
     reason = not on and C.stays_here(cmd, settings, cwd, root, kind)
     if reason:
@@ -1018,7 +1035,9 @@ def decide(data):
     if not C.load_config()["worker"]:
         return None
     root, settings = C.project_of(cwd)
-    if not root or not C.heavy(cmd, settings):
+    # a Docker command (logs, ps, down...) of a project whose containers are on a worker goes to that engine
+    # 컨테이너가 일꾼에 있는 프로젝트의 Docker 명령 (logs, ps, down...) 은 그 엔진으로 간다
+    if not root or not (C.heavy(cmd, settings) or (C.docker_line(cmd) and C.docker_home(root))):
         return None
     if C.stays_here(cmd, settings, cwd, root, C.kind_of(cmd, settings), hook=True):
         return None

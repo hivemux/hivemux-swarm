@@ -4,11 +4,14 @@ hivemux swarm 일꾼 에이전트: 파일 하나. 마스터가 ssh 로 보내며
 
   watch                              a line of measurements every 2 s until stdin closes
                                      표준 입력이 닫힐 때까지 2초마다 측정값 한 줄
-  exec --job ID --cwd DIR [--env JSON] -- CMD
-                                     run CMD in a new process group; stdin closing (ssh gone) ends the group;
+  exec --job ID --cwd DIR [--env JSON|-] [--cmd -] [--beat S] -- CMD
+                                     run CMD in a new process group; stdin closing (ssh gone), or with --beat no
+                                     byte on it for S seconds (the master asleep or gone), ends the group;
+                                     "-": the env (then the command) as JSON lines first on stdin;
                                      the last stderr line is "\\x1eswarm exit=N secs=S cpu=C rss=R"
-                                     CMD 를 새 프로세스 그룹에서 실행. 표준 입력이 닫히면 (ssh 끊김) 그룹을 끝낸다.
-                                     표준 에러 마지막 줄이 "\\x1eswarm exit=N ..."
+                                     CMD 를 새 프로세스 그룹에서 실행. 표준 입력이 닫히면 (ssh 끊김), --beat 이면 S초 동안
+                                     한 바이트도 오지 않으면 (마스터가 잠들거나 사라짐) 그룹을 끝낸다. "-": 환경 (그다음 명령)
+                                     을 표준 입력 첫 줄들에 JSON 으로. 표준 에러 마지막 줄이 "\\x1eswarm exit=N ..."
   tools NAME...                      JSON: where each tool is and its version, plus brew and mise
                                      JSON: 도구마다 위치와 버전, brew 와 mise 유무
   install KIND:NAME                  install a tool (brew, mise, npm, uv, pipx, cargo), one at a time per worker
@@ -145,16 +148,24 @@ def mkdirs(*ds):
         os.makedirs(d, exist_ok=True)
 
 
-def stdin_closed_event():
-    """An Event set when stdin reaches EOF: the ssh session is gone. / 표준 입력이 끝나면 (ssh 끊김) 켜지는 Event"""
+def stdin_closed_event(beat=None):
+    """An Event set when stdin reaches EOF: the ssh session is gone; with beat, also when nothing came on it for beat
+    seconds: the master went to sleep or away and ssh has not noticed (that can take hours).
+    표준 입력이 끝나면 (ssh 끊김) 켜지는 Event. beat 이 있으면 beat 초 동안 아무것도 오지 않아도 켜진다: 마스터가 잠들거나
+    사라졌는데 ssh 는 아직 모른다 (몇 시간이 걸릴 수 있다)."""
     ev = threading.Event()
 
     def watch():
         fd = sys.stdin.fileno()
+        last = time.time()
         try:
             while True:
                 r, _x, _x = select.select([fd], [], [], 1.0)
-                if r and not os.read(fd, 4096):
+                if r:
+                    if not os.read(fd, 4096):
+                        break
+                    last = time.time()
+                elif beat and time.time() - last > beat:
                     break
         except (OSError, ValueError):
             pass
@@ -475,7 +486,7 @@ def cmd_exec(args):
     if venv:
         env.pop("PYTHONHOME", None)
     mkdirs(JOBS)
-    closed = stdin_closed_event()
+    closed = stdin_closed_event(float(o["beat"]) if o.get("beat") else None)
     t0 = time.time()
     jf = os.path.join(JOBS, job + ".json")
     # one job at a time clears and starts in a copy: results go only while no other job there may be making its own

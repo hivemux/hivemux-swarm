@@ -17,7 +17,7 @@ What it keeps / 하는 일
 Workers never talk to each other, and every call to one has a time limit: one worker failing or slow holds up
 nothing else. 일꾼끼리는 연결이 없고, 일꾼마다 호출에 시간 제한이 있다: 하나가 죽거나 느려도 다른 것은 기다리지 않는다.
 """
-import asyncio, fcntl, hmac, json, os, re, secrets, shlex, signal, socket, sqlite3, sys, tempfile, time, traceback
+import asyncio, errno, fcntl, hmac, json, os, re, secrets, shlex, signal, socket, sqlite3, sys, tempfile, time, traceback
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
 import swarm_common as C  # noqa: E402
@@ -87,14 +87,21 @@ def failed(e):
 
 
 def port_free(port):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", port))
-        return True
-    except OSError:
-        return False
-    finally:
-        s.close()
+    """Nothing here listens on localhost:port, IPv4 or IPv6 (Vite and Node 17+ take ::1 for localhost).
+    여기서 localhost:port 를 듣는 것이 없다. IPv4 도 IPv6 도 (Vite, Node 17+ 는 localhost 로 ::1 을 쓴다)."""
+    for fam, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        s = None
+        try:
+            s = socket.socket(fam, socket.SOCK_STREAM)
+            s.bind((host, port))
+        except OSError as e:
+            if fam == socket.AF_INET6 and e.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                continue   # no IPv6 here / 여기엔 IPv6 가 없다
+            return False
+        finally:
+            if s:
+                s.close()
+    return True
 
 
 # ====================================================================== history / 실행 기록
@@ -141,7 +148,6 @@ class Node:
         self.reserved = {}           # job id -> Res
         self.tools = {}
         self.last_project = {}       # project root -> last time a job ran here / 프로젝트를 마지막으로 돌린 때
-        self.docker_projects = {}    # project root -> time its Docker job ran here / Docker 작업을 돌린 때
         self.problem = ""
         self.docker_ok = None
         self.skew = 0.0              # this clock minus the computer's / 이 시계에서 그 컴퓨터 시계를 뺀 것
@@ -239,6 +245,8 @@ class Worker(Node):
         self.install_q = asyncio.Queue()
         self.open_lock = asyncio.Lock()
         self.forwards = set()        # ("R", port) / ("L", local, remote)
+        self.forwarding = {}         # spec -> the forward being made / 만드는 중인 포워딩
+        self.loops = []              # tasks of this connection: after_connect, prefer_lan, install_loop / 이 연결의 작업
         self.docker_sock = None
         self.docker_t = 0            # when the engine last did not answer / 엔진이 마지막으로 답하지 않은 때
         self.docker_owned = set()    # container ids swarm jobs made / swarm 작업이 만든 컨테이너
@@ -946,23 +954,41 @@ class Worker(Node):
     # ---------------------------------------------------------- forwards / 포워딩
     async def forward(self, spec):
         """ssh -O forward on connection 0. spec: ("R", port) master port reachable on the worker, or
-        ("L", local socket, remote socket or host:port). / 연결 0 에 포워딩 더하기"""
-        if spec in self.forwards:
+        ("L", local socket, remote socket or host:port). Calls for the same spec at once share one.
+        연결 0 에 포워딩 더하기. 같은 spec 을 동시에 부르면 하나를 함께 쓴다."""
+        if spec in self.forwards and (spec[0] != "L" or os.path.exists(spec[1])):
             return True
+        if spec not in self.forwarding:
+            self.forwarding[spec] = asyncio.ensure_future(self._forward(spec))
+            self.forwarding[spec].add_done_callback(lambda _f: self.forwarding.pop(spec, None))
+        return await asyncio.shield(self.forwarding[spec])
+
+    async def _forward(self, spec):
+        if not self.conns:
+            return False
+        ctl = C.ssh_base(self.w) + ["-S", self.conns[0].path]
         if spec[0] == "R":
-            arg = ["-R", "127.0.0.1:%d:127.0.0.1:%d" % (spec[1], spec[1])]
+            # localhost both sides: the worker's ::1 and 127.0.0.1, and a master service on either
+            # 양쪽 다 localhost: 일꾼의 ::1 과 127.0.0.1, 그리고 어느 쪽에서 듣든 마스터의 서비스
+            arg = ["-R", "localhost:%d:localhost:%d" % (spec[1], spec[1])]
         else:
+            arg = ["-L", "%s:%s" % (spec[1], spec[2])]
+            if spec in self.forwards:
+                # cached, but its socket is gone: ssh would answer a second forward with success and not bind
+                # 기억은 있는데 소켓이 없다: 같은 포워딩을 다시 청하면 ssh 는 성공이라 하고 묶지 않는다
+                await run(ctl + ["-O", "cancel"] + arg + [self.w["host"]], timeout=15)
+                self.forwards.discard(spec)
             try:
                 os.unlink(spec[1])
             except FileNotFoundError:
                 pass
-            arg = ["-L", "%s:%s" % (spec[1], spec[2])]
-        rc, _x, err = await run(C.ssh_base(self.w) + ["-S", self.conns[0].path, "-O", "forward"] + arg +
-                               [self.w["host"]], timeout=15)
-        if rc == 0:
+        rc, _x, err = await run(ctl + ["-O", "forward"] + arg + [self.w["host"]], timeout=15)
+        if rc == 0 and (spec[0] != "L" or os.path.exists(spec[1])):
             self.forwards.add(spec)
             return True
-        log(self.name, "forward", spec, "failed:", err.decode(errors="replace").strip())
+        if rc == 0:
+            await run(ctl + ["-O", "cancel"] + arg + [self.w["host"]], timeout=15)   # so the next try binds / 다음엔 묶이게
+        log(self.name, "forward", spec, "failed:", err.decode(errors="replace").strip() or "no socket")
         return False
 
     async def docker(self, start=True):
@@ -1005,11 +1031,12 @@ async def host_known(name):
 
 # ====================================================================== port relays / 포트 중계
 class Relay:
-    """Listens on the master's 127.0.0.1:port and carries each connection to a unix socket that ssh forwards to
-    the worker's localhost:port. This process listens (not ssh), so hivemux's port finder takes it for a dev
-    server and forwards it on to the laptop.
-    마스터 127.0.0.1:port 에서 듣고, 연결마다 ssh 가 일꾼 localhost:port 로 이어 주는 유닉스 소켓으로 나른다.
-    ssh 가 아니라 이 프로세스가 들으므로 hivemux 포트 찾기가 개발 서버로 보고 노트북까지 잇는다."""
+    """Listens on the master's localhost:port (127.0.0.1 and ::1) and carries each connection to a unix socket that
+    ssh forwards to the worker's localhost:port, whichever of the two its server took (Vite and Node 17+ take ::1).
+    This process listens (not ssh), so hivemux's port finder takes it for a dev server and forwards it on to the
+    laptop. 마스터 localhost:port (127.0.0.1 과 ::1) 에서 듣고, 연결마다 ssh 가 일꾼 localhost:port (서버가 둘 중 어디서
+    듣든. Vite, Node 17+ 는 ::1) 로 이어 주는 유닉스 소켓으로 나른다. ssh 가 아니라 이 프로세스가 들으므로 hivemux 포트
+    찾기가 개발 서버로 보고 노트북까지 잇는다."""
 
     def __init__(self, worker, port, owner):
         self.worker, self.port, self.owner = worker, port, owner
@@ -1020,10 +1047,15 @@ class Relay:
         if not port_free(self.port):
             return "in-use"
         os.makedirs(os.path.dirname(self.sock), exist_ok=True)
-        if not await self.worker.forward(("L", self.sock, "127.0.0.1:%d" % self.port)):
+        if not await self.worker.forward(("L", self.sock, "localhost:%d" % self.port)):
             return "failed"
         try:
-            self.server = await asyncio.start_server(self.handle, "127.0.0.1", self.port)
+            try:
+                self.server = await asyncio.start_server(self.handle, ["127.0.0.1", "::1"], self.port)
+            except OSError as e:
+                if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                    raise
+                self.server = await asyncio.start_server(self.handle, "127.0.0.1", self.port)   # no IPv6 here
         except OSError:
             return "in-use"
         log("relay", self.port, "->", self.worker.name, "for", self.owner)
@@ -1036,7 +1068,16 @@ class Relay:
             w.close()
             return
 
+        def close():
+            for x in (w, uw):
+                try:
+                    x.close()
+                except Exception:
+                    pass
+
         async def pump(a, b):
+            # one side done sending: say so to the other and keep carrying the answer; close when both are done
+            # 한쪽이 다 보냈다: 다른 쪽에 알리고 답은 계속 나른다. 둘 다 끝나면 닫는다
             try:
                 while True:
                     data = await a.read(65536)
@@ -1044,14 +1085,16 @@ class Relay:
                         break
                     b.write(data)
                     await b.drain()
+                if b.can_write_eof():
+                    b.write_eof()
+                else:
+                    close()
             except (ConnectionError, OSError):
-                pass
-            finally:
-                try:
-                    b.close()
-                except Exception:
-                    pass
-        await asyncio.gather(pump(r, uw), pump(ur, w))
+                close()   # a broken side ends both / 한쪽이 깨지면 둘 다 끝
+        try:
+            await asyncio.gather(pump(r, uw), pump(ur, w))
+        finally:
+            close()
 
     def close(self):
         if self.server:
@@ -1225,6 +1268,9 @@ class Daemon:
             if n.name in req.get("exclude", []):
                 why[n.name] = "excluded"
                 continue
+            if home and n.name != home:
+                why[n.name] = _("the project's containers are on %s", home)
+                continue
             if not n.fresh(cfg["limits"]["stale_s"]):
                 why[n.name] = n.problem or _("no measurements")
                 continue
@@ -1293,8 +1339,6 @@ class Daemon:
             score = max((cpu + ecpu) / cc, (mem + est["mem"]) / mc, est["disk"] / disk_room)
             if root and time.time() - n.last_project.get(root, 0) < 3600:
                 score -= 0.1
-            if req["kind"] == "docker" and root and time.time() - n.docker_projects.get(root, 0) < 12 * 3600:
-                score -= 10   # a compose project stays where its containers are / compose 는 컨테이너가 있는 곳에
             if best is None or score < best[0]:
                 best = (score, n)
         return (best[1] if best else None), why
@@ -1514,7 +1558,7 @@ class Daemon:
         reply = {"op": "placed", "id": jid, "node": node.name, "master": node.master, "cores": round(cores, 1),
                  "env": C.parallel_env(msg["cmd"], cores), "why": why, "est": est}
         if msg["kind"] == "docker" and root:
-            node.docker_projects[root] = time.time()
+            self.set_docker_home(root, node.name)
         if node.master:
             if msg["kind"] == "docker":
                 reply["docker"] = "local"
@@ -1642,13 +1686,21 @@ class Daemon:
                 if cs is None:
                     await asyncio.sleep(3)
                     continue
-                # only containers swarm's Docker jobs made: created while one ran; the worker's own stay put
-                # swarm 의 Docker 작업이 만든 컨테이너만: 작업이 도는 동안 만든 것. 일꾼 자신의 것은 그대로
+                # only containers swarm's Docker jobs made: created while one ran (by the worker's clock, set to ours),
+                # or a compose project of a project whose Docker commands come here (its containers keep their first
+                # creation time when compose starts them again); the worker's own stay put
+                # swarm 의 Docker 작업이 만든 컨테이너만: 작업이 도는 동안 만든 것 (일꾼 시계를 이쪽에 맞춰), 또는 Docker 명령이
+                # 여기로 오는 프로젝트의 compose 프로젝트 (compose 가 다시 띄워도 처음 만든 때를 지닌다). 일꾼 자신의 것은 그대로
                 now = time.time()
+                roots = n.docker_roots()
                 for c in cs:
                     if c["id"] in n.docker_owned:
                         continue
-                    if any(t0 - 2 <= c["created"] <= (t1 or now) + 2 for t0, t1 in n.docker_windows):
+                    made = c["created"] + n.skew
+                    wd = c["labels"].get("com.docker.compose.project.working_dir") or ""
+                    wd = os.path.realpath(wd) if wd.startswith("/") else ""   # a path of the master / 마스터의 경로
+                    if any(t0 - 2 <= made <= (t1 or now) + 2 for t0, t1 in n.docker_windows) or \
+                            any(wd == r or wd.startswith(r.rstrip("/") + "/") for r in roots):
                         n.docker_owned.add(c["id"])
                 live = {c["id"] for c in cs}
                 n.docker_owned &= live
@@ -1767,7 +1819,9 @@ async def docker_published(sock):
         try:
             ports = sorted({int(p["PublicPort"]) for p in c.get("Ports", []) or []
                             if isinstance(p, dict) and p.get("PublicPort") and p.get("Type") == "tcp"})
-            out.append({"id": str(c.get("Id", "")), "created": float(c.get("Created", 0) or 0), "ports": ports})
+            labels = c.get("Labels") or {}
+            out.append({"id": str(c.get("Id", "")), "created": float(c.get("Created", 0) or 0), "ports": ports,
+                        "labels": {str(k): str(v) for k, v in labels.items()} if isinstance(labels, dict) else {}})
         except (AttributeError, TypeError, ValueError):
             continue
     return out

@@ -29,14 +29,16 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
   tool versions (Python, Swift and Go down to the minor version). What would not do the same there stays on the
   master: commands that write files the master needs (`-u` snapshot updates, `--fix`, output redirected into a
   file, builds whose output `[results] paths` does not bring back), that name paths of the master or outside the
-  project, or that run in the background with `&`; and, through the hook, a line with `cd`, since Claude Code
-  follows the folder of what it ran.
+  project, or that run in the background with `&` (`run --on NAME` refuses those: what they start would end with
+  the line there); and, through the hook, a line with `cd`, since Claude Code follows the folder of what it ran.
 - **Tools**: a tool missing on a worker is installed there the way it is installed on the master (Homebrew,
   mise, rustup, cargo, npm -g, uv, pipx), in the background; meanwhile the job runs elsewhere.
 - **Dev servers** stay on the computer they started on; their ports open on the master's `localhost` (and with
   hivemux connect, on your laptop).
-- **Docker** jobs use a worker's engine: OrbStack or Docker Desktop, your choice per worker. A compose project
-  stays on one computer, and the ports its containers publish come back to the master.
+- **Docker** jobs use a worker's engine: OrbStack or Docker Desktop, your choice per worker. A project's Docker
+  commands stay with one engine for a day: after `docker compose up` on a worker, `docker compose logs`, `ps` and
+  `down` go there too. The ports its containers publish come back to the master, also after a reconnect or a
+  restart of the scheduler.
 - Everything goes over ssh. Nothing is installed on workers: a small agent (one Python file) is sent on connect.
 
 ## Failures stay where they happen
@@ -45,7 +47,8 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
 - A worker that goes away mid-run: its tests and builds start again on another computer by themselves (only when
   the computer went away, not when the command failed). Dev servers report it.
 - The scheduler stuck or gone: commands run on the master, as if swarm were not installed.
-- The master gone: workers end every process the jobs started.
+- The master gone (asleep, off the network): within 30 s workers end every process the jobs started. Containers a
+  Docker job started belong to the engine and keep running.
 - A failed tool install keeps that worker out of jobs that need the tool, nothing more.
 
 ## Install

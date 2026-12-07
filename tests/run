@@ -139,6 +139,30 @@ chmod 000 package-lock.json
 for i in $(seq 1 30); do kill -0 $bg 2>/dev/null || break; sleep 1; done
 kill $bg 2>/dev/null; wait $bg; rc=$?; chmod 644 package-lock.json
 check "a lock file the scheduler cannot read: the job runs anyway" "[ $rc = 0 ]"
+"$S" run --on pc2 -c 'mkdir -p coverage && echo a > coverage/a.txt && sleep 3 && cat coverage/a.txt' >"$T/cc" 2>&1 & cp=$!
+sleep 1.5; "$S" run --on pc2 -c 'true' >/dev/null 2>&1; wait $cp
+check "a job does not clear the results of another one running in the same copy" "grep -qx a $T/cc"
+mkdir -p zz && echo 1 > zz/a; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+rm -rf zz && ln -s src zz; "$S" run --on pc2 -c 'true' >/dev/null 2>&1; rc=$?
+check "a folder that became a link reaches the copy" "[ $rc = 0 ] && [ -L $T/pc2$(pwd -P)/zz ]"
+rm zz && echo 2 > zz; "$S" run --on pc2 -c 'true' >/dev/null 2>&1; rm zz && mkdir zz && echo 3 > zz/b
+"$S" run --on pc2 -c 'true' >/dev/null 2>&1; rc=$?; rm -rf zz
+check "  ...and a file that became a folder" "[ $rc = 0 ] && [ -f $T/pc2$(pwd -P)/zz/b ]"
+out=$("$S" run --on pc2 -c 'sleep 1 &' 2>&1); rc=$?
+check "run --on a worker refuses a line that runs in the background" "[ $rc = 2 ] && echo \"\$out\" | grep -q 'in the background'"
+HIVEMUX_SWARM_TEST_BEAT=3 "$S" run --on pc2 -c 'sleep 3171' >/dev/null 2>&1 & bp=$!
+for i in $(seq 1 20); do pgrep -f '^sleep 3171' >/dev/null && break; sleep 0.5; done
+kill -STOP $bp; sleep 7; gone=$(pgrep -f '^sleep 3171' >/dev/null || echo gone); kill -CONT $bp; kill $bp 2>/dev/null; wait $bp 2>/dev/null
+check "the master silent (asleep, gone): the worker ends the job's processes" "[ \"$gone\" = gone ]"
+pid_of() { python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(C.project_id(sys.argv[2]))' "$HERE/../lib" "$1"; }
+python3 -c 'import sqlite3, sys, time; db = sqlite3.connect(sys.argv[1]); db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (sys.argv[2], "sh big.sh", "master", 1, 1, 100000, 0, 0, time.time())); db.commit()' \
+  "$T/home/data/history.sqlite" "$(pid_of "$(pwd -P)")"
+out=$("$S" run --on pc2 -c 'sh big.sh' 2>&1); rc=$?
+check "run --on a computer that can never take the job says so" "[ $rc = 1 ] && echo \"\$out\" | grep -q 'pc2 cannot run this job: memory'"
+Q="$T/q"; mkdir -p "$Q" && cd "$Q" && git init -q && touch .hivemux-swarm.toml && echo 'echo q' > q.sh
+"$S" run -c 'sh q.sh' >/dev/null 2>&1; QR=$(pwd -P); cd "$P"
+used() { python3 -c 'import json, sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1])).get("used_roots", {}))' "$T/home/data/workers/$1.json" "$QR"; }
+check "a copy made for a project is known (to clean up) where no job ran yet" "used pc2 && used pc3"
 
 echo "== a project path with a space"
 SP="$T/my proj"; mkdir -p "$SP" && cd "$SP" && git init -q && echo 'echo spaced-ok' > run.sh && touch .hivemux-swarm.toml
@@ -212,6 +236,8 @@ check "hook leaves alone a cd, a snapshot update, a redirect into a file, a path
   "[ -z \"\$o1\$o2\$o3\$o4\$o5\" ]"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"/\"}")
 check "hook leaves projects that are not on alone" "[ -z \"\$out\" ]"
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"docker compose logs\"},\"cwd\":\"$P\"}")
+check "hook leaves docker compose logs alone while the project has no containers on a worker" "[ -z \"\$out\" ]"
 # deny rules from every place Claude Code reads them / Claude Code 가 거부 규칙을 읽는 모든 곳
 NT="{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}"
 mkdir -p "$T/managed"; echo '{"permissions":{"deny":["Bash(npm test:*)"]}}' > "$T/managed/managed-settings.json"
@@ -264,6 +290,19 @@ if [ -n "$LX" ]; then
   check "the listener is the scheduler, not ssh" "lsof -nP -iTCP:8767 -sTCP:LISTEN | tail -1 | grep -qi python"
   kill -INT $lp; wait $lp 2>/dev/null; sleep 1
   check "port closes with the job" "! curl -s -m 2 http://127.0.0.1:8767/ >/dev/null"
+  "$S" run --on lx --kind long -c 'exec python3 -m http.server 8769 --bind ::1' >"$T/long" 2>&1 & lp=$!
+  for i in $(seq 1 20); do curl -s -m 1 http://127.0.0.1:8769/ | grep -q 'from lx' && break; sleep 1; done
+  check "a server on the worker's ::1 (as Vite's) is reached too" "curl -s -m 3 http://127.0.0.1:8769/ | grep -q 'from lx'"
+  half=$(python3 -c 'import socket
+s = socket.create_connection(("127.0.0.1", 8769), 5); s.sendall(b"GET / HTTP/1.0\r\n\r\n"); s.shutdown(socket.SHUT_WR); got = b""
+while True:
+    b = s.recv(65536)
+    if not b:
+        break
+    got += b
+print("from lx" in got.decode(errors="replace"))')
+  check "  ...and a client that half-closes still gets the answer" "[ \"$half\" = True ]"
+  kill -INT $lp; wait $lp 2>/dev/null
   python3 -m http.server 8768 --bind 127.0.0.1 >/dev/null 2>&1 & hp=$!; disown $hp; sleep 1
   "$S" run --on lx --kind long -c 'exec python3 -m http.server 8768' >"$T/long" 2>&1; rc=$?
   kill $hp
@@ -275,6 +314,10 @@ if docker info >/dev/null 2>&1; then
   cd "$P"
   out=$("$S" run --on pc2 -c 'docker run --rm hello-world' 2>&1)
   check "docker run goes to the worker's engine" "echo \"\$out\" | grep -q 'Hello from Docker' && echo \"\$out\" | grep -q 'Docker on pc2'"
+  out=$("$S" run -c 'docker ps -q --filter name=swarm-test-none' 2>&1)
+  check "  ...and the project's next Docker command follows it there" "echo \"\$out\" | grep -q 'Docker on pc2'"
+  out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"docker compose logs\"},\"cwd\":\"$P\"}")
+  check "  ...through the hook too" "echo \"\$out\" | grep -q 'run -c'"
 fi
 
 echo "== a worker that moves"
@@ -537,6 +580,113 @@ PY
 check "the dashboard shows the tools a worker lacks" "py \"\$(cat $T/ms.py)\" $S"
 check "the pasted line names the master's command as it is there" \
   "py 'import swarm_pair as P; l = P.pair_line(\"ssh-ed25519 AAAA x\", \"http://h\", me=\"hivemux-swarm\"); sys.exit(\"hivemux swarm add\" in l or \"hivemux-swarm add\" not in l)'"
+printf 'a = "x\\"#y" # c\nb = ["p\\",q", "r"] # d\n' > "$T/esc.toml"
+check "TOML: a \\\" inside a string ends neither the string nor the line" \
+  "py 'import swarm_common as C; sys.exit(C.parse_toml(open(sys.argv[1]).read()) != {\"a\": \"x\\\"#y\", \"b\": [\"p\\\",q\", \"r\"]})' $T/esc.toml"
+check "a worker added by IP address is named after the whole address" \
+  "py 'import swarm_common as C; sys.exit(C.worker_name(\"me@192.168.0.10\") != \"192-168-0-10\" or C.worker_name(\"pc2.local\") != \"pc2\")'"
+out=$("$S" add me@master.local 2>&1); rc=$?
+check "  ...and the name master stays the master's" "[ $rc = 2 ] && echo \"\$out\" | grep -q \"master's own name\""
+G=$(py 'import subprocess; import swarm_common as C
+a = C.ssh_on({"name": "a", "host": "h", "ssh_opts": ["ConnectTimeout=30", "ProxyJump=bastion"]}, "/c")
+print(" ".join(l for l in subprocess.run(a[:1] + ["-G"] + a[1:] + ["h"], capture_output=True, text=True).stdout.splitlines()
+               if l.split()[0] in ("connecttimeout", "proxycommand", "proxyjump", "userknownhostsfile")))
+print(C.rsh({"name": "a", "host": "h", "identity": "/k/My Mac.key"}, "/c"))')
+check "a worker's ssh options win over swarm's defaults, and no ProxyJump dials around the pool" \
+  "echo \"\$G\" | grep -q 'connecttimeout 30' && echo \"\$G\" | grep -q 'proxycommand false' && ! echo \"\$G\" | grep -q 'proxyjump bastion'"
+mkdir -p "$T/sp ace"
+G2=$(HIVEMUX_SWARM_HOME="$T/sp ace" py 'import subprocess, shlex; import swarm_common as C
+w = {"name": "a", "host": "h", "identity": "/k/My Mac.key"}; a = C.ssh_on(w, "/c")
+o = subprocess.run(a[:1] + ["-G"] + a[1:] + ["h"], capture_output=True, text=True).stdout
+print(shlex.split(C.rsh(w, "/c")) == a and ("userknownhostsfile " + C.KNOWN) in o)')
+check "  ...and a space in swarm's folder or the identity's path splits nothing" "[ \"$G2\" = True ]"
+cp "$T/home/data/known_hosts" "$T/hashed" && ssh-keygen -H -f "$T/hashed" >/dev/null 2>&1
+out=$(py 'import asyncio; d = load("swarmd", sys.argv[1]); d.C.KNOWN = sys.argv[2]
+print(asyncio.run(d.host_known("pc2")), asyncio.run(d.host_known("nosuch")))' "$HERE/../libexec/hivemux-swarmd" "$T/hashed")
+check "a worker's host key is found in a hashed known_hosts (HashKnownHosts yes)" "[ \"\$out\" = 'True False' ] && ! grep -q '^swarm-pc2' $T/hashed"
+TL=$(py 'import swarm_common as C; print(C.agent_line(C.agent_remote({}), ["version"], {"HIVEMUX_SWARM_LANG": "en", "HIVEMUX_SWARM_KEGS": ""}))')
+out=$(cd "$T/home_1" && HOME="$T/home_1" /bin/tcsh -c "$TL" 2>&1; /bin/tcsh -c "$(py 'import swarm_common as C; print(C.sh_c("x=$((1+2)); if [ -n \"$x\" ]; then { echo \"$x\"; }; fi"))')" 2>&1)
+check "a worker whose login shell is tcsh runs the agent and swarm's scripts" "[ \"\$(echo \"\$out\" | tail -1)\" = 3 ] && echo \"\$out\" | head -1 | grep -qE '^[0-9a-f]{16}\$'"
+CM1=$(ls "$T/home/data/cm/" | grep '^pc2-' | head -1)
+out=$(py 'import asyncio, types; d = load("swarmd", sys.argv[1])
+async def main():
+    w = d.Worker(types.SimpleNamespace(), [x for x in d.C.load_config()["worker"] if x["name"] == "pc2"][0])
+    w.conns = [types.SimpleNamespace(path=sys.argv[2])]
+    spec = ("L", sys.argv[3], "localhost:9")
+    a, b = await asyncio.gather(w.forward(spec), w.forward(spec))
+    print(a and b and os.path.exists(sys.argv[3]))
+    await d.run(d.C.ssh_base(w.w) + ["-S", sys.argv[2], "-O", "cancel", "-L", "%s:localhost:9" % sys.argv[3], w.w["host"]])
+asyncio.run(main())' "$HERE/../libexec/hivemux-swarmd" "$T/home/data/cm/$CM1" "$T/fw.sock")
+check "two Docker jobs forwarding a worker's engine at once both get the socket" "[ \"\$out\" = True ]"
+cat > "$T/units.py" <<'PY'
+import asyncio, json, tempfile, time, types
+d = load("swarmd", sys.argv[1]); C = d.C
+C.ensure_dirs(); bad = []
+def expect(name, ok):
+    if not ok:
+        bad.append(name)
+async def main():
+    D = d.Daemon()
+    D.master.measured({"t": 0, "cores": 8, "mem_total": 64, "mem_free": 60, "disk_free": 500, "load1": 0, "cpu_busy": 0})
+    n = d.Node("w"); n.connected = True; n.measured({"t": time.time() - 15, "cores": 1})
+    expect("a clock 15 s behind is still fresh", n.fresh(10) and 14 < n.skew < 16)
+    p = types.SimpleNamespace(req={"est": {"cpu": 12.0, "mem": 1.0, "disk": 0.1}, "kind": "short", "root": None,
+                                   "tools": [], "exclude": []})
+    node, why = D.choose(p)
+    expect("a job used to more cores than a computer has takes all of it", node is D.master)
+    expect("  ...and is given no more than it has", D.give_cores(D.master, p.req["est"]) <= 6)
+    w = d.Worker(D, {"name": "w", "host": "h"}); D.workers["w"] = w
+    w.copy_failed("/p", RuntimeError(d._("%s needs %s first (%s)", "npm", "node", d._("no %s", "node"))))
+    st = [x for x in D.status()["nodes"] if x["name"] == "w"][0]
+    expect("a failed copy is English in the state and --json, translated on the screen",
+           w.ready["/p"] == "failed: npm needs node first (no node)" == st["ready"]["/p"] and
+           st["ready_text"]["/p"] != st["ready"]["/p"] and "npm" in st["ready_text"]["/p"])
+    w.install_failed("brew:x", d._("installed, but %s is still not found", "x"))
+    st = [x for x in D.status()["nodes"] if x["name"] == "w"][0]
+    expect("  ...and a failed install", st["installing"]["brew:x"] == "failed: installed, but x is still not found"
+           and st["installing_text"]["brew:x"] != st["installing"]["brew:x"])
+    async def no_engine(*a, **k):
+        return 4, {}, ""
+    w.agent = no_engine; w.tools = {}
+    await w.docker(); await w.docker()
+    expect("no Docker engine: OrbStack is queued once", w.install_q.qsize() == 1 and w.docker_ok is False)
+    w.connected, w.m = True, {}
+    w.measured({"cores": 8, "mem_total": 16, "mem_free": 16, "disk_free": 500, "cpu_busy": 0})
+    w.conns = [types.SimpleNamespace(alive=lambda: True, sessions=0)]
+    dk = types.SimpleNamespace(req={"est": {"cpu": 1.0, "mem": 1.0, "disk": 0.1}, "kind": "docker", "root": None,
+                                    "exclude": ["master"]})
+    expect("  ...and the worker is not asked again at once", D.choose(dk)[0] is None)
+    w.docker_t = time.time() - 301
+    expect("  ...but after 5 minutes", D.choose(dk)[0] is w)
+    D.specs = {"node": "mise:node@22"}; w.tools = {"_mise": "/x"}; w.conns = []
+    w.installing = {}; w.install_q = asyncio.Queue(); w.queue_install("mise:node@22")
+    t = asyncio.ensure_future(w.install_loop()); await asyncio.sleep(0.5); w.connected = False
+    await asyncio.wait_for(t, 15)
+    expect("an install whose connection went waits in the queue", w.installing["mise:node@22"] == "queued" and
+           w.install_q.qsize() == 1)
+    root = os.path.realpath(tempfile.mkdtemp())
+    async def engine(r, wr):
+        await r.readuntil(b"\r\n\r\n")
+        body = json.dumps([{"Id": "c1", "Created": 1000, "Ports": [],
+                            "Labels": {"com.docker.compose.project.working_dir": root + "/sub"}},
+                           {"Id": "c2", "Created": 1000, "Ports": [], "Labels": {}}]).encode()
+        wr.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        await wr.drain(); wr.close()
+    sock = tempfile.mktemp(dir="/tmp")
+    srv = await asyncio.start_unix_server(engine, sock)
+    D.docker_homes = {root: ["w", time.time()]}; w.connected = True; w.docker_sock = sock; w.docker_windows = []
+    t = asyncio.ensure_future(D.docker_ports(w)); await asyncio.sleep(1); t.cancel(); srv.close()
+    expect("a compose project started long ago is still swarm's (its ports come back)", w.docker_owned == {"c1"})
+asyncio.run(main())
+print(bad or "ok")
+PY
+out=$(HIVEMUX_SWARM_HOME="$T/units" HIVEMUX_SWARM_LANG=ko py "$(cat $T/units.py)" "$HERE/../libexec/hivemux-swarmd" 2>&1)
+check "clocks, cores, English states, Docker engines, installs, compose projects" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+NC="$T/nest"; mkdir -p "$NC/a/p/sub" "$NC/b/x" "$NC/c"; touch "$NC/a/.hivemux-swarm-copy" "$NC/b/x/.hivemux-swarm-copy"
+echo f > "$NC/a/p/sub/f"; echo f > "$NC/b/x/f"; echo mine > "$NC/c/mine"
+pr() { HOME="$NC" python3 "$AGT" prep --dir "$NC/$1" | grep -o '"prep": "[a-z]*"'; }
+check "a project inside another's copy is a copy too, either way round; a folder of the worker's own is not" \
+  "[ \"\$(pr a/p) \$(pr b) \$(pr c)\" = '\"prep\": \"ok\" \"prep\": \"ok\" \"prep\": \"occupied\"' ]"
 bad=""; for f in "$HERE"/../lib/*.py "$HERE/../bin/hivemux-swarm" "$HERE/../libexec/hivemux-swarmd" "$HERE/../agent/hivemux-swarm-agent"; do
   python3 -W error -c 'import sys; f = open(sys.argv[1]); compile(f.read(), sys.argv[1], "exec"); f.close()' "$f" 2>/dev/null || bad="$bad $f"; done
 check "no source warns when compiled (invalid escapes)" "[ -z \"$bad\" ] || { echo \"$bad\"; false; }"

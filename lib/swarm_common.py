@@ -1137,6 +1137,20 @@ def denied_by_rules(cmd, cwd):
     return any(bash_rule_matches(r, p) or bash_rule_matches(r, _bare(p)) for p in parts for r in stop)
 
 
+def docker_line(cmd):
+    """True when a command of the line is docker or docker-compose. / 줄의 명령에 docker 나 docker-compose 가 있으면 True"""
+    return any((_words(p) or [""])[0] in ("docker", "docker-compose") for p in _simple_parts(cmd))
+
+
+def docker_home(root):
+    """The worker whose engine has the project's containers, or None (none, or the master's own engine).
+    프로젝트의 컨테이너가 있는 엔진의 일꾼. 없거나 마스터 자신의 엔진이면 None."""
+    ent = (read_json(DOCKER_HOMES, {}) or {}).get(root) if root else None
+    if isinstance(ent, list) and len(ent) == 2 and ent[0] != MASTER_NAME and time.time() - ent[1] < DOCKER_HOME_S:
+        return ent[0]
+    return None
+
+
 def kind_of(cmd, project_settings=None):
     """short (test, build: placed per run) | long (dev server: placed once, ports relayed) | docker
     short (테스트·빌드: 실행마다 배정) | long (개발 서버: 한 번 배정, 포트 중계) | docker"""
@@ -1146,6 +1160,8 @@ def kind_of(cmd, project_settings=None):
     for part in parts:
         if any(matches(p, part) for p in c.get("docker", []) + ps.get("docker", [])):
             return "docker"
+    if docker_line(cmd):
+        return "docker"   # logs, ps, down...: the same engine as the rest of the project's / 프로젝트의 다른 것과 같은 엔진
     for part in parts:
         if any(matches(p, part) for p in c.get("long", []) + ps.get("long", [])):
             return "long"
@@ -1186,6 +1202,17 @@ def _no_output(w, project_settings):
     return False
 
 
+def _unquoted(s):
+    return re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", "''", s)   # what quotes hold is not syntax / 따옴표 안은 문법이 아니다
+
+
+def runs_in_background(cmd):
+    """The line leaves something running in the background (& or nohup). / 줄이 뒤에서 도는 것을 남긴다 (& 나 nohup)"""
+    bare = _unquoted(cmd.strip())
+    first = [(_words(p) or [""])[0].lstrip("({") for p in _simple_parts(bare)]
+    return bool(re.search(r"(?<![&>|])&(?![&>])", bare)) or "nohup" in first
+
+
 def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", hook=False):
     """Why a line has to run on this Mac, or None: on a worker it would not do the same. It runs in the background;
     it writes files that would stay on the worker (an update or fix flag, a redirect into a file, a build whose
@@ -1195,10 +1222,10 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
     쓰거나 (고치기·갱신 옵션, 파일로 보내는 출력, [results] 가 가져오지 않는 빌드 산출물), 이 Mac 이나 프로젝트 밖의
     경로를 가리키는 줄. 훅을 거치면 폴더를 바꾸는 줄도 남는다: Claude Code 는 돌린 명령의 폴더를 따라간다."""
     s = cmd.strip()
-    bare = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", "''", s)   # what quotes hold is not syntax / 따옴표 안은 문법이 아니다
+    bare = _unquoted(s)
     parts = _simple_parts(bare)
     first = [(_words(p) or [""])[0].lstrip("({") for p in parts]
-    if re.search(r"(?<![&>|])&(?![&>])", bare) or "nohup" in first:
+    if runs_in_background(s):
         return _("it runs in the background")
     if hook and any(w in ("cd", "pushd", "popd") for w in first):
         return _("it changes folder")
