@@ -54,6 +54,9 @@ mkdir -p "$T/home/config" && printf '[master]\nbeacon_port = 47399\n' > "$T/home
 # an upload cut short earlier left half an agent on pc2 / 앞서 끊긴 전송이 pc2 에 에이전트 반쪽을 남겼다
 AR=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(C.agent_remote({}), len(C.agent_body()))' "$HERE/../lib")
 mkdir -p "$(dirname "$T/home_1/${AR% *}")" && head -c 1000 "$HERE/../agent/hivemux-swarm-agent" > "$T/home_1/${AR% *}"
+# agents of other releases there: one untouched for long, one just sent by another master
+# 거기 다른 릴리스의 에이전트: 오래 손대지 않은 것, 다른 마스터가 막 보낸 것
+AD="$(dirname "$T/home_1/${AR% *}")"; touch -t 202001010000 "$AD/agent-0ld.py"; touch "$AD/agent-n3w.py"
 # pc3 keeps its ssh connections open by itself (ControlPersist): swarm's own connections must not go to the background
 # pc3 은 ssh 연결을 스스로 열어 둔다 (ControlPersist): swarm 자신의 연결은 뒤로 가면 안 된다
 for i in 2 3; do
@@ -94,6 +97,8 @@ npm install --package-lock-only -s >/dev/null 2>&1
 
 echo "== run"
 check "a cut-short agent on a worker is sent again" "[ \$(wc -c < $T/home_1/${AR% *}) -eq ${AR#* } ]"
+check "an agent of another release untouched for a day goes from the worker; a fresh one stays" \
+  "[ ! -e $AD/agent-0ld.py ] && [ -e $AD/agent-n3w.py ]"
 out=$("$S" run --on pc2 -c 'npm test' 2>&1); rc=$?
 check "runs on a worker, exit 0" "[ $rc = 0 ]"
 check "worker paths shown as master paths" "echo \"\$out\" | grep -q \"test in $(cd $P && pwd -P)\""

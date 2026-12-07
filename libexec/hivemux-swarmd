@@ -399,10 +399,16 @@ class Worker(Node):
         body = C.agent_body()
         # a cut upload ends cat fine too: only a file of the full size goes in (and a short one is replaced)
         # 끊긴 전송도 cat 은 잘 끝난다: 크기가 다 찬 파일만 넣는다 (짧은 것은 바꾼다)
+        # the agents of other releases go once untouched for a day: an older scheduler on another master may still
+        # use its own (this one is touched each time) / 다른 릴리스의 에이전트는 하루 동안 손대지 않았으면 지운다:
+        # 다른 마스터의 옛 배정 담당이 아직 제 것을 쓸 수 있다 (이것은 매번 손댄다)
         script = ("mkdir -p ~/.cache/hivemux-swarm && if [ -f {r} ] && [ $(($(wc -c < {r}))) -eq {n} ]; then "
-                  "cat >/dev/null; else cat > {r}.tmp && [ $(($(wc -c < {r}.tmp))) -eq {n} ] && mv {r}.tmp {r} || "
-                  "{{ rm -f {r}.tmp; echo cut short >&2; exit 1; }}; fi; "
-                  "python3 -c 1 >/dev/null 2>&1 || {{ echo no-python3 >&2; exit 9; }}").format(r=remote, n=len(body))
+                  "cat >/dev/null; touch {r}; else cat > {r}.tmp && [ $(($(wc -c < {r}.tmp))) -eq {n} ] && "
+                  "mv {r}.tmp {r} || {{ rm -f {r}.tmp; echo cut short >&2; exit 1; }}; fi; "
+                  "find ~/.cache/hivemux-swarm -maxdepth 1 -type f -name 'agent-*' ! -name {b} -mtime +0 "
+                  "-exec rm -f {{}} + 2>/dev/null; "
+                  "python3 -c 1 >/dev/null 2>&1 || {{ echo no-python3 >&2; exit 9; }}").format(
+                      r=remote, n=len(body), b=os.path.basename(remote))
         rc, _x, err = await run(self.ssh() + [C.sh_c(script)], stdin=body, timeout=30)
         if rc == 9:
             raise ConnectionError(_("python3 is missing on %s (install the Xcode command line tools there: "
