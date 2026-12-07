@@ -95,8 +95,8 @@ check "the worker's tools stay before /usr/bin after the login profile" "[ \"\$o
 VE="$T/pc2$(pwd -P)/.venv"; mkdir -p "$VE/bin" && touch "$VE/pyvenv.cfg" && printf '#!/bin/sh\necho venv-ok\n' > "$VE/bin/swarm-probe" && chmod +x "$VE/bin/swarm-probe"
 out=$(cd src && "$S" run --on pc2 -c 'swarm-probe && echo "ve=$VIRTUAL_ENV"' 2>&1); rm -rf "$VE"
 check "the project's .venv is on PATH, as when it is active here" "echo \"\$out\" | grep -q venv-ok && echo \"\$out\" | grep -q \"ve=$(pwd -P)/.venv\""
-out=$("$S" run -c 'npm test -- -u' 2>&1); rc=$?
-check "a line that writes project files runs here" "[ $rc = 0 ] && echo \"\$out\" | grep -q 'running here' && tail -3 $T/home/data/swarmd.log | grep -q 'place .* -> master'"
+out=$("$S" run -c 'npm test > t.log' 2>&1); rc=$?; rm -f t.log
+check "a line that writes a file of its output runs here" "[ $rc = 0 ] && echo \"\$out\" | grep -q 'running here' && tail -3 $T/home/data/swarmd.log | grep -q 'place .* -> master'"
 echo 'x' > src/gone.txt; "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1; rm src/gone.txt
 "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1
 check "deleted files go from the copy" "[ ! -e $T/pc2$(pwd -P)/src/gone.txt ]"
@@ -207,6 +207,61 @@ kill -CONT "$pid"
 check "stuck scheduler: runs here instead" "[ $rc = 0 ] && echo \"\$out\" | grep -q 'running here'"
 check "  ...within 2 s" "[ \$(( \$(date +%s) - t0 )) -le 2 ]"
 
+echo "== builds on workers: what comes back, what stays, what follows"
+cd "$P"; CP="$T/pc2$(pwd -P)"
+echo '{}' > "$T/home/data/build-homes.json"
+printf 'node_modules\nout/\n' > .gitignore
+cat > src/app.js <<'EOF'
+const fs = require('fs');
+fs.mkdirSync('out/App.app/Contents/MacOS', {recursive: true});
+fs.writeFileSync('out/app', '#!/bin/sh\necho "app ran, home=$HOME"\n', {mode: 0o755});
+fs.writeFileSync('out/App.app/Contents/MacOS/App', 'bin');
+fs.mkdirSync('src/gen', {recursive: true}); fs.writeFileSync('src/gen/api.ts', 'export const v = 1;\n');
+fs.writeFileSync('notes.txt', 'built\n');
+EOF
+python3 -c 'import json; p = json.load(open("package.json")); p["scripts"]["build:app"] = "node src/app.js"; json.dump(p, open("package.json", "w"))'
+echo 'orig' > notes.txt; mkdir -p dist && echo 'committed' > dist/keep.txt; git add notes.txt package.json dist/keep.txt
+"$S" run --on pc2 -c 'true' >/dev/null 2>&1   # the committed dist/ reaches the copy / 커밋한 dist/ 가 사본에 간다
+bh() { python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; e = C.build_home(sys.argv[2]) or {}; print(e.get("node"), bool(e.get("gone")))' "$HERE/../lib" "$(pwd -P)"; }
+out=$("$S" run --on pc2 -c 'npm run build:app' 2>&1); rc=$?
+check "a build runs on a worker" "[ $rc = 0 ]"
+check "  ...generated sources come back: a new file git does not ignore, a tracked file it changed" \
+  "[ \"\$(cat src/gen/api.ts 2>/dev/null)\" = 'export const v = 1;' ] && [ \"\$(cat notes.txt)\" = built ]"
+check "  ...its ignored output stays there" "[ ! -e out ] && [ -x $CP/out/app ]"
+check "  ...and pc2 is the project's build home" "[ \"\$(bh)\" = 'pc2 False' ]"
+out=$("$S" run -c './out/app' 2>&1); rc=$?
+check "./out/app follows the build to pc2" "[ $rc = 0 ] && echo \"\$out\" | grep -q \"app ran, home=$T/home_1\""
+HK="$T/hkhome"; mkdir -p "$HK"
+hk() { printf '{"tool_name":"Bash","tool_input":{"command":"./out/app"},"cwd":"%s"}' "$P" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$HK" "$S" hook; }
+o1=$(hk); mv "$T/home/data/build-homes.json" "$T/bh.json"; o2=$(hk); mv "$T/bh.json" "$T/home/data/build-homes.json"
+check "the hook sends ./out/app out only while its build home is a worker" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
+echo 'worker build' > "$CP/dist/keep.txt"; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+check "a committed output folder is not sent over the newer one of the build home" "[ \"\$(cat $CP/dist/keep.txt)\" = 'worker build' ]"
+rm -f "$CP/node_modules/.started" "$CP/node_modules/.go"
+"$S" run --on pc2 -c 'mkdir -p node_modules && touch node_modules/.started && while [ ! -f node_modules/.go ]; do sleep 0.2; done; echo worker-edit > notes.txt' >"$T/me" 2>&1 & mp=$!
+for i in $(seq 1 50); do [ -f "$CP/node_modules/.started" ] && break; sleep 0.2; done
+echo 'edited here meanwhile' > notes.txt; touch "$CP/node_modules/.go"; wait $mp
+check "a file this Mac changed meanwhile is not overwritten, and a note names it" \
+  "[ \"\$(cat notes.txt)\" = 'edited here meanwhile' ] && grep -q 'kept .*notes.txt' $T/me"
+mkdir -p "$T/fakebin"; printf '#!/bin/sh\nfor a; do f=$a; done\n[ -e "$f" ] && echo "opened $f"\n' > "$T/fakebin/open"; chmod +x "$T/fakebin/open"
+out=$(PATH="$T/fakebin:$PATH" SHELL=/bin/sh "$S" run -c 'open out/App.app' 2>&1); rc=$?
+check "open of an app built on pc2: only the .app comes here, then it opens here" \
+  "[ $rc = 0 ] && echo \"\$out\" | grep -q 'opened out/App.app' && [ -f out/App.app/Contents/MacOS/App ] && [ ! -e out/app ]"
+rm -rf out
+python3 -c 'import json, sys; p = sys.argv[1]; h = json.load(open(p)); h[sys.argv[2]]["arch"] = "other-cpu"; json.dump(h, open(p, "w"))' "$T/home/data/build-homes.json" "$(pwd -P)"
+out=$(PATH="$T/fakebin:$PATH" SHELL=/bin/sh "$S" run -c 'open out/App.app' 2>&1); rc=$?
+check "  ...from a worker with another CPU: nothing is fetched, it is built here first" \
+  "[ $rc = 0 ] && echo \"\$out\" | grep -q 'pc2 is other-cpu' && echo \"\$out\" | grep -q 'opened out/App.app' && [ \$(grep -c 'fetched out/App.app' $T/home/data/swarmd.log) = 1 ] && [ \"\$(bh)\" = 'master False' ]"
+rm -rf out; "$S" run --on pc2 -c 'npm run build:app' >/dev/null 2>&1
+pp=$(cat "$T/sshd_1.pid"); pkill -P "$pp"; kill "$pp"
+for i in $(seq 1 40); do "$S" status --json | python3 -c 'import json, sys; sys.exit(not [n for n in json.load(sys.stdin)["nodes"] if n["name"] == "pc2" and not n["connected"]])' && break; sleep 0.5; done
+out=$("$S" run -c './out/app' 2>&1); rc=$?
+/usr/sbin/sshd -f "$T/sshd_1.conf" -E "$T/sshd_1.log"
+check "the build home offline: the build runs again first, then the line" \
+  "[ $rc = 0 ] && echo \"\$out\" | grep -q 'pc2 is offline); building again on' && echo \"\$out\" | grep -q 'app ran'"
+git rm -q -r --cached dist; rm -rf dist out src/gen src/app.js notes.txt; echo '{}' > "$T/home/data/build-homes.json"
+printf 'node_modules\n' > .gitignore
+
 echo "== hook"
 FH="$T/fakehome"; mkdir -p "$FH/.claude"
 echo '{"permissions":{"allow":["Bash(npm test:*)","Bash(npm run test:*)"]}}' > "$FH/.claude/settings.json"
@@ -228,12 +283,14 @@ check "hook rewrites a build, no allow without a rule (nor from a folder above)"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"cwd\":\"$P\"}")
 check "hook leaves other commands alone" "[ -z \"\$out\" ]"
 o1=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cd src && npm test\"},\"cwd\":\"$P\"}")
-o2=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- -u\"},\"cwd\":\"$P\"}")
+o2=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test | tee log\"},\"cwd\":\"$P\"}")
 o3=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test > /tmp/t.txt\"},\"cwd\":\"$P\"}")
 o4=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test $P/src\"},\"cwd\":\"$P\"}")
 o5=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm run dev &\"},\"cwd\":\"$P\"}")
-check "hook leaves alone a cd, a snapshot update, a redirect into a file, a path of this Mac, a background job" \
+check "hook leaves alone a cd, tee, a redirect into a file, a path of this Mac, a background job" \
   "[ -z \"\$o1\$o2\$o3\$o4\$o5\" ]"
+out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- -u\"},\"cwd\":\"$P\"}")
+check "hook sends out a snapshot update in a git project (what it writes comes back)" "echo \"\$out\" | grep -q 'run -c'"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"/\"}")
 check "hook leaves projects that are not on alone" "[ -z \"\$out\" ]"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"docker compose logs\"},\"cwd\":\"$P\"}")
@@ -499,18 +556,27 @@ cat > "$T/sh.py" <<'PY'
 import swarm_common as C
 R = "/p"
 cases = {"npm test": 0, "npm test -- -u": 1, "npx jest -u": 1, "cargo clippy --fix": 1, "cargo clippy": 0,
-         "make fmt": 1, "make": 1, "make test": 0, "make -j 4 check": 0, "npm run build": 1, "go build": 1,
-         "go build ./...": 0, "tsc --noEmit": 0, "npx tsc": 1, "npm test 2>&1": 0, "npm test > /dev/null 2>&1": 0,
+         "make fmt": 0, "make": 0, "make test": 0, "make -j 4 check": 0, "npm run build": 0, "go build": 0,
+         "go build ./...": 0, "tsc --noEmit": 0, "npx tsc": 0, "npm test 2>&1": 0, "npm test > /dev/null 2>&1": 0,
          "npm test | tee log": 1, "cd sub && npm test": 0, "pytest /Users/me/proj/tests": 1, "pytest ~/x": 1,
          "pytest ../other/t": 1, "pytest ./t/../t": 0, "npm run dev &": 1, "UPDATE_SNAPSHOTS=1 npm test": 1,
-         "python3 -u -m pytest": 0, "npm test -- --grep 'a>b'": 0, "go test ./... -update": 1, "pytest --fixtures": 0}
+         "python3 -u -m pytest": 0, "npm test -- --grep 'a>b'": 0, "go test ./... -update": 1, "pytest --fixtures": 0,
+         "xcodebuild -scheme A -sdk iphonesimulator build": 0, "xcodebuild -scheme A -sdk iphoneos build": 1,
+         "xcodebuild archive -scheme A": 1, "xcodebuild -exportArchive -archivePath a": 1,
+         "xcodebuild -scheme A -destination 'generic/platform=iOS'": 1,
+         "xcodebuild -scheme A -destination 'platform=iOS Simulator,name=X'": 0, "xcodebuild CODE_SIGN_IDENTITY=x": 1,
+         "xcodebuild -allowProvisioningUpdates -scheme A": 1, "npm run build && open dist/index.html": 1}
 bad = [c for c, want in cases.items() if bool(C.stays_here(c, {}, R, R)) != bool(want)]
 bad += [] if C.stays_here("cd sub && npm test", {}, R, R, hook=True) else ["hook cd"]
-bad += [] if not C.stays_here("make", {"results": {"paths": ["out"]}}, R, R) else ["results"]
+bad += [] if C.is_build("npm run build") and not C.is_build("tsc --noEmit") and not C.is_build("xcodebuild -list") else ["builds"]
+x = C.xcode_derived("xcodebuild -scheme A -sdk macosx build", R + "/sub", R)
+bad += [] if x == ("xcodebuild -derivedDataPath ../.hivemux/swarm/DerivedData -scheme A -sdk macosx build", C.DERIVED) else [x]
+bad += [] if C.xcode_derived("xcodebuild -derivedDataPath d build", R, R)[1] is None and \
+    C.xcode_derived("xcodebuild -sdk iphoneos build", R, R)[1] is None else ["derived kept"]
 print(bad or "ok")
 PY
 out=$(py "$(cat $T/sh.py)")
-check "what stays here: writes, builds without [results], paths of this Mac, background, cd through the hook" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+check "what stays here: writes outside git, signing, open, paths of this Mac, background, cd through the hook; builds go out, Xcode's outputs in the copy" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 check "versions: python, swift and go to the minor, others to the major; keg-only formulas named" \
   "py 'import swarm_common as C; sys.exit(not (C.version_key(\"swift\", \"6.2.1\") != C.version_key(\"swift\", \"6.4\") and C.version_key(\"node\", \"22.1\") == C.version_key(\"node\", \"22.9\") and C.spec_env([\"brew:node@22\", \"mise:python@3.12.1\", None]) == {\"HIVEMUX_SWARM_KEGS\": \"node@22\", \"MISE_PYTHON_VERSION\": \"3.12.1\"}))'"
 check "  ...and the agent puts those kegs before Homebrew's bin" \

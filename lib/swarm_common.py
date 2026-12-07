@@ -5,7 +5,7 @@ hivemux-swarm (명령) 과 hivemux-swarmd (배정 담당) 가 함께 쓴다: 경
 
 Python 3.9, standard library only (macOS ships 3.9 with the command line tools).
 """
-import hashlib, json, os, re, shlex, socket, subprocess, time
+import fcntl, hashlib, json, os, re, shlex, socket, subprocess, time
 
 from swarm_i18n import _
 
@@ -38,7 +38,14 @@ KNOWN = os.path.join(DATA, "known_hosts")
 # 프로젝트마다 Docker 명령이 가는 곳: 컨테이너가 있는 엔진 (배정 담당이 쓰고 훅이 읽는다)
 DOCKER_HOMES = os.path.join(DATA, "docker-homes.json")
 DOCKER_HOME_S = 86400
+# where each project's last build ran, so commands that use its outputs follow it there (the scheduler and the hook
+# write, the hook and run read) / 프로젝트마다 마지막 빌드가 돈 곳. 산출물을 쓰는 명령이 그리로 간다
+BUILD_HOMES = os.path.join(DATA, "build-homes.json")
 PROJECT_FILE = ".hivemux-swarm.toml"
+# swarm's own folder in a project: Xcode's outputs on a worker, an app brought back. Never sent; on the master it
+# ignores itself (a .gitignore of *) / 프로젝트 안 swarm 의 폴더: 일꾼에서 Xcode 산출물, 가져온 앱. 보내지 않는다
+SWARM_DIR = ".hivemux/swarm"
+DERIVED = SWARM_DIR + "/DerivedData"
 
 
 def ensure_dirs():
@@ -320,6 +327,10 @@ def project_id(root):
 
 # ------------------------------------------------------------------ commands / 명령
 DEFAULT_COMMANDS = os.path.join(SHARE, "commands.toml")
+
+
+def commands_conf():
+    return read_toml(DEFAULT_COMMANDS).get("commands", {})
 
 
 def command_patterns(project_settings=None):
@@ -1151,6 +1162,187 @@ def docker_home(root):
     return None
 
 
+# ------------------------------------------------------------------ build homes / 빌드가 사는 곳
+# A build's outputs stay where it ran (target/, dist/, .build/ ... are never sent either way). The computer of a
+# project's last build is its build home: commands that use the outputs go there; a build on the master makes the
+# master the home again. / 빌드 산출물은 빌드가 돈 곳에 남는다. 프로젝트의 마지막 빌드가 돈 컴퓨터가 빌드 집이다:
+# 산출물을 쓰는 명령은 그리로 가고, 마스터에서 빌드하면 다시 마스터가 집이다.
+def build_home(root):
+    """{"node", "t", "cmd", "cwd", "derived", "arch", "gone"} of the project's last build, or None.
+    프로젝트의 마지막 빌드 정보, 없으면 None."""
+    ent = (read_json(BUILD_HOMES, {}) or {}).get(root) if root else None
+    return ent if isinstance(ent, dict) and ent.get("node") else None
+
+
+def set_build_home(root, node=None, **fields):
+    """Write the project's build home: a new one with node, or fields changed in the one there (gone=True ...).
+    Under a lock: the scheduler and the hook both write. / 빌드 집을 쓴다. 배정 담당과 훅이 함께 쓰므로 잠그고."""
+    os.makedirs(LOCKS, exist_ok=True)
+    with open(os.path.join(LOCKS, "build-homes.lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        homes = read_json(BUILD_HOMES, {}) or {}
+        if node:
+            homes[root] = dict(fields, node=node, t=time.time())
+        elif root in homes:
+            homes[root].update(fields)
+        else:
+            return
+        write_json(BUILD_HOMES, homes)
+
+
+def mark_builds_gone(node, root=None):
+    """The copies on node (or its copy of root) are gone, and the outputs of builds there with them.
+    node 의 사본 (또는 root 의 사본) 이 사라졌다. 거기서 한 빌드의 산출물도 함께."""
+    for r, ent in list((read_json(BUILD_HOMES, {}) or {}).items()):
+        if isinstance(ent, dict) and ent.get("node") == node and not ent.get("gone") and root in (None, r):
+            set_build_home(r, gone=True)
+
+
+def is_build(cmd, project_settings=None):
+    """True when a command of the line is a build that leaves outputs (commands.toml's outputs).
+    줄의 명령에 산출물을 남기는 빌드 (commands.toml 의 outputs) 가 있으면 True."""
+    outputs = commands_conf().get("outputs", [])
+    for part in _simple_parts(cmd):
+        w = _words(part)
+        if w and any(matches(p, part) for p in outputs) and not _no_output(w, project_settings or {}):
+            return True
+    return False
+
+
+# ignored folders that hold no build outputs: dependencies, caches, editors / 산출물이 아닌 무시된 폴더
+NOT_OUTPUTS = {"node_modules", ".venv", "venv", "deps", "vendor", ".bundle", ".git", ".hivemux", ".claude", ".cache",
+               "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".turbo", ".gradle", "coverage", ".idea",
+               ".vscode", "log", "logs", "tmp", ".tmp", ".env"}
+
+
+def output_dirs():
+    return list(commands_conf().get("output_dirs", []))
+
+
+def _ignored_dirs(root, names):
+    """Of these top folders of root, the ones git ignores. / root 의 맨 위 폴더 가운데 git 이 무시하는 것"""
+    try:
+        r = subprocess.run(["git", "-C", root, "check-ignore", "--stdin", "-z"], capture_output=True, timeout=5,
+                           input="\0".join(n + "/" for n in names).encode("utf-8", "surrogateescape"))
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return {x.rstrip("/") for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x}
+
+
+def _project_paths(cmd, cwd, root):
+    """(word, path relative to root) for the words of the line that are paths inside the project.
+    줄의 단어 가운데 프로젝트 안 경로인 것 (단어, root 기준 상대 경로)."""
+    out = []
+    for part in _simple_parts(cmd):
+        for x in _words(part):
+            if x.startswith("-") or "://" in x or "/" not in x or x.startswith("~"):
+                continue
+            full = os.path.normpath(os.path.join(os.path.realpath(cwd), x))
+            if full.startswith(root.rstrip("/") + "/"):
+                out.append((x, full[len(root.rstrip("/")) + 1:]))
+    return out
+
+
+def uses_outputs(cmd, project_settings, root, cwd):
+    """True when the line uses a build's outputs: commands.toml's uses ([commands] uses adds), or a path inside one
+    of the project's ignored output folders (out/app, dist/index.js). 줄이 빌드 산출물을 쓰면 True: commands.toml 의
+    uses, 또는 프로젝트의 무시된 산출물 폴더 안 경로."""
+    ps = (project_settings or {}).get("commands", {}) or {}
+    pats = commands_conf().get("uses", []) + list(ps.get("uses", []))
+    if any(matches(p, part) for part in _simple_parts(cmd) for p in pats):
+        return True
+    results = {x.strip("/").split("/")[0] for x in ((project_settings or {}).get("results", {}) or {}).get("paths", [])}
+    tops = {rel.split("/")[0] for _w, rel in _project_paths(cmd, cwd, root)} - NOT_OUTPUTS - results
+    return bool(tops) and bool(_ignored_dirs(root, sorted(tops)))
+
+
+def opens_output(cmd, cwd, root, home):
+    """For a line that is one `open` of build outputs (an .app, a path in an output folder or in Xcode's outputs):
+    what to bring back, as paths relative to root: the .app bundle, or the file. Else None.
+    빌드 산출물 하나를 여는 `open` 줄이면 가져올 것 (root 기준): .app 묶음이나 그 파일. 아니면 None."""
+    parts = _simple_parts(cmd)
+    w = _words(parts[0]) if len(parts) == 1 else []
+    if not w or w[0] != "open" or not root:
+        return None
+    args, i = [], 1
+    while i < len(w):
+        x = w[i]
+        if x == "--args":
+            break
+        if x in ("-a", "-b", "--env", "--stdin", "--stdout", "--stderr", "-u"):
+            i += 2
+            continue
+        if not x.startswith("-"):
+            args.append(x)
+        i += 1
+    if not args:
+        return None
+    outs, derived = set(output_dirs()), home.get("derived") or DERIVED
+    arts = []
+    for x in args:
+        full = os.path.normpath(os.path.join(os.path.realpath(cwd), x))
+        if not full.startswith(root.rstrip("/") + "/"):
+            return None
+        rel = full[len(root.rstrip("/")) + 1:]
+        m = re.match(r"^(.*?\.app)(/|$)", rel)
+        top = rel.split("/")[0]
+        if m:
+            rel = m.group(1)
+        elif not (top in outs or rel.startswith(derived + "/") or _ignored_dirs(root, [top]) - NOT_OUTPUTS):
+            return None
+        arts.append(rel)
+    return arts
+
+
+def xcode_derived(cmd, cwd, root):
+    """(line, folder) with -derivedDataPath pointing into the project (swarm's folder) for an xcodebuild that names
+    none and does not sign, so its outputs stay in the copy where open can find them; else (line, None).
+    -derivedDataPath 가 없고 서명하지 않는 xcodebuild 에 프로젝트 안 (swarm 의 폴더) 을 가리키게 한 줄. 아니면 그대로."""
+    if not root or "-derivedDataPath" in cmd:
+        return cmd, None
+    found = False
+    for part in _simple_parts(cmd):
+        w = _words(part)
+        if w and w[0] == "xcodebuild":
+            try:
+                raw = shlex.split(part)
+            except ValueError:
+                return cmd, None
+            if signs(raw) or _no_output(w, {}):
+                return cmd, None
+            found = True
+    if not found:
+        return cmd, None
+    rel = os.path.relpath(os.path.join(root, DERIVED), os.path.realpath(cwd))
+    return re.sub(r"(?<![\w/.-])xcodebuild(?=\s|$)", "xcodebuild -derivedDataPath " + shlex.quote(rel), cmd), DERIVED
+
+
+def rebuild_line(cmd, cwd, home, root):
+    """The project's last build, then cmd: for a computer that does not have its outputs. None when no build is
+    known. 프로젝트의 마지막 빌드 다음에 cmd: 산출물이 없는 컴퓨터를 위해. 아는 빌드가 없으면 None."""
+    b = (home or {}).get("cmd")
+    if not b:
+        return None
+    bcwd = home.get("cwd") or root
+    if home.get("derived"):
+        b = xcode_derived(b, bcwd, root)[0]
+    rel = os.path.relpath(bcwd, os.path.realpath(cwd))
+    return "(%s) && %s" % (b if rel == "." else "cd %s && %s" % (shlex.quote(rel), b), cmd)
+
+
+def tracked_outputs(root):
+    """The output folders at the top of root that git tracks files in (a committed dist/).
+    root 맨 위의 산출물 폴더 가운데 git 이 파일을 추적하는 것 (커밋한 dist/)."""
+    outs = set(output_dirs())
+    return {f.split("/")[0] for f in _git_files(root, "--cached") or [] if "/" in f and f.split("/")[0] in outs}
+
+
+def walk_skip():
+    """Folder names a worker does not look in for new files after a job (unless git tracks files there): what each
+    computer makes for itself, and build outputs. / 작업 뒤 일꾼이 새 파일을 찾지 않는 폴더 이름."""
+    return sorted(set(NEVER_SEND) | set(output_dirs()) | {".build", ".swiftpm", ".hivemux", "Pods", ".dart_tool"})
+
+
 def kind_of(cmd, project_settings=None):
     """short (test, build: placed per run) | long (dev server: placed once, ports relayed) | docker
     short (테스트·빌드: 실행마다 배정) | long (개발 서버: 한 번 배정, 포트 중계) | docker"""
@@ -1182,8 +1374,10 @@ SAME_PATHS = ("/dev/", "/usr/", "/bin/", "/sbin/", "/System/")
 
 
 def _no_output(w, project_settings):
-    """True when a build (by commands.toml's outputs) leaves nothing this Mac would use.
-    빌드가 (commands.toml 의 outputs) 이 Mac 이 쓸 것을 남기지 않으면 True."""
+    """True when a build (by commands.toml's outputs) leaves nothing anyone would use.
+    빌드가 (commands.toml 의 outputs) 쓸 것을 남기지 않으면 True."""
+    if w[0] == "xcodebuild":
+        return any(x in ("-list", "-showBuildSettings", "-version", "-showsdks", "-showdestinations") for x in w)
     if w[0] == "make":
         targets, i = [], 1
         while i < len(w):
@@ -1213,14 +1407,39 @@ def runs_in_background(cmd):
     return bool(re.search(r"(?<![&>|])&(?![&>])", bare)) or "nohup" in first
 
 
+# Xcode builds that sign for a device or make an archive: the keys and profiles are in this Mac's keychain
+# 기기용으로 서명하거나 아카이브를 만드는 Xcode 빌드: 키와 프로필은 이 Mac 의 키체인에 있다
+SIGN_WORDS = {"archive", "-exportArchive", "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration"}
+SIGN_SETTINGS = ("CODE_SIGN_IDENTITY=", "DEVELOPMENT_TEAM=", "PROVISIONING_PROFILE", "CODE_SIGN_STYLE=")
+
+
+def signs(raw):
+    """True when an xcodebuild / swift line signs for a device or archives. / 기기용 서명이나 아카이브면 True"""
+    for i, x in enumerate(raw):
+        nxt = raw[i + 1] if i + 1 < len(raw) else ""
+        if x in SIGN_WORDS or x.startswith(SIGN_SETTINGS):
+            return True
+        if x == "-sdk" and re.match(r"^(iphoneos|appletvos|watchos|xros)", nxt):
+            return True
+        if x == "-destination" and re.search(r"platform=(iOS|tvOS|watchOS|visionOS)(?! Simulator)", nxt):
+            return True
+    return False
+
+
+def git_project(root):
+    """The project is (in) a git work tree: what a job on a worker changes can come back by the file list.
+    프로젝트가 git 작업 트리 (안) 이다: 일꾼의 작업이 바꾼 것을 파일 목록으로 가져올 수 있다."""
+    return bool(root) and git_root(root) is not None
+
+
 def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", hook=False):
     """Why a line has to run on this Mac, or None: on a worker it would not do the same. It runs in the background;
-    it writes files that would stay on the worker (an update or fix flag, a redirect into a file, a build whose
-    output [results] does not bring back); or it names paths of this Mac or outside the project. Through the hook a
-    line that changes folder stays too: Claude Code follows the folder of what it runs.
-    줄이 이 Mac 에서 돌아야 하는 이유, 아니면 None: 일꾼에서는 같게 돌지 않는다. 뒤에서 돌거나, 일꾼에 남을 파일을
-    쓰거나 (고치기·갱신 옵션, 파일로 보내는 출력, [results] 가 가져오지 않는 빌드 산출물), 이 Mac 이나 프로젝트 밖의
-    경로를 가리키는 줄. 훅을 거치면 폴더를 바꾸는 줄도 남는다: Claude Code 는 돌린 명령의 폴더를 따라간다."""
+    it writes files that would not come back (a redirect into a file, tee, an update or fix flag outside a git
+    project); it signs for a device; it opens a window; or it names paths of this Mac or outside the project. Through
+    the hook a line that changes folder stays too: Claude Code follows the folder of what it runs.
+    줄이 이 Mac 에서 돌아야 하는 이유, 아니면 None: 일꾼에서는 같게 돌지 않는다. 뒤에서 돌거나, 돌아오지 않을 파일을
+    쓰거나 (파일로 보내는 출력, tee, git 프로젝트가 아닐 때 고치기·갱신 옵션), 기기용으로 서명하거나, 창을 열거나,
+    이 Mac 이나 프로젝트 밖의 경로를 가리키는 줄. 훅을 거치면 폴더를 바꾸는 줄도 남는다."""
     s = cmd.strip()
     bare = _unquoted(s)
     parts = _simple_parts(bare)
@@ -1236,9 +1455,9 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
             return _("it writes files that would stay on the worker")
     if re.search(r"\$\{?(HOME|TMPDIR)\b", s):
         return _("it names a path on this Mac")
-    ps = project_settings or {}
-    outputs = read_toml(DEFAULT_COMMANDS).get("commands", {}).get("outputs", [])
-    brought = bool((ps.get("results", {}) or {}).get("paths"))
+    # in a git project the files a job changes come back (bring_back): fix and update flags may go out
+    # git 프로젝트에서는 작업이 바꾼 파일이 돌아온다: 고치기·갱신 옵션도 나가도 된다
+    comes_back = None
     for part in _simple_parts(s):
         try:
             raw = shlex.split(part)
@@ -1247,13 +1466,19 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
         w = _words(part)
         if not w:
             continue
-        if w[0] == "tee" or any(WRITE_ENV.match(x) for x in raw[:len(raw) - len(w)]) or any(
+        if w[0] == "tee":
+            return _("it writes files that would stay on the worker")
+        if w[0] == "open":
+            return _("it opens a window on this Mac's screen")
+        if w[0] in ("xcodebuild", "swift", "xcrun") and signs(raw):
+            return _("it signs for a device or makes an archive (keys and profiles are on this Mac)")
+        if any(WRITE_ENV.match(x) for x in raw[:len(raw) - len(w)]) or any(
                 (x.split("=")[0] in WRITE_FLAGS and not (x == "-u" and w[0].startswith("python"))) or
                 x.startswith(("--update", "--inline-snapshot=")) for x in w[1:]):
-            return _("it writes files that would stay on the worker")
-        if not brought and any(matches(p, part) for p in outputs) and not _no_output(w, ps) and \
-                not any(matches(p, part) for p in (ps.get("commands", {}) or {}).get("add", [])):
-            return _("its output is used here (list it in [results] paths to send it out)")
+            if comes_back is None:
+                comes_back = git_project(root)
+            if not comes_back:
+                return _("it writes files that would stay on the worker")
         for x in raw:
             for c in (x, x.partition("=")[2]):
                 if c.startswith("~") or (c.startswith("/") and not c.startswith(SAME_PATHS)):
