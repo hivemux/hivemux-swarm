@@ -1104,7 +1104,7 @@ def measure_sessions(w):
     """How many sessions one connection takes before sshd refuses (MaxSessions). / 연결 하나가 받는 세션 수"""
     d = tempfile.mkdtemp(prefix="swarm-cm-", dir="/tmp")
     path = os.path.join(d, "m")
-    master = subprocess.Popen(C.ssh_base(w) + ["-M", "-N", "-S", path, "-o", "ControlPersist=no", w["host"]],
+    master = subprocess.Popen(C.ssh_base(w, first=["-o", "ControlPersist=no"]) + ["-M", "-N", "-S", path, w["host"]],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _i in range(100):
@@ -1451,6 +1451,15 @@ def stable_path(p=None):
     return p
 
 
+def stable_python(p=None):
+    """The Python for the login item: sys.executable as it is (Apple's python3 and Homebrew's bin/python3 follow
+    updates), with a Homebrew version taken out only when it names one itself.
+    로그인 항목의 Python: sys.executable 그대로 (Apple 의 python3 과 Homebrew 의 bin/python3 은 업데이트를 따라간다).
+    그 경로 자체에 Homebrew 버전이 있을 때만 뺀다."""
+    p = p or sys.executable
+    return stable_path(p) if "/Cellar/" in p else p
+
+
 def self_command():
     on_path = shutil.which("hivemux-swarm")
     if on_path and os.path.realpath(on_path) == os.path.realpath(__file__):
@@ -1616,7 +1625,7 @@ def cmd_daemon(argv):
   <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
   <key>StandardErrorPath</key><string>%s</string>
 </dict></plist>
-""" % (stable_path(sys.executable), stable_path(DAEMON), C.LOG + ".err"))
+""" % (stable_python(), stable_path(DAEMON), C.LOG + ".err"))
         cmd_daemon(["stop"])   # this also takes the old job out of launchd / launchd 의 옛 항목도 뺀다
         for _i in range(5):   # bootout may take a moment / bootout 은 잠깐 걸릴 수 있다
             r = subprocess.run(["launchctl", "bootstrap", "gui/%d" % os.getuid(), PLIST], capture_output=True,

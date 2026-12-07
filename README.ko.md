@@ -23,15 +23,22 @@ Claude Code가 돌리는 테스트, 빌드, 개발 서버, Docker를 여러 Mac 
 - **파일:**
   - 실행 전에 일꾼의 사본을 맞춥니다. git이 추적하는 파일(서브모듈과 안에 든 저장소의 것 포함)과 `.env*`를 rsync로
     보내며, 보통 0.1초 안에 끝납니다.
-  - 잠금 파일이 바뀌면 일꾼에서 의존성을 다시 설치합니다. 루트와 그 아래 두 단계까지의 폴더에서 찾습니다(npm, pnpm,
-    yarn, bun, uv, poetry, Bundler, mix).
+  - 잠금 파일이 바뀌면 일꾼에서 의존성을 다시 설치합니다. 루트와 그 아래 두 단계까지의 폴더 가운데 사본에 가는 것에서
+    찾습니다(npm, pnpm, yarn, bun, uv, poetry). Bundler와 mix의 것, 그리고 `examples/`, `docs/` 같은 폴더의 것은 그것이
+    필요한 작업이 올 때만 설치합니다. 설치가 실패하면 그것이 필요한 작업(그 폴더, 그 위, 그 아래의 작업)만 그 일꾼에서
+    빠집니다.
   - `node_modules`, `target`, `.venv` 같은 것은 복사하지 않고 컴퓨터마다 따로 둡니다.
 - **여기서와 같은 작업:** 일꾼의 작업은 Claude 셸의 환경(`settings.json`의 `env`, `DATABASE_URL` 등. 이 Mac 자신의
-  `PATH`, `HOME` 같은 것은 빼고), 프로젝트의 `.venv`, 마스터와 같은 도구 버전(Python, Swift, Go는 작은 버전까지)으로
-  돕니다. 거기서 같게 돌지 않을 명령은 마스터에 남습니다. 출력을 파일로 쓰는 명령(`> 파일`, `tee`), 마스터나 프로젝트
-  밖의 경로를 가리키는 명령, 창을 여는 명령(`open`), 기기용으로 서명하거나 아카이브를 만드는 명령(`xcodebuild -sdk
-  iphoneos`, `archive`, `-exportArchive`, `CODE_SIGN_IDENTITY=`, `-allowProvisioningUpdates`), `&`로 뒤에서 도는
-  명령이 그렇습니다(`run --on 이름`은 이런 줄을 거절합니다. 거기서 띄운 것이 줄과 함께 끝나기 때문입니다). git
+  `PATH`, `HOME`, `JAVA_HOME`, `CC`, `LDFLAGS`, `RUSTC_WRAPPER` 같은 툴체인 설정, 프로젝트 밖의 이 Mac 경로를 가리키는
+  값은 빼고), 프로젝트의 `.venv`, 마스터와 같은 도구 버전(Python, Swift, Go는 작은 버전까지. 자신의 Python을 가져오는
+  uv나 Poetry 프로젝트에서 Python은 큰 버전만)으로 돕니다. 거기서 같게 돌지 않을 명령은 마스터에 남습니다. 출력을
+  파일로 쓰는 명령(`> 파일`, `tee`), 마스터나 프로젝트 밖의 경로를 가리키는 명령, 창을 여는 명령(`open`), 기기용으로
+  서명하거나 아카이브를 만드는 명령(`xcodebuild -sdk iphoneos`, `archive`, `-exportArchive`, `CODE_SIGN_IDENTITY=`,
+  `-allowProvisioningUpdates`), 시뮬레이터용이나
+  `CODE_SIGNING_ALLOWED=NO`가 아닌 다른 `xcodebuild`(프로젝트에 둔 서명은 명령줄에 보이지 않습니다), `xcodebuild`
+  조회(`-list`, `-show...`, `-version`, `-download...`), `cargo fix`와 `cargo clippy --fix`(사본에 없는 git 기록이
+  필요합니다. `--allow-no-vcs`면 나갑니다), `jest -o`/`--changedSince`, `&`로 뒤에서 도는 명령이 그렇습니다(`run --on
+  이름`은 이런 줄을 거절합니다. 거기서 띄운 것이 줄과 함께 끝나기 때문입니다). git
   프로젝트가 아니면 `-u` 스냅숏 갱신과 `--fix`도 남습니다. 훅을 거칠 때는 `cd`가 든 줄도 남습니다. Claude Code는 돌린
   명령의 폴더를 따라가기 때문입니다.
 - **돌아오는 것:** git 프로젝트에서는 일꾼의 작업이 소스에서 바꾼 것이 작업 뒤에 돌아옵니다. 맞춘 파일 가운데 바꾸거나

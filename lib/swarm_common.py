@@ -217,8 +217,18 @@ def load_config():
                 out[k][kk] = vv
         else:
             out[k] = c.get(k, v)
+    # one named before IP addresses were named whole (192 for 192.168.1.5) keeps that name and its state, when no
+    # other worker would have had it / IP 주소를 통째로 이름 짓기 전에 이름이 붙은 것 (192.168.1.5 는 192) 은 그 이름과
+    # 상태를 지닌다. 다른 일꾼이 같은 이름을 가졌을 리 없을 때
+    oldname = lambda h: re.sub(r"[^A-Za-z0-9_-]", "-", h.split("@")[-1].split(".")[0]) or "worker"  # noqa: E731
+    olds = [oldname(w["host"]) for w in out["worker"]] + [w["name"] for w in out["worker"] if w.get("name")]
     for w in out["worker"]:
-        w.setdefault("name", worker_name(w["host"]))
+        if not w.get("name"):
+            w["name"] = worker_name(w["host"])
+            old = oldname(w["host"])
+            if old != w["name"] and olds.count(old) == 1 and os.path.exists(os.path.join(WORKERS, old + ".json")) \
+                    and not os.path.exists(os.path.join(WORKERS, w["name"] + ".json")):
+                w["name"] = old
         if w["name"] == MASTER_NAME:
             w["name"] = "worker-" + MASTER_NAME   # one from before the name was kept / 이름을 막기 전의 것
     return out
@@ -448,19 +458,43 @@ HOST_ENV_PREFIX = ("SSH_", "XPC_", "__", "TERM_", "MISE_", "PYENV_", "NVM_", "CO
                    "HIVEMUX_", "Apple_")
 
 
+# where this Mac keeps its toolchains (a JDK, Xcode, compilers and their flags, certificates, wrappers): a worker
+# keeps its own elsewhere / 이 Mac 이 툴체인을 두는 곳 (JDK, Xcode, 컴파일러와 그 옵션, 인증서, 감싸는 도구): 일꾼은 제
+# 것을 다른 곳에 둔다
+TOOLCHAIN_ENV = {"JAVA_HOME", "JDK_HOME", "GRAALVM_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME",
+                 "ANDROID_NDK_ROOT", "NDK_HOME", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "CC", "CXX", "CPP", "LD",
+                 "AR", "NM", "RANLIB", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "OBJCFLAGS", "LIBRARY_PATH",
+                 "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR",
+                 "LD_LIBRARY_PATH", "CMAKE_PREFIX_PATH", "OPENSSL_DIR", "OPENSSL_ROOT_DIR", "SSL_CERT_FILE",
+                 "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "RUSTC",
+                 "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC", "CARGO_HOME", "RUSTUP_HOME",
+                 "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "GOROOT", "GOPATH", "GOBIN", "GOTOOLCHAIN", "PYTHONHOME",
+                 "PYTHONPATH", "GEM_HOME", "GEM_PATH", "BUNDLE_PATH", "RUBY_ROOT", "NODE_PATH", "VOLTA_HOME",
+                 "BUN_INSTALL", "PNPM_HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH",
+                 "COMPOSE_FILE", "CCACHE_DIR", "SCCACHE_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                 "XDG_STATE_HOME", "EDITOR", "VISUAL", "GIT_EDITOR", "PAGER", "BROWSER", "SSH_AUTH_SOCK"}
+TOOLCHAIN_PREFIX = ("DYLD_", "RBENV_", "JENV_", "SDKMAN_", "ASDF_", "CCACHE_", "SCCACHE_")
+
+
 def forward_env(base, root=None, remote_root=None):
     """The caller's environment for a job on a worker (settings.json env, DATABASE_URL, NODE_OPTIONS, ...): without
-    what belongs to this Mac's session or names its home; the project's path becomes the copy's.
-    일꾼 작업에 실을 호출한 쪽의 환경 (settings.json env, DATABASE_URL, NODE_OPTIONS ...): 이 Mac 의 세션에 속하거나
-    홈을 가리키는 것은 빼고, 프로젝트 경로는 사본 경로로."""
+    what belongs to this Mac's session or its toolchains, or names a path of this Mac (its home or any folder outside
+    the project); paths in the project become the copy's.
+    일꾼 작업에 실을 호출한 쪽의 환경 (settings.json env, DATABASE_URL, NODE_OPTIONS ...): 이 Mac 의 세션이나 툴체인에
+    속하거나, 이 Mac 의 경로 (홈이나 프로젝트 밖의 폴더) 를 가리키는 것은 뺀다. 프로젝트 안의 경로는 사본 경로로."""
     home = os.path.expanduser("~").rstrip("/")
+    inside = re.compile(re.escape(root.rstrip("/")) + r"(?=/|$|[:;,\s\"'=])") if root else None
     out = {}
     for k, v in base.items():
-        if k in HOST_ENV or k.startswith(HOST_ENV_PREFIX):
+        if k in HOST_ENV or k.startswith(HOST_ENV_PREFIX) or k in TOOLCHAIN_ENV or k.startswith(TOOLCHAIN_PREFIX):
             continue
-        if home and home + "/" in (v.replace(root, "") if root else v) + "/":
+        rest = inside.sub("\0", v) if inside else v
+        if home and home + "/" in rest + "/":
             continue
-        out[k] = v.replace(root, remote_root) if root and remote_root else v
+        # another absolute path (/opt/homebrew/..., /Applications/...): this Mac's / 다른 절대 경로: 이 Mac 의 것
+        if re.search(r"(^|[:=;,\s])/(?!/)[A-Za-z]", rest):
+            continue
+        out[k] = inside.sub(lambda _m: remote_root, v) if inside and remote_root else v
     return out
 
 
@@ -776,8 +810,8 @@ def rsync_remote(host, path):
         return "%s:%s" % (host, path)
     if path.startswith("~/"):
         # the worker's shell must still expand ~ / 일꾼 셸이 ~ 는 풀어야 한다
-        return "%s:~/%s" % (host, shlex.quote(path[2:]))
-    return "%s:%s" % (host, shlex.quote(path))
+        return "%s:~/%s" % (host, shq(path[2:]))
+    return "%s:%s" % (host, shq(path))
 
 
 def ssh_on(w, ctl):
@@ -799,17 +833,24 @@ def rsh(w, ctl):
     return " ".join(shlex.quote(x) for x in ssh_on(w, ctl))
 
 
+def shq(s):
+    """A word quoted for any login shell: '...', with a ! outside the quotes after a backslash (tcsh substitutes
+    history even inside single quotes). / 어느 로그인 셸에나 맞게 따옴표로 싼 낱말: '...', ! 는 따옴표 밖에서 백슬래시 뒤에
+    (tcsh 는 작은따옴표 안에서도 history 를 바꾼다)."""
+    return shlex.quote(s).replace("!", "'\\!'")
+
+
 def sh_c(script):
     """A script for ssh to run on a worker, whatever that user's login shell is (tcsh and fish do not read sh).
     일꾼 사용자의 로그인 셸이 무엇이든 (tcsh, fish 는 sh 문법이 아니다) ssh 가 돌릴 스크립트."""
-    return "sh -c " + shlex.quote(script)
+    return "sh -c " + shq(script)
 
 
 def agent_line(agent, args, env=None):
     """The command line that runs the agent on a worker: env, not VAR=..., so any login shell takes it; one line of
     plain words and '...' quotes. / 일꾼에서 에이전트를 돌리는 명령줄. VAR=... 가 아니라 env 로: 어느 셸이든 받는다."""
-    return " ".join(["env"] + [shlex.quote("%s=%s" % kv) for kv in (env or {}).items()] +
-                    ["python3", agent] + [shlex.quote(str(a)) for a in args])
+    return " ".join(["env"] + [shq("%s=%s" % kv) for kv in (env or {}).items()] +
+                    ["python3", agent] + [shq(str(a)) for a in args])
 
 
 # Copies live under a folder whose name ends in .noindex: Spotlight skips it, so a first copy (and its

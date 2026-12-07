@@ -38,12 +38,26 @@ def mac_name():
 
 def key_line(pub):
     """Shell that lets our key in on its own line: a file whose last line has no newline gets one first, and a key
-    already there on a line of its own is not added again.
-    우리 키를 한 줄로 넣는 셸: 마지막 줄에 줄바꿈이 없으면 먼저 넣고, 이미 한 줄로 있으면 다시 넣지 않는다."""
+    already there (on a line not commented out, maybe after options the user added, such as from="...") is not
+    added again. / 우리 키를 한 줄로 넣는 셸: 마지막 줄에 줄바꿈이 없으면 먼저 넣고, 이미 있으면 (주석이 아닌 줄에,
+    사용자가 붙인 from="..." 같은 옵션 뒤에라도) 다시 넣지 않는다."""
     f = "~/.ssh/authorized_keys"
-    return ("mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -qxF '%s' %s 2>/dev/null || "
+    body = " ".join(pub.split()[:2])
+    return ("mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -v '^[[:space:]]*#' %s 2>/dev/null | grep -qF '%s' || "
             "{ [ -s %s ] && [ -n \"$(tail -c 1 %s)\" ] && echo >> %s; echo '%s' >> %s; }; } && chmod 600 %s"
-            % (pub, f, f, f, f, pub, f, f))
+            % (f, body, f, f, f, pub, f, f))
+
+
+def has_key(text, pub):
+    """True when authorized_keys text lets pub in already: its type and body on a line not commented out, maybe
+    after options. / authorized_keys 에 pub 이 이미 있으면 True: 주석이 아닌 줄에 종류와 본문이 (옵션 뒤에라도)."""
+    kind, body = pub.split()[:2]
+    for ln in text.splitlines():
+        if ln.strip().startswith("#"):
+            continue
+        if re.search(r"(^|\s)%s %s(\s|$)" % (re.escape(kind), re.escape(body)), ln):
+            return True
+    return False
 
 
 def as_me(text, me):
@@ -150,7 +164,12 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
                     # the session id went over the network in clear; the secret behind the nonce did not, until now
                     # 세션 id 는 평문으로 오갔다. nonce 뒤의 비밀은 지금 처음 보낸다
                     f = self.form()
-                    if hashlib.sha256(f.pop("key", "").encode()).hexdigest() != s.get("nw"):
+                    if "key" in f:
+                        if hashlib.sha256(f.pop("key").encode()).hexdigest() != s.get("nw"):
+                            return self.reply(403)
+                    elif self.client_address[0] != s.get("peer"):
+                        # an older `join` sends no key: then only the computer that matched the digits finishes
+                        # 옛 `join` 은 key 를 보내지 않는다: 그러면 숫자를 맞춘 컴퓨터만 끝낼 수 있다
                         return self.reply(403)
                     s["state"] = "done"
                     got.update(f, peer=self.client_address[0])
@@ -305,7 +324,7 @@ def _let_in(pub):
     os.chmod(d, 0o700)
     path = os.path.join(d, "authorized_keys")
     have = open(path).read() if os.path.exists(path) else ""
-    if not any(ln.split()[:2] == pub.split()[:2] for ln in have.splitlines()):
+    if not has_key(have, pub):
         with open(path, "a") as f:
             f.write(("" if not have or have.endswith("\n") else "\n") + pub + "\n")
     os.chmod(path, 0o600)

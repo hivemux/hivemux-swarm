@@ -252,6 +252,7 @@ class Worker(Node):
         self.docker_sock = None
         self.docker_t = 0            # when the engine last did not answer / 엔진이 마지막으로 답하지 않은 때
         self.docker_owned = set()    # container ids swarm jobs made / swarm 작업이 만든 컨테이너
+        self.compose_projects = {}   # compose project name -> when a container of it swarm made was last seen
         self.docker_windows = []     # [start, end or None] of Docker jobs / Docker 작업이 돈 구간
         self.relays = {}             # port -> Relay
         self.task = None
@@ -269,12 +270,18 @@ class Worker(Node):
         self.wake = asyncio.Event()          # a beacon came: try again now / 알림이 왔다: 지금 다시 시도
         self.scan_t = 0
         self.beacon = ""
+        # kept across restarts, so the ports of containers swarm made come back / 다시 떠도 swarm 이 만든 컨테이너의 포트가 돌아오게
+        self.docker_owned = set(st.get("docker_owned") or [])
+        self.compose_projects = {k: v for k, v in (st.get("compose_projects") or {}).items()
+                                 if time.time() - v < C.DOCKER_HOME_S}
 
     def save(self):
         C.write_json(self.state_file, {"host": self.w["host"], "tools": self.tools, "used_roots": self.used_roots,
                                        "moved": self.moved, "layout": self.layout,
                                        "deps": self.deps, "home": self.home, "sessions_per_conn": self.limit,
-                                       "token": self.token, "addrs": self.addrs})
+                                       "token": self.token, "addrs": self.addrs,
+                                       "docker_owned": sorted(self.docker_owned),
+                                       "compose_projects": self.compose_projects})
 
     # ---------------------------------------------------------- connections / 연결
     def ctl(self, n):
@@ -292,7 +299,8 @@ class Worker(Node):
                 os.unlink(path)
             except FileNotFoundError:
                 pass
-            argv = C.ssh_base(self.w) + ["-M", "-N", "-S", path, "-o", "ControlPersist=no", self.w["host"]]
+            # first: the worker's ssh_opts must not make this master go to the background / 일꾼의 ssh_opts 가 뒤로 보내지 않게
+            argv = C.ssh_base(self.w, first=["-o", "ControlPersist=no"]) + ["-M", "-N", "-S", path, self.w["host"]]
             proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
                                                         stdout=asyncio.subprocess.DEVNULL,
                                                         stderr=asyncio.subprocess.PIPE)
@@ -497,7 +505,7 @@ class Worker(Node):
 
     def docker_roots(self):
         """Projects whose Docker commands go to this worker's engine. / Docker 명령이 이 일꾼의 엔진으로 가는 프로젝트"""
-        return [r for r, e in self.d.docker_homes.items() if e[0] == self.name]
+        return [r for r, e in self.d.docker_homes.items() if e[0] == self.name and time.time() - e[1] < C.DOCKER_HOME_S]
 
     def stop_loops(self):
         """End the loops of the last connection, so a quick reconnect does not run two of each.
@@ -731,12 +739,17 @@ class Worker(Node):
             except asyncio.CancelledError:
                 self.requeue(spec)
                 raise
-            except Exception as e:
+            except ConnectionError as e:
                 # the connection went under it: the spec waits in the queue for the next one
                 # 연결이 끊겼다: 다음 연결을 위해 줄에서 기다린다
                 log(self.name, "install", spec, "put back:", e)
                 self.requeue(spec)
                 await asyncio.sleep(5)
+            except Exception as e:
+                # anything else would come back the same: it fails, and is tried again after 10 minutes
+                # 다른 것은 다시 해도 같다: 실패로 두고 10분 뒤 다시
+                log(self.name, "install", spec, "failed:", e)
+                self.install_failed(spec, e)
             self.d.kick()
 
     def requeue(self, spec):
@@ -755,6 +768,8 @@ class Worker(Node):
         return rc, (err.strip().splitlines() or ["exit %d" % rc])[-1][:200]
 
     async def install(self, spec):
+        if not self.conns or not self.conns[0].alive():
+            raise ConnectionError("not connected")
         if spec.startswith("mise:") and not self.tools.get("_mise"):
             # mise first, the way the master has it: with brew / mise 부터. 마스터처럼 brew 로
             self.installing[spec] = "installing"
@@ -777,16 +792,18 @@ class Worker(Node):
         self.installing[spec] = "installing"
         log(self.name, "install", spec)
         rc, last = await self.call_install(spec)
-        if rc == 0:
-            self.installing[spec] = "done"
-        else:
-            self.install_failed(spec, last)
+        # "installing" until the tools are read again: a job that waits for it must find the tool when it is "done"
+        # 도구를 다시 읽을 때까지 "installing": 기다리던 작업은 "done" 일 때 도구를 찾아야 한다
         await self.refresh_tools()
         # installed is not enough: the tool has to be found now (a keg-only formula is not on PATH)
         # 설치로 끝이 아니다: 이제 도구가 보여야 한다 (keg-only 포뮬러는 PATH 에 없다)
         lost = [t for t, sp in self.d.specs.items() if sp == spec and not self.tools.get(t)]
-        if rc == 0 and lost:
+        if rc != 0:
+            self.install_failed(spec, last)
+        elif lost:
             self.install_failed(spec, _("installed, but %s is still not found", lost[0]))
+        else:
+            self.installing[spec] = "done"
         self.ready_t["install:" + spec] = time.time()
         log(self.name, "install", spec, self.installing[spec])
 
@@ -885,7 +902,7 @@ class Worker(Node):
         path = self.rpath(root)
         if self.ready.get(root) != "ready" or not self.conns or not self.conns[0].alive() or path.startswith("~"):
             return   # home not known yet: cannot name the folder exactly / 홈을 아직 모르면 정확히 못 짚는다
-        rc, _x, _x = await run(self.ssh() + ["test -d " + shlex.quote(path)], timeout=15)
+        rc, _x, _x = await run(self.ssh() + ["test -d " + C.shq(path)], timeout=15)
         if rc == 1 and self.ready.get(root) == "ready":
             log(self.name, "copy of", root, "is gone; making it again")
             C.mark_builds_gone(self.name, root)
@@ -1342,7 +1359,12 @@ class Daemon:
         if req.get("on") == C.MASTER_NAME and self.master not in nodes:
             nodes = [self.master] + nodes   # a line that has to run here / 여기서 돌아야 하는 줄
         # a project's Docker commands go to the engine that has its containers / 프로젝트의 Docker 명령은 컨테이너가 있는 엔진으로
-        home = self.docker_home(root) if req["kind"] == "docker" and not req.get("on") else None
+        # (not for a line that mounts this Mac's folders, which only the master can take, nor for a home it was
+        # just sent away from) / (이 Mac 의 폴더를 붙이는 줄은 마스터만 받으니 아니다. 방금 떠나온 집도 아니다)
+        home = self.docker_home(root) if req["kind"] == "docker" and not req.get("on") and not req.get("binds") \
+            else None
+        if home in req.get("exclude", []):
+            home = None
         # a command that uses build outputs goes to the computer that has them now (a build may have ended since the
         # client looked), waiting for it up to queue_wait_s; gone, offline or busy that long, it fails: build again
         # 빌드 산출물을 쓰는 명령은 지금 그것이 있는 컴퓨터로 간다 (클라이언트가 본 뒤 빌드가 끝났을 수 있다). queue_wait_s
@@ -1531,8 +1553,10 @@ class Daemon:
                 node, why = self.master, {"note": _("could not choose a computer: running on the master")}
             waited = time.time() - p.t
             on = p.req.get("on")
-            if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and not on:
-                if C.MASTER_NAME not in p.req.get("exclude", []) or not self.workers:
+            if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and (not on or on == C.MASTER_NAME):
+                # a line that has to run here runs here after the wait, whatever the master's room
+                # 여기서 돌아야 하는 줄은 기다린 뒤 마스터의 여유와 상관없이 여기서 돈다
+                if C.MASTER_NAME not in p.req.get("exclude", []) or not self.workers or on == C.MASTER_NAME:
                     node = self.master
                     why["note"] = _("waited %.0fs: running on the master anyway", waited)
             if node is None and on and waited >= self.cfg["limits"]["queue_wait_s"]:
@@ -1750,9 +1774,11 @@ class Daemon:
         log("place", jid, "->", node.name, "cores %.1f" % cores, "waited %.1fs" % job["waited"], msg["cmd"][:60])
         reply = {"op": "placed", "id": jid, "node": node.name, "master": node.master, "cores": round(cores, 1),
                  "env": C.parallel_env(msg["cmd"], cores), "why": why, "est": est}
-        if msg["kind"] == "docker" and root:
-            self.set_docker_home(root, node.name)
         if node.master:
+            if msg["kind"] == "docker" and root and not msg.get("binds"):
+                # a line that mounts this Mac's folders runs here whatever the home is: it does not move it
+                # 이 Mac 의 폴더를 붙이는 줄은 집이 어디든 여기서 돈다: 집을 옮기지 않는다
+                self.set_docker_home(root, node.name)
             if msg["kind"] == "docker":
                 reply["docker"] = "local"
             await send(w, reply)
@@ -1771,6 +1797,9 @@ class Daemon:
                     raise RuntimeError(_("no Docker engine on %s", node.name))
                 reply["docker"] = "unix://" + sock
                 reply["engine"] = node.docker_ok
+                if root:
+                    # only now: a worker that could not take it is not the home / 이제야: 받지 못한 일꾼은 집이 아니다
+                    self.set_docker_home(root, node.name)
                 job["window"] = [time.time(), None]
                 node.docker_windows = [w_ for w_ in node.docker_windows if not w_[1] or time.time() - w_[1] < 3600]
                 node.docker_windows.append(job["window"])
@@ -1878,6 +1907,41 @@ class Daemon:
                 job["ports"].add(port)
         return out
 
+    def claim(self, n, cs):
+        """Of the running containers cs of n's engine, take as swarm's those its Docker jobs made, and keep that.
+        n 의 엔진에서 도는 컨테이너 cs 가운데 swarm 의 Docker 작업이 만든 것을 swarm 의 것으로 삼고 남겨 둔다."""
+        # only containers swarm's Docker jobs made: created while one ran (by the worker's clock, set to ours),
+        # or a compose project of a project whose Docker commands come here (its containers keep their first
+        # creation time when compose starts them again); the worker's own stay put
+        # swarm 의 Docker 작업이 만든 컨테이너만: 작업이 도는 동안 만든 것 (일꾼 시계를 이쪽에 맞춰), 또는 Docker 명령이
+        # 여기로 오는 프로젝트의 compose 프로젝트 (compose 가 다시 띄워도 처음 만든 때를 지닌다). 일꾼 자신의 것은 그대로
+        now = time.time()
+        roots = n.docker_roots()
+        was = set(n.docker_owned)
+        for c in cs:
+            proj = c["labels"].get("com.docker.compose.project") or ""
+            if c["id"] not in n.docker_owned:
+                made = c["created"] + n.skew
+                wd = c["labels"].get("com.docker.compose.project.working_dir") or ""
+                wd = os.path.realpath(wd) if wd.startswith("/") else ""   # a path of the master / 마스터의 경로
+                # a compose project counts only when swarm made a container of it (compose starts them again
+                # with their first creation time); one of the worker's own at the same path does not
+                # compose 프로젝트는 swarm 이 그 컨테이너를 만든 적이 있을 때만 (compose 는 처음 만든 때를 지닌
+                # 채 다시 띄운다). 같은 경로의 일꾼 자신의 것은 아니다
+                if any(t0 - 2 <= made <= (t1 or now) + 2 for t0, t1 in n.docker_windows) or \
+                        (proj in n.compose_projects and any(wd == r or wd.startswith(r.rstrip("/") + "/")
+                                                            for r in roots)):
+                    n.docker_owned.add(c["id"])
+            if c["id"] in n.docker_owned and proj:
+                n.compose_projects[proj] = now
+        live = {c["id"] for c in cs}
+        n.docker_owned &= live
+        if n.docker_owned != was:
+            try:
+                n.save()
+            except OSError as e:
+                log(n.name, "state:", e)
+
     async def docker_ports(self, n):
         """While a worker's engine has containers with published ports, open them on the master.
         일꾼 엔진에 포트를 연 컨테이너가 있는 동안 그 포트를 마스터에 연다."""
@@ -1891,24 +1955,7 @@ class Daemon:
                 if cs is None:
                     await asyncio.sleep(3)
                     continue
-                # only containers swarm's Docker jobs made: created while one ran (by the worker's clock, set to ours),
-                # or a compose project of a project whose Docker commands come here (its containers keep their first
-                # creation time when compose starts them again); the worker's own stay put
-                # swarm 의 Docker 작업이 만든 컨테이너만: 작업이 도는 동안 만든 것 (일꾼 시계를 이쪽에 맞춰), 또는 Docker 명령이
-                # 여기로 오는 프로젝트의 compose 프로젝트 (compose 가 다시 띄워도 처음 만든 때를 지닌다). 일꾼 자신의 것은 그대로
-                now = time.time()
-                roots = n.docker_roots()
-                for c in cs:
-                    if c["id"] in n.docker_owned:
-                        continue
-                    made = c["created"] + n.skew
-                    wd = c["labels"].get("com.docker.compose.project.working_dir") or ""
-                    wd = os.path.realpath(wd) if wd.startswith("/") else ""   # a path of the master / 마스터의 경로
-                    if any(t0 - 2 <= made <= (t1 or now) + 2 for t0, t1 in n.docker_windows) or \
-                            any(wd == r or wd.startswith(r.rstrip("/") + "/") for r in roots):
-                        n.docker_owned.add(c["id"])
-                live = {c["id"] for c in cs}
-                n.docker_owned &= live
+                self.claim(n, cs)
                 ports = {p for c in cs if c["id"] in n.docker_owned for p in c["ports"]}
                 idle = idle + 3 if not ports and not any(t1 is None for _x, t1 in n.docker_windows) else 0
                 for port in ports:

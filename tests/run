@@ -36,8 +36,11 @@ mkdir -p "$T/home/config" && printf '[master]\nbeacon_port = 47399\n' > "$T/home
 # an upload cut short earlier left half an agent on pc2 / 앞서 끊긴 전송이 pc2 에 에이전트 반쪽을 남겼다
 AR=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(C.agent_remote({}), len(C.agent_body()))' "$HERE/../lib")
 mkdir -p "$(dirname "$T/home_1/${AR% *}")" && head -c 1000 "$HERE/../agent/hivemux-swarm-agent" > "$T/home_1/${AR% *}"
+# pc3 keeps its ssh connections open by itself (ControlPersist): swarm's own connections must not go to the background
+# pc3 은 ssh 연결을 스스로 열어 둔다 (ControlPersist): swarm 자신의 연결은 뒤로 가면 안 된다
 for i in 2 3; do
-  "$S" add 127.0.0.1 --name pc$i --port 230$((i-1)) --identity "$T/client_key" --root "$T/pc$i" "${SSH_OPTS[@]}" >/dev/null
+  "$S" add 127.0.0.1 --name pc$i --port 230$((i-1)) --identity "$T/client_key" --root "$T/pc$i" "${SSH_OPTS[@]}" \
+    $([ $i = 3 ] && echo --ssh-opt ControlPersist=60) >/dev/null
 done
 LX=""
 if docker info >/dev/null 2>&1; then
@@ -504,6 +507,31 @@ PY
 )
 sleep 1; kill $mp 2>/dev/null; wait $mp 2>/dev/null
 check "join: a finish without the worker's secret is refused, and only the first counts" "[ \"$codes\" = '403 200 no' ] && grep -q 'me@127.0.0.1 answered' $J/m3"
+# an older `join` sends no secret: it finishes from the computer that matched the digits
+# 옛 `join` 은 비밀을 보내지 않는다: 숫자를 맞춘 컴퓨터에서 끝낸다
+( sleep 4; echo y ) | PYTHONUNBUFFERED=1 HIVEMUX_SWARM_HOME="$J/home" "$S" add >"$J/m4" 2>&1 & mp=$!
+sleep 1
+code=$(python3 - "$HIVEMUX_SWARM_PAIR_PORT" <<'PY'
+import json, secrets, sys, time, urllib.error, urllib.parse, urllib.request
+base = "http://127.0.0.1:%s" % sys.argv[1]
+def call(path, data=None):
+    body = urllib.parse.urlencode(data).encode() if data is not None else None
+    try:
+        with urllib.request.urlopen(base + path, data=body, timeout=5) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+sid = call("/join/hello")[1]["sid"]
+call("/join/%s/nonce" % sid, {"nonce": secrets.token_hex(16), "name": "old"})
+for i in range(20):
+    if call("/join/%s/wait" % sid)[1].get("state") == "ok":
+        break
+    time.sleep(0.5)
+print(call("/join/%s/done" % sid, {"a": "old@127.0.0.1"})[0])
+PY
+)
+sleep 1; kill $mp 2>/dev/null; wait $mp 2>/dev/null
+check "  ...and an older join, which sends no secret, finishes from where it matched the digits" "[ \"$code\" = 200 ] && grep -q 'old@127.0.0.1 answered' $J/m4"
 unset HIVEMUX_SWARM_PAIR_PORT HIVEMUX_SWARM_TEST_JOIN_DIR
 KH="$T/keyhome"; mkdir -p "$KH/.ssh"; printf 'ssh-ed25519 AAAAme me@laptop' > "$KH/.ssh/authorized_keys"
 KL=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_pair as P; print(P.key_line("ssh-ed25519 AAAAswarm hivemux-swarm@m"))' "$HERE/../lib")
@@ -729,6 +757,87 @@ print(bad or "ok")
 PY
 out=$(py "$(cat $T/bo.py)" "$S" "$UO" "$(mktemp -d "$T/bo.XXXX")")
 check "builds: what follows the build home, what open brings, what counts as a build, what comes back" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+cat > "$T/cu.py" <<'PY'
+import json, os, plistlib, subprocess, types
+import swarm_common as C, swarm_pair as P
+hs = load("hs", sys.argv[1]); a = load("agent", sys.argv[3]); R = os.path.realpath(sys.argv[2]); tmp = sys.argv[4]; bad = []
+def expect(name, ok):
+    if not ok:
+        bad.append(name)
+expect("cargo fix and clippy --fix stay here even in git (no .git in a copy), unless --allow-no-vcs",
+       C.stays_here("cargo clippy --fix --allow-dirty", {}, R, R) and C.stays_here("cargo fix", {}, R, R) and
+       not C.stays_here("cargo clippy --fix --allow-no-vcs", {}, R, R) and not C.stays_here("npx jest -u", {}, R, R))
+# dependencies: an ignored folder's lock file is not installed; examples and Bundler only for jobs that need them
+# 의존성: 무시하는 폴더의 잠금 파일은 설치하지 않는다. 예제와 Bundler 는 그것이 필요한 작업에만
+D = os.path.join(tmp, "dp")
+for f in ("package-lock.json", "Gemfile.lock", "sandbox/package-lock.json", "examples/basic/package-lock.json",
+          "client/package-lock.json", "server/uv.lock"):
+    os.makedirs(os.path.dirname(os.path.join(D, f)), exist_ok=True); open(os.path.join(D, f), "w").write("{}")
+open(os.path.join(D, ".gitignore"), "w").write("sandbox/\n")
+subprocess.run(["git", "init", "-q", D])
+deps = C.deps_of(D); locks = sorted(x[0] for x in deps)
+expect("a lock file in a folder git ignores is not installed", "sandbox/package-lock.json" not in locks and len(locks) == 5)
+need = lambda cwd, tools: sorted(x[0] for x in C.deps_needed(deps, D, os.path.join(D, cwd), tools))  # noqa: E731
+expect("a job at the root needs its folder's and the folders' below, not examples' nor Bundler's for npm",
+       need("", ["node"]) == ["client/package-lock.json", "package-lock.json", "server/uv.lock"])
+expect("  ...Bundler's for a bundle job", "Gemfile.lock" in need("", ["bundle"]))
+expect("  ...a job in a folder needs that folder's and the root's, not a sibling's",
+       need("server/app", ["python3"]) == ["package-lock.json", "server/uv.lock"])
+expect("  ...and one in an example needs the example's", "examples/basic/package-lock.json" in need("examples/basic", ["node"]))
+expect("only upfront installs before the first job", sorted(x[0] for x in deps if C.deps_upfront(x[0], x[2])) ==
+       ["client/package-lock.json", "package-lock.json", "server/uv.lock"])
+expect("python3's minor version does not matter in a uv or Poetry project", C.own_python(deps) and
+       C.version_key("python3", "3.9.6", True) == C.version_key("python3", "3.13.1", True) and
+       C.version_key("python3", "3.9.6") != C.version_key("python3", "3.13.1"))
+r = subprocess.run([sys.executable, sys.argv[3], "deps", "--dir", os.path.join(tmp, "none"), "--hash", "h", "--", "true"],
+                   capture_output=True, text=True)
+expect("the agent says a missing folder plainly", r.returncode == 1 and "Traceback" not in r.stderr and "no folder" in r.stderr)
+# the job's environment: no toolchain paths of this Mac, the project's paths only at a path's edge
+# 작업의 환경: 이 Mac 의 툴체인 경로는 빼고, 프로젝트 경로는 경로의 경계에서만
+home = os.path.expanduser("~")
+fe = C.forward_env({"JAVA_HOME": "/Library/Java/x", "LDFLAGS": "-L/opt/homebrew/lib", "RUSTC_WRAPPER": "sccache",
+                    "DOCKER_CONTEXT": "orbstack", "TOOL": "/opt/homebrew/bin/x", "DATABASE_URL": "postgres://localhost/db",
+                    "NODE_OPTIONS": "--max-old-space-size=4096", "OTHER": home + "/proj-other/x", "MINE": home + "/proj/x",
+                    "API": "http://localhost:3000/api"}, home + "/proj", "/w/proj")
+expect("toolchain paths and other paths of this Mac stay here; the project's become the copy's", fe == {
+    "DATABASE_URL": "postgres://localhost/db", "NODE_OPTIONS": "--max-old-space-size=4096", "MINE": "/w/proj/x",
+    "API": "http://localhost:3000/api"})
+expect("the login item keeps a Python path that follows updates",
+       hs.stable_python("/usr/bin/python3") == "/usr/bin/python3" and
+       hs.stable_python("/opt/homebrew/bin/python3") == "/opt/homebrew/bin/python3")
+pub = "ssh-ed25519 AAAAC3NzaSwarm hivemux-swarm@m"
+ak = 'from="192.168.1.10",no-agent-forwarding ssh-ed25519 AAAAC3NzaSwarm hivemux-swarm@m\n'
+kh = os.path.join(tmp, "kh"); os.makedirs(kh + "/.ssh"); open(kh + "/.ssh/authorized_keys", "w").write(ak)
+subprocess.run(["sh", "-c", P.key_line(pub)], env=dict(os.environ, HOME=kh))
+expect("pairing again keeps a restriction the user put on the key", open(kh + "/.ssh/authorized_keys").read() == ak and
+       P.has_key(ak, pub) and not P.has_key("# " + ak, pub) and not P.has_key("ssh-ed25519 AAAAC3NzaSwarmX x", pub))
+# a tcsh login shell and a path with '!' / tcsh 로그인 셸과 '!' 가 든 경로
+bang = os.path.join(tmp, "a!b"); os.makedirs(bang)
+out = subprocess.run(["/bin/tcsh", "-c", C.sh_c("cd %s && echo in-$(basename \"$PWD\")" % C.shq(bang))],
+                     capture_output=True, text=True).stdout.strip()
+ag = subprocess.run(["/bin/tcsh", "-c", C.agent_line(sys.argv[3], ["prep", "--dir", bang + "/c"])], capture_output=True,
+                    text=True).stdout
+expect("a path with ! reaches sh and the agent through tcsh", out == "in-a!b" and '"prep"' in ag)
+r = subprocess.run(C.ssh_base({"host": "h", "ssh_opts": ["ControlPersist=60"]}, first=["-o", "ControlPersist=no"]) +
+                   ["-G", "h"], capture_output=True, text=True).stdout
+expect("swarm's ControlPersist=no wins over the worker's ssh_opts", "controlpersist no" in r)
+p = types.SimpleNamespace(fg=lambda c, t, bold=False: t, color=False)
+dash = __import__("swarm_dash")
+L = dash.panel(p, {"name": "w", "host": "h", "problem": "connecting", "problem_text": "PROBLEM-TEXT"}, ("bad", ""), 60, "me")
+expect("the live view says why a computer is unreachable in the Mac's language", "PROBLEM-TEXT" in "\n".join(L))
+C.ensure_dirs(); open(os.path.join(C.WORKERS, "192.json"), "w").write("{}")
+open(C.CONF, "w").write('[[worker]]\nhost = "me@192.168.1.5"\n\n[[worker]]\nhost = "me@10.0.0.7"\n')
+expect("a worker named before IP addresses were named whole keeps its name (and state)",
+       [w["name"] for w in C.load_config()["worker"]] == ["192", "10-0-0-7"])
+xa = os.path.join(tmp, "X.app/Contents"); os.makedirs(xa + "/Developer"); os.makedirs(os.path.join(tmp, "clt"))
+plistlib.dump({"CFBundleShortVersionString": "16.4"}, open(xa + "/version.plist", "wb"))
+expect("Xcode's version from its bundle; the Command Line Tools alone are no Xcode",
+       a.xcode_version(dict(os.environ, DEVELOPER_DIR=xa + "/Developer")) == "16.4" and
+       a.xcode_version(dict(os.environ, DEVELOPER_DIR=os.path.join(tmp, "clt"))) == "")
+print(bad or "ok")
+PY
+out=$(HIVEMUX_SWARM_HOME="$T/cuh" py "$(cat $T/cu.py)" "$S" "$UO" "$AGT" "$(mktemp -d "$T/cu.XXXX")" 2>&1)
+check "deps per folder, forwarded env, Python versions, the login item, keys, tcsh, ssh options, the live view, names, Xcode" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 cat > "$T/ch.py" <<'PY'
 a = load("agent", sys.argv[1]); r = sys.argv[2]; import os, time
 for p in ("mix.exs", "lib/a.ex", "_build/x/1", "aaa/1", "aaa/2", "aaa/3", "lib/old.ex"):
@@ -901,13 +1010,15 @@ async def main():
     async def engine(r, wr):
         await r.readuntil(b"\r\n\r\n")
         body = json.dumps([{"Id": "c1", "Created": 1000, "Ports": [],
-                            "Labels": {"com.docker.compose.project.working_dir": root + "/sub"}},
+                            "Labels": {"com.docker.compose.project.working_dir": root + "/sub",
+                                       "com.docker.compose.project": "sub"}},
                            {"Id": "c2", "Created": 1000, "Ports": [], "Labels": {}}]).encode()
         wr.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
         await wr.drain(); wr.close()
     sock = tempfile.mktemp(dir="/tmp")
     srv = await asyncio.start_unix_server(engine, sock)
     D.docker_homes = {root: ["w", time.time()]}; w.connected = True; w.docker_sock = sock; w.docker_windows = []
+    w.compose_projects = {"sub": time.time()}
     t = asyncio.ensure_future(D.docker_ports(w)); await asyncio.sleep(1); t.cancel(); srv.close()
     expect("a compose project started long ago is still swarm's (its ports come back)", w.docker_owned == {"c1"})
     C.set_build_home("/q", "master", cmd="make")
@@ -921,6 +1032,115 @@ print(bad or "ok")
 PY
 out=$(HIVEMUX_SWARM_HOME="$T/units" HIVEMUX_SWARM_LANG=ko py "$(cat $T/units.py)" "$HERE/../libexec/hivemux-swarmd" 2>&1)
 check "clocks, cores, English states, Docker engines, installs, compose projects" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+cat > "$T/du.py" <<'PY'
+import asyncio, os, subprocess, tempfile, time, types
+d = load("swarmd", sys.argv[1]); C = d.C
+C.ensure_dirs(); bad = []
+def expect(name, ok):
+    if not ok:
+        bad.append(name)
+def worker(D, name):
+    w = d.Worker(D, {"name": name, "host": name}); D.workers[name] = w
+    w.connected = True; w.tools = {}
+    w.measured({"cores": 8, "mem_total": 16, "mem_free": 16, "disk_free": 500, "cpu_busy": 0})
+    w.conns = [types.SimpleNamespace(alive=lambda: True, sessions=0, path="/x")]
+    return w
+async def main():
+    D = d.Daemon()
+    D.master.measured({"cores": 8, "mem_total": 8, "mem_free": 0.5, "disk_free": 500, "cpu_busy": 0})
+    D.cfg["limits"]["queue_wait_s"] = 0
+    est = {"cpu": 1.0, "mem": 6.0, "disk": 0.1}
+    p = d.Pending({"est": est, "kind": "short", "root": None, "tools": [], "exclude": [], "on": "master",
+                   "project": "x", "id": "j1"}, None)
+    p.t -= 20; D.queue = [p]
+    D._dispatch_pass()
+    expect("a line that has to run here runs here after the wait, though the master looks full",
+           p.fut.done() and p.fut.result()[0] is D.master)
+    D.release({"id": "j1", "ports": ()})
+    a, b = worker(D, "A"), worker(D, "B")
+    D.cfg["master"]["use"] = False
+    R = os.path.realpath(tempfile.mkdtemp()); subprocess.run(["git", "init", "-q", R])
+    D._deps[R] = (time.time() + 60, [])
+    for w in (a, b):
+        w.ready[R] = "ready"; w.docker_ok = "orb"
+    D.docker_homes = {R: ["A", time.time()]}
+    dk = types.SimpleNamespace(req={"est": est, "kind": "docker", "root": R, "exclude": ["A"], "tools": []}, t=time.time())
+    expect("a Docker job its home could not take goes to another worker at once", D.choose(dk)[0] is b)
+    D.cfg["master"]["use"] = True
+    D.master.measured({"cores": 8, "mem_total": 64, "mem_free": 60, "disk_free": 500, "cpu_busy": 0})
+    bd = types.SimpleNamespace(req={"est": {"cpu": 1.0, "mem": 1.0, "disk": 0.1}, "kind": "docker", "root": R,
+                                    "exclude": [], "tools": [], "binds": True}, t=time.time())
+    expect("a Docker line that mounts this Mac's folders runs here, its containers' home elsewhere",
+           D.choose(bd)[0] is D.master)
+    expect("idle with nothing on", D.idle())
+    D.ports[5432] = ("A", "docker", None)
+    expect("  ...a relayed port is work", not D.idle())
+    D.ports = {}
+    # dependencies per folder: one failed in a folder keeps only the jobs that need it
+    # 폴더마다 의존성: 한 폴더의 실패는 그것이 필요한 작업만 막는다
+    deps = [("package-lock.json", "node_modules", "npm ci", "h1"), ("examples/x/package-lock.json",
+            "examples/x/node_modules", "npm ci", "h2"), ("Gemfile.lock", ".bundle", "bundle install", "h3")]
+    a.deps[R] = {"package-lock.json": "h1"}
+    a.deps_bad[R] = {"Gemfile.lock": ["h3", "failed: x", "failed: x", time.time()]}
+    started = []
+    async def fake_one(root, ent):
+        started.append(ent[0])
+    a.install_one = fake_one
+    rq = lambda cwd, tools: {"cwd": os.path.join(R, cwd), "tools": tools}  # noqa: E731
+    expect("a failed Bundler install keeps bundle jobs here, not npm ones",
+           a.deps_block(R, deps, rq("", ["node"])) == ("", False) and a.deps_block(R, deps, rq("", ["bundle"]))[1])
+    why, lasting = a.deps_block(R, deps, rq("examples/x", ["node"]))
+    await asyncio.sleep(0)
+    expect("  ...and an example's install is made when a job there comes", why and not lasting and
+           started == ["examples/x/package-lock.json"])
+    expect("  ...a failure is current for its lock file (no copy again for it)", a.deps_current(R, deps))
+    # an install is "done" only once the tools were read again / 도구를 다시 읽은 뒤에야 "done"
+    w = worker(D, "C"); D.specs = {"node": "brew:node"}; seen = []
+    async def call_install(spec):
+        return 0, "ok"
+    async def refresh():
+        seen.append(w.installing.get("brew:node")); w.tools = {"node": {"path": "/x", "version": "22"}}
+        return True
+    w.call_install, w.refresh_tools = call_install, refresh
+    await w.install("brew:node")
+    expect("an install says done only after the tools are read again", seen == ["installing"] and
+           w.installing["brew:node"] == "done" and w.tool_ok("node") == "")
+    async def broken(spec):
+        raise OSError(28, "No space left on device")
+    w.install = broken; w.installing = {}; w.install_q = asyncio.Queue(); w.queue_install("brew:jq")
+    t = asyncio.ensure_future(w.install_loop()); await asyncio.sleep(0.3); w.connected = False
+    await asyncio.wait_for(t, 15)
+    expect("an install that fails for another reason than the connection is not tried again and again",
+           w.installing["brew:jq"].startswith("failed") and w.install_q.qsize() == 0)
+    # a scheduler that just started waits for a worker that is still connecting / 막 뜬 배정 담당은 잇는 중인 일꾼을 기다린다
+    a.connected = False
+    async def later():
+        await asyncio.sleep(0.6); a.connected = True
+    asyncio.ensure_future(later())
+    expect("rmcopy and fetch wait for a worker still connecting", await D.connected("A", 5) is a and
+           await D.connected("nobody", 5) is None)
+    # compose containers: swarm's own, kept across restarts; the worker's own at the same path are not
+    # compose 컨테이너: swarm 의 것은 다시 떠도 남고, 같은 경로의 일꾼 자신의 것은 아니다
+    cs = [{"id": "mine", "created": time.time(), "ports": [80], "labels": {"com.docker.compose.project": "app",
+           "com.docker.compose.project.working_dir": R}},
+          {"id": "theirs", "created": 1000, "ports": [5432], "labels": {"com.docker.compose.project": "db",
+           "com.docker.compose.project.working_dir": R + "/db"}}]
+    a.docker_windows = [[time.time() - 5, None]]; a.docker_owned = set(); a.compose_projects = {}
+    D.claim(a, cs)
+    a2 = d.Worker(D, {"name": "A", "host": "A"})
+    expect("only containers swarm made are relayed, and that is kept for the next scheduler",
+           a.docker_owned == {"mine"} and a2.docker_owned == {"mine"} and "app" in a2.compose_projects)
+    cs[0]["id"] = "mine2"; cs[0]["created"] = 1000; a2.docker_windows = []
+    D.claim(a2, cs)
+    expect("  ...and compose starting its old container again is still swarm's", a2.docker_owned == {"mine2"})
+    expect("deps are read off the event loop", D.deps_list("/nowhere") is None)
+    await asyncio.sleep(0.5)
+    expect("  ...and are there a moment later", D.deps_list("/nowhere") == [])
+asyncio.run(main())
+print(bad or "ok")
+PY
+out=$(HIVEMUX_SWARM_HOME="$T/duh" py "$(cat $T/du.py)" "$HERE/../libexec/hivemux-swarmd" 2>&1)
+check "lines kept here, Docker homes, idle, deps per folder, installs, a fresh scheduler, compose containers" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 NC="$T/nest"; mkdir -p "$NC/a/p/sub" "$NC/b/x" "$NC/c"; touch "$NC/a/.hivemux-swarm-copy" "$NC/b/x/.hivemux-swarm-copy"
 echo f > "$NC/a/p/sub/f"; echo f > "$NC/b/x/f"; echo mine > "$NC/c/mine"
 pr() { HOME="$NC" python3 "$AGT" prep --dir "$NC/$1" | grep -o '"prep": "[a-z]*"'; }

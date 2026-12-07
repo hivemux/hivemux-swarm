@@ -22,15 +22,22 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
   line with projects taking turns; after 10 s the master takes it anyway, so a job always starts.
 - **Files**: before a run the worker's copy of the project is brought up to date (what git tracks, submodules and
   repositories inside included, plus `.env*`, over rsync, usually under 0.1 s). Dependencies are installed on the
-  worker when a lock file changes, at the root and in folders up to two levels down (npm, pnpm, yarn, bun, uv,
-  poetry, Bundler, mix). `node_modules`, `target`, `.venv` and the like are never copied; each computer has its own.
+  worker when a lock file changes, at the root and in folders up to two levels down that the copy gets (npm, pnpm,
+  yarn, bun, uv, poetry); Bundler's and mix's, and those under `examples/`, `docs/` and the like, only when a job
+  that needs them comes. A failed install keeps only the jobs that need it (in its folder, above it, or below it)
+  off that worker. `node_modules`, `target`, `.venv` and the like are never copied; each computer has its own.
 - **The same job as here**: a job on a worker gets the environment of Claude's shell (`settings.json` `env`,
-  `DATABASE_URL`, ...; not this Mac's own `PATH`, `HOME` and the like), the project's `.venv`, and the master's
-  tool versions (Python, Swift and Go down to the minor version). What would not do the same there stays on the
+  `DATABASE_URL`, ...; not this Mac's own `PATH`, `HOME`, toolchain settings such as `JAVA_HOME`, `CC`, `LDFLAGS`,
+  `RUSTC_WRAPPER`, nor any value naming a path of this Mac outside the project), the project's `.venv`, and the
+  master's tool versions (Python, Swift and Go down to the minor version; Python's major only in a uv or Poetry
+  project, which brings its own). What would not do the same there stays on the
   master: commands that write a file of their output (`> file`, `tee`), that name paths of the master or outside the
   project, that open a window (`open`), that sign for a device or archive (`xcodebuild -sdk iphoneos`, `archive`,
-  `-exportArchive`, `CODE_SIGN_IDENTITY=`, `-allowProvisioningUpdates`), or that run in the background with `&`
-  (`run --on NAME` refuses those: what they start would end with the line there); outside a git project, also
+  `-exportArchive`, `CODE_SIGN_IDENTITY=`, `-allowProvisioningUpdates`), any other `xcodebuild` that is not for a
+  simulator or `CODE_SIGNING_ALLOWED=NO` (signing set in the project does not show on the command line), `xcodebuild`
+  queries (`-list`, `-show...`, `-version`, `-download...`), `cargo fix` and `cargo clippy --fix` (they need git
+  history, which copies lack, unless `--allow-no-vcs`), `jest -o`/`--changedSince`, or that run in the background
+  with `&` (`run --on NAME` refuses those: what they start would end with the line there); outside a git project, also
   `-u` snapshot updates and `--fix`; and, through the hook, a line with `cd`, since Claude Code follows the folder
   of what it ran.
 - **What comes back**: in a git project, what a job on a worker changed in the sources comes back after it: the

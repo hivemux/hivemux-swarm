@@ -124,7 +124,7 @@ def panel(p, n, state, w, me):
     fill = w - T.width(T.ANSI.sub("", head)) - T.width(word) - 2
     L = [head + " " + p.fg("faint", "╌" * max(fill, 1)) + " " + p.fg(col, word, bold=True)]
     if k == "bad":
-        L.append(p.fg("muted", "  " + (n.get("problem") or _("not connected"))))
+        L.append(p.fg("muted", "  " + (n.get("problem_text") or n.get("problem") or _("not connected"))))
         return L
     names = {"cpu": _("CPU"), "mem": _("Memory"), "disk": _("Disk"), "jobs": _("Jobs")}
     lw = max([8] + [T.width(v) + 2 for v in names.values()])  # wider when the language's labels are / 낱말이 길면 넓게
