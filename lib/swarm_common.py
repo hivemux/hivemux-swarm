@@ -1994,6 +1994,20 @@ def _run(argv, timeout=15):
         return ""
 
 
+_VERSION = []
+
+
+def own_version():
+    """This copy's release: from its Homebrew Cellar path, else a source checkout's last tag; "" when unknown.
+    이 사본의 릴리스: Homebrew Cellar 경로에서, 아니면 소스의 마지막 태그. 모르면 ""."""
+    if not _VERSION:
+        real = os.path.realpath(__file__)
+        m = re.search(r"/Cellar/hivemux-swarm/([0-9][^/_]*)", real)
+        v = m.group(1) if m else _run(["git", "-C", os.path.dirname(real), "describe", "--tags", "--abbrev=0"])
+        _VERSION.append(v.lstrip("v"))
+    return _VERSION[0]
+
+
 def master_tools(names):
     """Like the agent's `tools`, for this computer (runs the agent locally). / 이 컴퓨터의 도구 (에이전트를 직접 실행)."""
     out = _run(["/usr/bin/env", "python3", AGENT, "tools"] + list(names), timeout=60)

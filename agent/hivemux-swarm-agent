@@ -1171,7 +1171,8 @@ def cmd_beacon_setup(args):
             old = json.load(f)
     except (OSError, ValueError):
         pass
-    new = dict(old, token=cfg["token"], urls=cfg["urls"], master=cfg.get("master", ""))
+    new = dict(old, token=cfg["token"], urls=cfg["urls"], master=cfg.get("master", ""),
+               master_version=cfg.get("version", ""))
     if new != old:
         new.pop("sent", None)  # tell the (maybe new) master again / (새) 마스터에 다시 알린다
         with open(path + ".tmp", "w") as f:
@@ -1521,6 +1522,26 @@ def project_of_cwd(cwd, copies):
     return os.path.basename(best or cwd)
 
 
+def vkey(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or ""))
+
+
+def brew_behind(beacon):
+    """(here, master) when this Mac's own Homebrew hivemux-swarm is older than the master's, else None. Jobs never
+    use it (the master sends its agent), only `join` does, so the owner is told, never upgraded for.
+    이 Mac 에 Homebrew 로 깐 hivemux-swarm 이 마스터보다 낮으면 (여기, 마스터). 작업은 마스터가 보낸 에이전트로 돌고
+    이건 join 에만 쓰니, 주인에게 알리기만 하고 올리지는 않는다."""
+    want = beacon.get("master_version") or ""
+    have = []
+    for cellar in ("/opt/homebrew/Cellar/hivemux-swarm", "/usr/local/Cellar/hivemux-swarm"):
+        try:
+            have += [v.split("_")[0] for v in os.listdir(os.environ.get("HIVEMUX_SWARM_TEST_CELLAR", cellar))]
+        except OSError:
+            pass
+    have = max(have, key=vkey) if have else ""
+    return (have, want) if have and vkey(want) and vkey(have) < vkey(want) else None
+
+
 def top_screen(width, ui):
     """What swarm is doing on this Mac: a summary line first, then running jobs, setting up, copies and finished jobs.
     swarm 이 이 Mac 에서 하는 일: 요약 한 줄 먼저, 그다음 도는 작업, 준비, 사본, 끝난 작업."""
@@ -1591,6 +1612,10 @@ def top_screen(width, ui):
         L.append(lab("addr") + dim(tcut(addr, max(10, width - lw - 5 - twidth(note)))) + "  ·  " + ui.c("33", note))
     else:
         L.append(lab("addr") + dim(tcut("%s  ·  %s" % (addr, note), width - lw)))
+    behind = brew_behind(beacon)
+    if behind:
+        L.append(ui.c("33", tcut(_("hivemux-swarm %s on this Mac is older than the master's %s: brew upgrade "
+                                   "hivemux-swarm", *behind), width)))
     L.append("")
     # running / 도는 작업
     L.append(ui.section("▸", "blue", _("Running"), dim("(%d)" % len(jobs)) if jobs else dim(_("nothing")), width))

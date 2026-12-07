@@ -556,8 +556,8 @@ PY
 py() { SWARM_SRC="$HERE/.." python3 "$T/py.py" "$@"; }
 echo "== an upgrade: the older scheduler and its agent, busy, then idle"
 OLD="$T/old"; spid() { python3 -c "import json,sys;print(json.load(sys.stdin)['pid'])"; }
-if git -C "$HERE/.." rev-parse -q --verify main >/dev/null; then
-  mkdir -p "$OLD" && git -C "$HERE/.." archive main | tar -x -C "$OLD"
+if git -C "$HERE/.." rev-parse -q --verify v0.1.3 >/dev/null; then
+  mkdir -p "$OLD" && git -C "$HERE/.." archive v0.1.3 | tar -x -C "$OLD"
   # that release's agent probes xcodebuild, which leaves result bundles in the user's temp folder: taken away below
   # 그 릴리스의 에이전트는 xcodebuild 를 불러 사용자 임시 폴더에 결과 묶음을 남긴다: 아래에서 치운다
   RB="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)"; ls -d "$RB"ResultBundle_* 2>/dev/null | sort > "$T/rb0"
@@ -574,7 +574,7 @@ if git -C "$HERE/.." rev-parse -q --verify main >/dev/null; then
   for i in 1 2 3; do ( "$S" status --json | spid > "$T/up.$i" ) & done; wait
   check "  ...idle, it is restarted with this code once, by one of three commands at once" \
     "[ \"\$(cat $T/up.1)\" = \"\$(cat $T/up.2)\" ] && [ \"\$(cat $T/up.2)\" = \"\$(cat $T/up.3)\" ] && [ \"\$(cat $T/up.1)\" != $op ] && ! kill -0 $op 2>/dev/null"
-  git -C "$HERE/.." show main:agent/hivemux-swarm-agent > "$T/old-agent"; mkdir -p "$T/ow"
+  git -C "$HERE/.." show v0.1.3:agent/hivemux-swarm-agent > "$T/old-agent"; mkdir -p "$T/ow"
   cat > "$T/ow.py" <<'PY'
 s = load("hs", sys.argv[1])
 def go(agent, proto):
@@ -617,6 +617,17 @@ ssh_opt = ["LocalCommand=echo [x"]
 [[worker]]
 name = "b"
 EOF
+mkdir -p "$T/cellar/0.1.3" "$T/cellar/0.1.2_1"
+cat > "$T/behind.py" <<'EOF'
+import importlib.machinery, sys
+A = importlib.machinery.SourceFileLoader("agent", sys.argv[1]).load_module()
+ok = (A.brew_behind({"master_version": "0.1.4"}) == ("0.1.3", "0.1.4") and A.brew_behind({"master_version": "0.1.3"}) is None
+      and A.brew_behind({}) is None and A.brew_behind({"master_version": "0.1.10"}) == ("0.1.3", "0.1.10"))
+sys.exit(not ok)
+EOF
+check "a worker's own older Homebrew hivemux-swarm is pointed out, never a newer or the same one" \
+  "HIVEMUX_SWARM_TEST_CELLAR=$T/cellar python3 $T/behind.py $HERE/../agent/hivemux-swarm-agent"
+check "this copy knows its release" "py 'import swarm_common as C; sys.exit(not C.own_version())'"
 check "a [ inside a quoted TOML value keeps the rest of the file" \
   "py 'import swarm_common as C; sys.exit([w[\"name\"] for w in C.parse_toml(open(sys.argv[1]).read())[\"worker\"]] != [\"a\", \"b\"])' $T/toml.txt"
 mkdir -p "$T/cfgq/config" && printf '[master]\nreserve_cores = "2"\n' > "$T/cfgq/config/config.toml"

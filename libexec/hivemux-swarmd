@@ -580,7 +580,8 @@ class Worker(Node):
         if test_dir:
             args += ["--dir", os.path.join(test_dir, self.name), "--no-launchd"]
         rc, data, err = await self.agent(*args, stdin=json.dumps({"token": self.token, "urls": urls,
-                                                                     "master": self.d.my.get("name", "")}).encode(),
+                                                                     "master": self.d.my.get("name", ""),
+                                                                     "version": C.own_version()}).encode(),
                                          timeout=30)
         self.beacon = data.get("beacon") or ("failed: " + err.strip()[-200:])
         if rc != 0 or self.beacon.startswith("failed"):
