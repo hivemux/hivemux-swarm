@@ -4,14 +4,17 @@ hivemux swarm 일꾼 에이전트: 파일 하나. 마스터가 ssh 로 보내며
 
   watch                              a line of measurements every 2 s until stdin closes
                                      표준 입력이 닫힐 때까지 2초마다 측정값 한 줄
-  exec --job ID --cwd DIR [--env JSON|-] [--cmd -] [--beat S] -- CMD
+  exec --job ID --cwd DIR [--env JSON|-] [--cmd -] [--beat S] [--root R --track JSON] -- CMD
                                      run CMD in a new process group; stdin closing (ssh gone), or with --beat no
                                      byte on it for S seconds (the master asleep or gone), ends the group;
                                      "-": the env (then the command) as JSON lines first on stdin;
+                                     --track: before the exit line, "\\x1eswarm changes {...}" lists the synced
+                                     files the job changed and the new files it made in the copy at R
                                      the last stderr line is "\\x1eswarm exit=N secs=S cpu=C rss=R"
                                      CMD 를 새 프로세스 그룹에서 실행. 표준 입력이 닫히면 (ssh 끊김), --beat 이면 S초 동안
                                      한 바이트도 오지 않으면 (마스터가 잠들거나 사라짐) 그룹을 끝낸다. "-": 환경 (그다음 명령)
-                                     을 표준 입력 첫 줄들에 JSON 으로. 표준 에러 마지막 줄이 "\\x1eswarm exit=N ..."
+                                     을 표준 입력 첫 줄들에 JSON 으로. --track: 끝 줄 앞에 작업이 바꾼 맞춘 파일과 R 의 사본에
+                                     새로 만든 파일을 알린다. 표준 에러 마지막 줄이 "\\x1eswarm exit=N ..."
   tools NAME...                      JSON: where each tool is and its version, plus brew and mise
                                      JSON: 도구마다 위치와 버전, brew 와 mise 유무
   install KIND:NAME                  install a tool (brew, mise, npm, uv, pipx, cargo), one at a time per worker
@@ -455,13 +458,78 @@ def clear_results(root, rels):
             pass
 
 
+def copy_manifest(root):
+    """The file list of the copy's last sync (prune keeps it), or None. / 사본을 마지막으로 맞춘 파일 목록"""
+    mf = os.path.join(MANIFESTS, hashlib.sha1(os.path.realpath(root).encode()).hexdigest())
+    try:
+        with open(mf, encoding="utf-8", errors="surrogateescape") as f:
+            return [x for x in f.read().split("\0") if x]
+    except OSError:
+        return None
+
+
+def stat_of(p):
+    """[mtime in seconds, size], as the master compares them (rsync -a keeps both), or None.
+    [수정 시각 (초), 크기]. 마스터가 이것으로 비교한다 (rsync -a 가 둘 다 지킨다)."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    return [int(st.st_mtime), st.st_size]
+
+
+CHANGES_MAX = 20000
+
+
+def changes(root, before, t0, track):
+    """What a job did to the copy: synced files whose [mtime, size] moved (before -> now; now None: deleted), and new
+    files (modified since t0) outside the synced list, the folders in track["skip"] (unless they hold synced files)
+    and the [results] paths. The master keeps what git does not ignore there.
+    작업이 사본에 한 일: [수정 시각, 크기] 가 바뀐 맞춘 파일 (전 -> 후, 후 None: 지움), 그리고 맞춘 목록 밖에서 t0 뒤에
+    바뀐 새 파일 (track["skip"] 폴더와 [results] 경로는 빼고). 마스터가 git 이 무시하지 않는 것만 가져간다."""
+    changed = []
+    for f, pre in before.items():
+        now = stat_of(os.path.join(root, f))
+        if now != pre:
+            changed.append([f, pre, now])
+    dirs = set()
+    for f in before:
+        d = os.path.dirname(f)
+        while d and d not in dirs:
+            dirs.add(d)
+            d = os.path.dirname(d)
+    skip = set(track.get("skip") or [])
+    paths = tuple(str(x) for x in track.get("paths") or [])
+    res = [str(x).strip("/") for x in track.get("results") or [] if str(x).strip("/")]
+    held = lambda r: any(r == x or r.startswith(x + "/") for x in res)  # noqa: E731
+    new, more = [], len(changed) > CHANGES_MAX
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        rel = "" if rel == "." else rel + "/"
+        dirnames[:] = [d for d in dirnames if not held(rel + d) and not (rel + d + "/").startswith(paths) and
+                       (rel + d in dirs or (d not in skip and d != ".git"))]
+        for fn in filenames:
+            r = rel + fn
+            if r in before or fn in (COPY_MARK, ".DS_Store") or held(r):
+                continue
+            now = stat_of(os.path.join(dirpath, fn))
+            if now and now[0] >= t0 - 1:
+                if len(new) >= CHANGES_MAX:
+                    more = True
+                    break
+                new.append([r, now])
+        if more:
+            break
+    return {"changed": changed[:CHANGES_MAX], "new": new, "more": more}
+
+
 def others_in(root, job):
     """Jobs still running in the copy at root, besides job. / root 의 사본에서 아직 도는 다른 작업"""
     return [j for j in live_jobs() if j.get("root") == root and j.get("job") != job]
 
 
 def cmd_exec(args):
-    o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear", "cmd", "beat"})
+    o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear", "cmd", "beat", "track"})
     cmd = " ".join(rest) if len(rest) != 1 else rest[0]
     job = re.sub(r"[^A-Za-z0-9_.-]", "_", o.get("job", "job"))
     # "-": the environment is the first line of stdin, kept off the command line / "-": 표준 입력의 첫 줄
@@ -494,6 +562,12 @@ def cmd_exec(args):
     with Lock("copy-" + hashlib.sha1((root or cwd).encode()).hexdigest()):
         if root and o.get("clear") and not others_in(root, job):
             clear_results(root, json.loads(o["clear"]))
+        # what the synced files are like now, to tell afterwards what the job changed
+        # 맞춘 파일들이 지금 어떤지. 나중에 작업이 바꾼 것을 알려고
+        track = json.loads(o["track"]) if root and o.get("track") else None
+        listed = copy_manifest(root) if track is not None else None
+        before = {f: stat_of(os.path.join(root, f)) for f in listed} if listed is not None else None
+        t_track = time.time()
         p = subprocess.Popen(shell_argv(cmd, front), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                              start_new_session=True)
         with open(jf, "w") as f:
@@ -548,6 +622,14 @@ def cmd_exec(args):
                 f.writelines(keep)
     except OSError:
         pass
+    if not gone and before is not None:
+        try:
+            ch = changes(root, before, t_track, track)
+            if ch["changed"] or ch["new"] or ch["more"]:
+                sys.stdout.flush()
+                sys.stderr.write("%s changes %s\n" % (MARK, json.dumps(ch, separators=(",", ":"))))
+        except (OSError, ValueError):
+            pass
     if not gone:
         try:
             sys.stdout.flush()
