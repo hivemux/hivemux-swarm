@@ -483,10 +483,12 @@ CHANGES_MAX = 20000
 
 def changes(root, before, t0, track):
     """What a job did to the copy: synced files whose [mtime, size] moved (before -> now; now None: deleted), and new
-    files (modified since t0) outside the synced list, the folders in track["skip"] (unless they hold synced files)
-    and the [results] paths. The master keeps what git does not ignore there.
+    files (modified, renamed or unpacked since t0: the inode's change time moves too) outside the synced list, the
+    folders in track["skip"] (unless they hold synced files) and the [results] paths; folders that hold synced files
+    are searched first. The master keeps what git does not ignore there.
     작업이 사본에 한 일: [수정 시각, 크기] 가 바뀐 맞춘 파일 (전 -> 후, 후 None: 지움), 그리고 맞춘 목록 밖에서 t0 뒤에
-    바뀐 새 파일 (track["skip"] 폴더와 [results] 경로는 빼고). 마스터가 git 이 무시하지 않는 것만 가져간다."""
+    바뀌거나 이름이 바뀌거나 풀린 새 파일 (inode 의 변경 시각도 움직인다). track["skip"] 폴더와 [results] 경로는 빼고,
+    맞춘 파일이 있는 폴더를 먼저 찾는다. 마스터가 git 이 무시하지 않는 것만 가져간다."""
     changed = []
     for f, pre in before.items():
         now = stat_of(os.path.join(root, f))
@@ -506,14 +508,20 @@ def changes(root, before, t0, track):
     for dirpath, dirnames, filenames in os.walk(root):
         rel = os.path.relpath(dirpath, root)
         rel = "" if rel == "." else rel + "/"
-        dirnames[:] = [d for d in dirnames if not held(rel + d) and not (rel + d + "/").startswith(paths) and
-                       (rel + d in dirs or (d not in skip and d != ".git"))]
+        # sources first: past the cap, what is left out is the least likely to matter
+        # 소스 먼저: 한도를 넘으면 빠지는 것이 가장 덜 중요한 것이게
+        dirnames[:] = sorted((d for d in dirnames if not held(rel + d) and not (rel + d + "/").startswith(paths) and
+                              (rel + d in dirs or (d not in skip and d != ".git"))), key=lambda d: rel + d not in dirs)
         for fn in filenames:
             r = rel + fn
             if r in before or fn in (COPY_MARK, ".DS_Store") or held(r):
                 continue
-            now = stat_of(os.path.join(dirpath, fn))
-            if now and now[0] >= t0 - 1:
+            try:
+                st = os.lstat(os.path.join(dirpath, fn))
+            except OSError:
+                continue
+            now = [int(st.st_mtime), st.st_size]
+            if max(st.st_mtime, st.st_ctime) >= t0 - 1:
                 if len(new) >= CHANGES_MAX:
                     more = True
                     break
@@ -1014,7 +1022,36 @@ def cmd_rmcopy(args):
     if not os.path.exists(os.path.join(d, COPY_MARK)):
         print(json.dumps({"rmcopy": "not-a-copy"}))
         return 3
-    shutil.rmtree(d, ignore_errors=True)
+    inner = []
+    for dirpath, dirnames, filenames in os.walk(d):
+        if dirpath != d and COPY_MARK in filenames:
+            inner.append(dirpath)
+            dirnames[:] = []
+    if not inner:
+        shutil.rmtree(d, ignore_errors=True)
+    else:
+        # copies of projects inside this one stay: they are in use on their own / 안에 든 프로젝트의 사본은 남는다
+        keep = set()
+        for x in inner:
+            while x != d and x not in keep:
+                keep.add(x)
+                x = os.path.dirname(x)
+        for dirpath, dirnames, filenames in os.walk(d):
+            for x in list(dirnames):
+                p = os.path.join(dirpath, x)
+                if p not in keep:
+                    dirnames.remove(x)
+                    if os.path.islink(p):
+                        os.unlink(p)
+                    else:
+                        shutil.rmtree(p, ignore_errors=True)
+                elif p in inner:
+                    dirnames.remove(x)
+            for fn in filenames:
+                try:
+                    os.unlink(os.path.join(dirpath, fn))
+                except OSError:
+                    pass
     # the empty folders made to hold it go too, up to the home folder / 사본을 담으려 만든 빈 폴더도 홈까지 지운다
     up = os.path.dirname(os.path.realpath(d))
     while up.startswith(HOME + "/"):
