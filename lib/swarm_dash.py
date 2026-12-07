@@ -66,6 +66,16 @@ def said(n):
     return out
 
 
+def copy_name(root):
+    """A copy's project as people know it: the folder's name; a worktree in hivemux's or Claude's folder of a project
+    (.hivemux/worktrees/dev2) with that project's (shop/dev2). / 사본의 프로젝트를 사람이 아는 이름으로: 폴더 이름.
+    프로젝트의 hivemux 나 Claude 폴더 안의 워크트리는 그 프로젝트 이름과 함께 (shop/dev2)."""
+    for mid in ("/.hivemux/worktrees/", "/.claude/worktrees/"):
+        if mid in root:
+            return os.path.basename(root[:root.rindex(mid)]) + "/" + os.path.basename(root)
+    return os.path.basename(root)
+
+
 def state_word(s, texts=None):
     """A copy's or an install's state ("ready", "failed: why", ...) as people read it.
     사본이나 설치 상태 ("ready", "failed: 이유" ...) 를 사람이 읽는 말로."""
@@ -162,7 +172,7 @@ def panel(p, n, state, w, me):
         if s != "ready":
             bad = s.startswith("failed") or s == "occupied"
             L.append("  " + p.fg("amber" if bad else "honey", ("!" if bad else "↻") + " " +
-                                 _("copy %s: %s", os.path.basename(root), state_word(s, said(n)))))
+                                 _("copy %s: %s", copy_name(root), state_word(s, said(n)))))
     for spec, s in sorted((n.get("installing") or {}).items()):
         if s != "done":
             bad = s.startswith("failed")

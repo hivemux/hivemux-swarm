@@ -511,8 +511,12 @@ def changes(root, before, t0, track):
         rel = "" if rel == "." else rel + "/"
         # sources first: past the cap, what is left out is the least likely to matter
         # 소스 먼저: 한도를 넘으면 빠지는 것이 가장 덜 중요한 것이게
+        # nor in another copy inside (a worktree's): what is new there is that project's
+        # 안에 든 다른 사본 (워크트리의 것) 도 아니다: 거기 새것은 그 프로젝트의 것
         dirnames[:] = sorted((d for d in dirnames if not held(rel + d) and not (rel + d + "/").startswith(paths) and
-                              (rel + d in dirs or (d not in skip and d != ".git"))), key=lambda d: rel + d not in dirs)
+                              (rel + d in dirs or (d not in skip and d != ".git")) and
+                              not os.path.isfile(os.path.join(dirpath, d, COPY_MARK))),
+                             key=lambda d: rel + d not in dirs)
         for fn in filenames:
             r = rel + fn
             if r in before or fn in (COPY_MARK, ".DS_Store") or held(r):
@@ -949,18 +953,32 @@ def only_copies(d):
     return True
 
 
+def occupied(d):
+    """d holds files of the worker's own: not a swarm copy, nor in one, nor holding only copies.
+    d 에 일꾼 자신의 파일이 있다: swarm 사본도, 그 안도, 사본만 담은 곳도 아니다."""
+    if not os.path.isdir(d) or os.path.exists(os.path.join(d, COPY_MARK)) or in_copy(d):
+        return False
+    try:
+        return not only_copies(d)
+    except OSError:
+        return True
+
+
 def cmd_prep(args):
-    o, _x = parse_opts(args, {"dir"})
+    """--dir DIR [--outer DIR]: make DIR a copy, unless the worker's own files are there. outer: the copy of the
+    project DIR lies in (a worktree's), which may not be made yet: the worker's own files there count too.
+    DIR 을 사본으로 만든다. 일꾼 자신의 파일이 있으면 아니다. outer: DIR 이 든 프로젝트의 사본 (워크트리의 것). 아직
+    없을 수 있다: 거기 있는 일꾼 자신의 파일도 따진다."""
+    o, _x = parse_opts(args, {"dir", "outer"})
     d = os.path.expanduser(o["dir"])
     mark = os.path.join(d, COPY_MARK)
-    if os.path.isdir(d) and not os.path.exists(mark) and not in_copy(d):
-        try:
-            ours = only_copies(d)
-        except OSError:
-            ours = False
-        if not ours:
-            print(json.dumps({"prep": "occupied", "dir": d}))
-            return 3
+    if occupied(d):
+        print(json.dumps({"prep": "occupied", "dir": d}))
+        return 3
+    outer = os.path.expanduser(o["outer"]) if o.get("outer") else None
+    if outer and d.startswith(outer.rstrip("/") + "/") and not os.path.exists(mark) and occupied(outer):
+        print(json.dumps({"prep": "occupied", "dir": outer, "outer": True}))
+        return 3
     os.makedirs(d, exist_ok=True)
     with open(mark, "w") as f:
         f.write("a copy made by hivemux swarm; the original is on the master. Removed when unused.\n")

@@ -870,7 +870,7 @@ def cmd_run(argv):
             built_here(cmd, os.getcwd())
         return rc
     cwd = os.path.realpath(os.getcwd())
-    root, settings = C.project_of(cwd)
+    root, settings, outer = C.project_where(cwd)
     kind = kind or C.kind_of(cmd, settings)
     if on and not root and kind != "docker" and on != "master":
         print(_("swarm: this folder is not in a project swarm sends out, so %s has no copy of it; "
@@ -930,7 +930,7 @@ def cmd_run(argv):
     req = {"op": "place", "id": "j%x%04x" % (int(time.time() * 1000), os.getpid() & 0xFFFF), "cwd": cwd,
            "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd) if kind != "docker" else [],
            "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": [], "binds": bool(binds),
-           "follow": follow}
+           "follow": follow, "outer": outer}
     tries = 0
     while True:
         placed, renewing = None, False
@@ -1538,7 +1538,7 @@ def decide(data):
     home = C.build_home(root)
     away = home if home and home["node"] != C.MASTER_NAME else None
     build = C.is_build(cmd, settings)
-    wrap = False
+    wrap, part = False, None
     if "HIVEMUX_SWARM=0" not in cmd:
         kind = C.kind_of(cmd, settings)
         if away and not build and kind != "docker" and C.opens_output(cmd, cwd, root, away):
@@ -1557,7 +1557,11 @@ def decide(data):
             # a Docker command (logs, ps, down...) of a project whose containers are on a worker goes to that engine
             # 컨테이너가 일꾼에 있는 프로젝트의 Docker 명령 (logs, ps, down...) 은 그 엔진으로 간다
             wrap = not C.stays_here(cmd, settings, cwd, root, kind, hook=True)
-    if not wrap and not (build and away):
+            if not wrap:
+                # the line stays here, but its one heavy command may go out by itself, its redirects done here
+                # 줄은 여기 남지만, 그 하나뿐인 무거운 명령은 혼자 나갈 수 있다. 출력 보내기는 여기서
+                part = C.heavy_segment(cmd, settings, cwd, root)
+    if not wrap and not part and not (build and away):
         return None
     if C.denied_by_rules(cmd, cwd):
         if build and away:
@@ -1567,6 +1571,9 @@ def decide(data):
         return None
     if wrap:
         return answer(ti, cmd, cwd, data, "%s run -c %s" % (self_command(), shlex.quote(cmd)))
+    if part:
+        # run tells swarm of the build it runs, wherever that is / run 은 자기가 돌린 빌드를, 어디서 돌든 swarm 에 알린다
+        return answer(ti, cmd, cwd, data, "%s%s run -c %s%s" % (part[0], self_command(), shlex.quote(part[1]), part[2]))
     # a build that runs here: when it ends well this Mac has the newest outputs, and the line tells swarm then
     # 여기서 도는 빌드: 잘 끝나면 이 Mac 이 가장 새 산출물을 가지고, 그때 줄이 swarm 에 알린다
     if C.runs_in_background(cmd):

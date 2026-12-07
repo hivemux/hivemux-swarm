@@ -350,13 +350,29 @@ rm -rf "$T/.claude"
 check "hook rewrites a build, no allow without a rule (nor from a folder above)" "echo \"\$out\" | grep -q 'run -c' && ! echo \"\$out\" | grep -q '\"allow\"'"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"cwd\":\"$P\"}")
 check "hook leaves other commands alone" "[ -z \"\$out\" ]"
+FA="$T/askhome"; mkdir -p "$FA/.claude"; echo '{"permissions":{"ask":["Bash(npm test:*)"]}}' > "$FA/.claude/settings.json"
 o1=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cd src && npm test\"},\"cwd\":\"$P\"}")
-o2=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test | tee log\"},\"cwd\":\"$P\"}")
-o3=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test > /tmp/t.txt\"},\"cwd\":\"$P\"}")
 o4=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test $P/src\"},\"cwd\":\"$P\"}")
 o5=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm run dev &\"},\"cwd\":\"$P\"}")
-check "hook leaves alone a cd, tee, a redirect into a file, a path of this Mac, a background job" \
-  "[ -z \"\$o1\$o2\$o3\$o4\$o5\" ]"
+check "hook leaves alone a cd, a path of this Mac, a background job" "[ -z \"\$o1\$o4\$o5\" ]"
+# a line that writes a file of its output: only its heavy command goes out, the rest runs here as written
+# 출력을 파일로 쓰는 줄: 무거운 명령만 나가고, 나머지는 쓴 그대로 여기서 돈다
+hj() { python3 -c 'import json, sys; print(json.dumps({"tool_name": "Bash", "tool_input": {"command": sys.argv[1]}, "cwd": sys.argv[2], "permission_mode": "default"}))' "$1" "${2:-$P}" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="${HJ:-$FH}" "$S" hook; }
+hcmd() { python3 -c 'import json, sys; d = sys.stdin.read().strip(); print(json.loads(d)["hookSpecificOutput"]["updatedInput"]["command"] if d else "")'; }
+# onlyheavy LINE BEFORE AFTER: the hook made LINE into BEFORE, a run -c of the heavy command alone, AFTER
+# onlyheavy 줄 앞 뒤: 훅이 줄을 앞 + 무거운 명령만의 run -c + 뒤 로 바꿨다
+onlyheavy() { python3 -c 'import re, sys; l, b, a = sys.argv[1:4]; sys.exit(not re.fullmatch(re.escape(b) + r"[^;&|<>]+ run -c " + re.escape(a), l))' "$@"; }
+o2=$(hj 'npm test | tee log' | hcmd); o3=$(hj 'npm test > /tmp/t.txt' | hcmd)
+check "hook sends out the test of a line with tee or a redirect into a file; tee and the file stay here" \
+  "onlyheavy \"\$o2\" '' \"'npm test' | tee log\" && onlyheavy \"\$o3\" '' \"'npm test' > /tmp/t.txt\""
+o1=$(hj 'npm test > a.txt && npm run build > b.txt'); o2=$(hj 'cat x | npm test > f'); o3=$(hj 'npm test < in.txt > f')
+o4=$(hj 'cd src && npm test > f'); o5=$(hj 'npm test > f; (rm -rf x)'); o6=$(hj 'npm run build > b.txt && node dist/x.js')
+o7=$(hj 'npm >f test'); o8=$(hj 'npm run dev > f')
+check "  ...not two heavy commands, input from a pipe or a file, after a cd, a subshell, a build whose outputs the line uses, a redirect amid the words, a dev server" \
+  "[ -z \"\$o1\$o2\$o3\$o4\$o5\$o6\$o7\$o8\" ]"
+o1=$(hj 'npm test > t.log'); o2=$(hj 'npm test > t.log; echo done'); o3=$(HJ="$FA" hj 'npm test > t.log')
+check "  ...allowed only as the whole line was: by the rules, never past an ask rule" \
+  "echo \"\$o1\" | grep -q '\"allow\"' && echo \"\$o2\" | grep -q 'run -c' && ! echo \"\$o2\" | grep -q '\"allow\"' && [ -z \"\$o3\" ]"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- -u\"},\"cwd\":\"$P\"}")
 check "hook sends out a snapshot update in a git project (what it writes comes back)" "echo \"\$out\" | grep -q 'run -c'"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"/\"}")
@@ -387,7 +403,6 @@ check "  ...and one in a --settings file named from claude's folder (a path with
 out=$(printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" sh -c '"$0" hook; true' "$S" \
   'what does the --settings flag do')
 check "  ...while --settings inside another argument leaves the hook on" "echo \"\$out\" | grep -q 'run -c'"
-FA="$T/askhome"; mkdir -p "$FA/.claude"; echo '{"permissions":{"ask":["Bash(npm test:*)"]}}' > "$FA/.claude/settings.json"
 out=$(printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FA" "$S" hook)
 check "hook: an ask rule keeps the command as it is, so the user is still asked" "[ -z \"\$out\" ]"
 WT="$T/wtmain"; mkdir -p "$WT" && git -C "$WT" init -q && git -C "$WT" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x
@@ -416,6 +431,35 @@ check "hook install writes through a settings link" "[ -L $FB/.claude/settings.j
 out=$(printf "%s" "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- --grep 'hivemux swarm status'\"},\"cwd\":\"$P\"}" |
   env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" PATH=/usr/bin:/bin "$S" hook)
 check "hook: the command comes back word for word without hivemux installed" "echo \"\$out\" | grep -q 'hivemux swarm status'"
+
+echo "== a team's worktrees: a copy of their own"
+# a project turned on (listed, so the worktrees have no .hivemux-swarm.toml of their own), a team's worktree in
+# .hivemux/worktrees and another at the top / 켠 프로젝트 (등록: 워크트리에는 자기 .hivemux-swarm.toml 이 없다),
+# .hivemux/worktrees 의 팀 워크트리와 맨 위의 다른 하나
+TW="$T/team"; mkdir -p "$TW" && cd "$TW" && git init -q && TWP=$(pwd -P); DV="$TWP/.hivemux/worktrees/dev2"
+echo '{"name":"team","version":"1.0.0","scripts":{"test":"node t.js"}}' > package.json
+echo "console.log('team test, home=' + process.env.HOME)" > t.js; echo 'node_modules' > .gitignore
+git add . && git -c user.name=t -c user.email=t@t commit -qm x && "$S" on >/dev/null 2>&1
+git worktree add -q "$DV" 2>/dev/null; git worktree add -q wt 2>/dev/null; echo 'S=dev2' > "$DV/.env"
+line=$(hj 'mkdir -p ../../work/dev2 && npx vite build > ../../work/dev2/build.txt 2>&1; echo build=$?' "$DV" | hcmd)
+check "hook: in a team's worktree only the build goes out; its redirect stays outside the quotes, the rest as written" \
+  "onlyheavy \"\$line\" 'mkdir -p ../../work/dev2 && ' \"'npx vite build' > ../../work/dev2/build.txt 2>&1; echo build=\\\$?\""
+line=$(hj 'mkdir -p ../../work/dev2 && npm test > ../../work/dev2/build.txt 2>&1; echo build=$?' "$DV" | hcmd)
+(cd "$DV" && "$S" run --on pc2 -c 'true' >/dev/null 2>&1)
+out=$(cd "$DV" && sh -c "${line/ run -c / run --on pc2 -c }" 2>&1)
+check "  ...and runs on a worker, in the worktree's own copy (its .env too), its output in the file here" \
+  "[ \"\$out\" = build=0 ] && grep -q \"team test, home=$T/home_1\" $TWP/.hivemux/work/dev2/build.txt && [ -f $T/pc2$DV/t.js ] && [ -f $T/pc2$DV/.env ] && [ -f $T/pc2$DV/.hivemux-swarm-copy ]"
+wt() { python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); sys.exit(not (sys.argv[2] in s.get("used_roots", {})) == (sys.argv[2] in s.get("worktrees", [])) == (sys.argv[3] == "1"))' "$T/home/data/workers/$1.json" "$2" "$3"; }
+check "  ...a copy swarm knows as a worktree's" "wt pc2 $DV 1"
+(cd "$TWP" && "$S" run --on pc3 -c 'true' >/dev/null 2>&1)
+check "the project's own copy holds none of its worktrees' files" "[ -f $T/pc3$TWP/t.js ] && [ ! -e $T/pc3$DV ] && [ ! -e $T/pc3$TWP/wt ]"
+git worktree remove --force "$DV"
+tidy() { python3 -c 'import importlib.machinery as M, importlib.util as U, sys
+l = M.SourceFileLoader("hs", sys.argv[1]); m = U.module_from_spec(U.spec_from_loader("hs", l)); l.exec_module(m); print(m.ask("tidy", need=2))' "$S"; }
+tidy >/dev/null
+check "the copy of a worktree gone here goes at the next tidy; the project's copy stays" \
+  "[ ! -e $T/pc2$DV ] && wt pc2 $DV 0 && [ -f $T/pc3$TWP/t.js ]"
+"$S" off "$TWP" >/dev/null 2>&1; cd "$P"
 
 if [ -n "$LX" ]; then
   echo "== dev server on a Linux worker, port relayed"
@@ -756,6 +800,10 @@ cases = {"npm test": 0, "npm test -- -u": 1, "npx jest -u": 1, "cargo clippy --f
          "jest --changedSince=main": 1, "npx vitest --changed": 1, "npm test <&-": 0, "npm test 0<&3": 0}
 bad = [c for c, want in cases.items() if bool(C.stays_here(c, {}, R, R)) != bool(want)]
 bad += [] if C.stays_here("cd sub && npm test", {}, R, R, hook=True) else ["hook cd"]
+bad += [] if C.plain_parts("npm test; echo $?") and C.plain_parts('echo "rc=$?"') and not any(
+    C.plain_parts(x) for x in ("echo $x", "echo ${x}", "echo $(x)", 'echo "$x"', "echo $")) else ["$? alone is plain"]
+bad += [] if C.kind_of("npx vite build") == "short" and C.is_build("npx vite build") and C.kind_of("npx vite") == "long" \
+    else ["vite build"]
 bad += [] if C.is_build("npm run build") and not C.is_build("tsc --noEmit") and not C.is_build("xcodebuild -list") else ["builds"]
 bad += [] if not C.is_build("xcodebuild -downloadPlatform iOS") and not C.is_build("xcodebuild -runFirstLaunch") and \
     not C.runs_in_background("npm test <&-") else ["xcode queries, <&"]
@@ -1286,6 +1334,19 @@ check "a project inside another's copy is a copy too, either way round; a folder
 mkdir -p "$NC/b/y" && echo junk > "$NC/b/y/junk"; HOME="$NC" python3 "$AGT" rmcopy --dir "$NC/b" >/dev/null
 check "removing a copy keeps the copies of projects inside it" \
   "[ -f $NC/b/x/f ] && [ -f $NC/b/x/.hivemux-swarm-copy ] && [ ! -e $NC/b/.hivemux-swarm-copy ] && [ ! -e $NC/b/y ]"
+mkdir -p "$NC/own/p" && echo mine > "$NC/own/p/mine"
+po() { HOME="$NC" python3 "$AGT" prep --dir "$NC/$1/.hivemux/worktrees/w" --outer "$NC/$1" | grep -o '"prep": "[a-z]*"'; }
+check "a worktree's copy is not made inside the worker's own files at its project's path; in that project's copy, or where nothing is yet, it is" \
+  "[ \"\$(po own/p) \$(po a) \$(po d)\" = '\"prep\": \"occupied\" \"prep\": \"ok\" \"prep\": \"ok\"' ] && [ ! -e $NC/own/p/.hivemux ]"
+cat > "$T/ch.py" <<'PY'
+a = load("agent", sys.argv[1]); R = sys.argv[2]
+os.makedirs(R + "/src"); os.makedirs(R + "/wt/x"); open(R + "/src/a", "w").write("a")
+open(R + "/wt/" + a.COPY_MARK, "w").write(""); t0 = time.time()
+open(R + "/src/new", "w").write("n"); open(R + "/wt/x/new", "w").write("n")
+print(sorted(r for r, _x in a.changes(R, {"src/a": a.stat_of(R + "/src/a")}, t0, {})["new"]))
+PY
+out=$(py "import os, time; $(cat $T/ch.py)" "$AGT" "$T/chr")
+check "what a job made in a copy does not count what is new in another copy inside it" "[ \"\$out\" = \"['src/new']\" ]"
 bad=""; for f in "$HERE"/../lib/*.py "$HERE/../bin/hivemux-swarm" "$HERE/../libexec/hivemux-swarmd" "$HERE/../agent/hivemux-swarm-agent"; do
   python3 -W error -c 'import sys; f = open(sys.argv[1]); compile(f.read(), sys.argv[1], "exec"); f.close()' "$f" 2>/dev/null || bad="$bad $f"; done
 check "no source warns when compiled (invalid escapes)" "[ -z \"$bad\" ] || { echo \"$bad\"; false; }"

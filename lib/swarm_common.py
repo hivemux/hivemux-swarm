@@ -307,17 +307,13 @@ def registered():
     return read_json(PROJECTS, {"on": [], "off": []})
 
 
-def project_of(cwd):
-    """(project root, its settings) when cwd is in a project hivemux swarm may send out, else (None, {}).
-    A project is on when it has a .hivemux-swarm.toml, or `hivemux swarm on` listed it; `off` wins.
-    cwd 가 내보내도 되는 프로젝트 안이면 (루트, 설정), 아니면 (None, {}).
-    .hivemux-swarm.toml 이 있거나 `hivemux swarm on` 으로 등록하면 켜진다. `off` 가 이긴다."""
-    cwd = os.path.realpath(cwd)
-    reg = registered()
-    for off in reg.get("off", []):
-        if cwd == off or cwd.startswith(off.rstrip("/") + "/"):
-            return None, {}
-    d = cwd
+def _off(path, reg):
+    return any(path == off or path.startswith(off.rstrip("/") + "/") for off in reg.get("off", []))
+
+
+def _project_up(d, reg):
+    """The nearest folder from d up that is on (a .hivemux-swarm.toml, or listed by `on`), and its settings.
+    d 에서 위로 가장 가까운 켜진 폴더 (.hivemux-swarm.toml, 또는 `on` 으로 등록) 와 그 설정."""
     while True:
         f = os.path.join(d, PROJECT_FILE)
         if os.path.isfile(f):
@@ -326,9 +322,79 @@ def project_of(cwd):
             return d, {}
         parent = os.path.dirname(d)
         if parent == d:
-            break
+            return None, {}
         d = parent
-    return None, {}
+
+
+def linked_worktree(d):
+    """For the top of a linked git worktree (`git worktree add`): its main checkout's folder ("" for a bare
+    repository's). None for anything else: a plain checkout, a submodule, a folder inside one.
+    연결된 git 워크트리 (`git worktree add`) 의 맨 위면 본 체크아웃의 폴더 (bare 저장소면 ""). 다른 것 (보통 체크아웃,
+    서브모듈, 그 안의 폴더) 이면 None."""
+    g = os.path.join(d, ".git")
+    if not os.path.isfile(g):
+        return None
+    try:
+        with open(g, encoding="utf-8", errors="surrogateescape") as f:
+            line = f.readline().strip()
+        if not line.startswith("gitdir:"):
+            return None
+        gd = os.path.join(d, line[7:].strip())
+        # only a worktree's git folder names the shared one; a submodule's does not
+        # 워크트리의 git 폴더만 함께 쓰는 폴더를 적는다. 서브모듈의 것은 아니다
+        with open(os.path.join(gd, "commondir"), encoding="utf-8", errors="surrogateescape") as f:
+            common = os.path.realpath(os.path.join(gd, f.read().strip()))
+    except OSError:
+        return None
+    return os.path.dirname(common) if os.path.basename(common) == ".git" else ""
+
+
+def project_where(cwd):
+    """(project root, its settings, the enclosing project) for cwd, or (None, {}, None). A linked git worktree is a
+    project of its own (its own copy, build home and installs) with the settings of the project it lies in, or of
+    its main checkout's when it lies elsewhere: the enclosing project's copy never holds it. Another checkout inside
+    (a submodule, a repository inside) stays part of the project around it.
+    cwd 의 (프로젝트 루트, 설정, 감싼 프로젝트). 없으면 (None, {}, None). 연결된 git 워크트리는 따로 프로젝트다 (자기
+    사본, 빌드 집, 설치). 설정은 그것이 든 프로젝트의 것, 다른 곳에 있으면 본 체크아웃의 프로젝트의 것: 감싼 프로젝트의
+    사본은 그것을 담지 않는다. 안에 든 다른 체크아웃 (서브모듈, 안의 저장소) 은 감싼 프로젝트의 일부로 남는다."""
+    cwd = os.path.realpath(cwd)
+    reg = registered()
+    if _off(cwd, reg):
+        return None, {}, None
+    root, settings = _project_up(cwd, reg)
+    outer = None
+    if not root:
+        # a linked worktree elsewhere of a checkout that is on: the nearest .git says
+        # 켜진 체크아웃의 다른 곳에 있는 연결된 워크트리: 가장 가까운 .git 이 말한다
+        d = cwd
+        while not os.path.lexists(os.path.join(d, ".git")):
+            if os.path.dirname(d) == d:
+                return None, {}, None
+            d = os.path.dirname(d)
+        main = linked_worktree(d)
+        if not main or _off(main, reg):
+            return None, {}, None
+        outer, settings = _project_up(main, reg)
+        if not outer:
+            return None, {}, None
+        root = d
+    # worktrees inside, each the root of what lies in it / 안의 워크트리: 저마다 그 안의 루트
+    top, d = root, root
+    for name in os.path.relpath(cwd, root).split("/") if cwd != root else []:
+        d = os.path.join(d, name)
+        if os.path.lexists(os.path.join(d, ".git")) and linked_worktree(d) is not None:
+            outer, top = outer or root, d
+    return top, settings, outer
+
+
+def project_of(cwd):
+    """(project root, its settings) when cwd is in a project hivemux swarm may send out, else (None, {}).
+    A project is on when it has a .hivemux-swarm.toml, or `hivemux swarm on` listed it; `off` wins. A linked git
+    worktree is a project of its own (project_where).
+    cwd 가 내보내도 되는 프로젝트 안이면 (루트, 설정), 아니면 (None, {}).
+    .hivemux-swarm.toml 이 있거나 `hivemux swarm on` 으로 등록하면 켜진다. `off` 가 이긴다. 연결된 git 워크트리는 따로
+    프로젝트다 (project_where)."""
+    return project_where(cwd)[:2]
 
 
 def project_id(root):
@@ -652,8 +718,9 @@ def file_list(root, send_env=True, skip=()):
     for f in tracked + loose:
         if f.endswith("/"):
             # a repository inside that its parent does not track: what it tracks itself (its own untracked
-            # files, .env among them, stay) / 부모가 추적하지 않는, 안에 든 저장소: 그 저장소가 추적하는 것만
-            if not f.startswith(NEVER_SEND_PATHS):
+            # files, .env among them, stay); a linked worktree has a copy of its own (project_where)
+            # 부모가 추적하지 않는, 안에 든 저장소: 그 저장소가 추적하는 것만. 연결된 워크트리는 자기 사본이 있다
+            if not f.startswith(NEVER_SEND_PATHS) and linked_worktree(os.path.join(root, f[:-1])) is None:
                 files += [f + x for x in _git_files(os.path.join(root, f), "--cached", "--recurse-submodules") or []]
             continue
         files.append(f)
@@ -1307,21 +1374,22 @@ def bash_rule_matches(rule, cmd):
 SAFE_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./=:,@%+~^*?[] \t")
 
 
-def plain_parts(cmd):
-    """The commands of a line when it is plainly simple, else None. Simple means: words of safe characters,
-    '...' quotes, "..." quotes without $ ` or a backslash, the separators && || ; |, and redirects
-    (> >> < 2>&1 &> N>&-). Anything else ($, `, ( ), { }, a backslash, !, #, a lone &, a new line, ...) may hide
-    commands: None.
+def plain_pieces(cmd):
+    """The commands of a line when it is plainly simple, each with the separator after it ("" for the last), as
+    [(text, separator)] that join back into the stripped line exactly; else None. Simple means: words of safe
+    characters, '...' quotes, "..." quotes without ` or a backslash, $? (the last exit status), the separators && ||
+    ; |, and redirects (> >> < 2>&1 &> N>&-). Anything else (any other $, `, ( ), { }, a backslash, !, #, a lone &,
+    a new line, ...) may hide commands: None.
     A list, not a guess: what is not known to be safe is not simple.
-    줄이 분명히 단순하면 그 명령들, 아니면 None. 안전하다고 아는 것만 단순하다 (목록 방식, 추측 아님)."""
+    줄이 분명히 단순하면 그 명령들을 뒤의 구분자와 함께 ([(글, 구분자)], 이으면 줄과 똑같다), 아니면 None. 안전하다고
+    아는 것만 단순하다 (목록 방식, 추측 아님). $? (마지막 종료 코드) 는 단순하다."""
     s = cmd.strip()
-    parts, start, i, n = [], 0, 0, len(s)
+    pieces, start, i, n = [], 0, 0, len(s)
 
-    def cut(end):
-        p = s[start:end].strip()
-        if not p:
+    def cut(end, sep):
+        if not s[start:end].strip():
             return False
-        parts.append(p)
+        pieces.append((s[start:end], sep))
         return True
 
     while i < n:
@@ -1332,9 +1400,15 @@ def plain_parts(cmd):
                 return None
             i = j + 1
             continue
+        if c == "$" and s[i + 1:i + 2] == "?":
+            i += 2
+            continue
         if c == '"':
             j = i + 1
             while j < n and s[j] != '"':
+                if s[j] == "$" and s[j + 1:j + 2] == "?":
+                    j += 2
+                    continue
                 if s[j] in "$`\\\n\r":
                     return None
                 j += 1
@@ -1350,9 +1424,10 @@ def plain_parts(cmd):
                 return None                                  # a lone & / 홀로 쓴 &
             if c == "|" and s[i + 1:i + 2] == "&":
                 return None
-            if not cut(i):
+            w = 2 if s[i + 1:i + 2] == c and c != ";" else 1
+            if not cut(i, s[i:i + w]):
                 return None
-            i += 2 if s[i + 1:i + 2] == c and c != ";" else 1
+            i += w
             start = i
             continue
         if c in "<>":
@@ -1374,9 +1449,16 @@ def plain_parts(cmd):
         if c not in SAFE_CHARS:
             return None
         i += 1
-    if not cut(n):
+    if not cut(n, ""):
         return None
-    return parts
+    return pieces
+
+
+def plain_parts(cmd):
+    """The commands of a line when it is plainly simple (plain_pieces), else None.
+    줄이 분명히 단순하면 그 명령들 (plain_pieces), 아니면 None."""
+    pieces = plain_pieces(cmd)
+    return None if pieces is None else [p.strip() for p, _sep in pieces]
 
 
 def hides_commands(cmd):
@@ -1691,7 +1773,9 @@ def kind_of(cmd, project_settings=None):
     if docker_line(cmd):
         return "docker"   # logs, ps, down...: the same engine as the rest of the project's / 프로젝트의 다른 것과 같은 엔진
     for part in parts:
-        if any(matches(p, part) for p in c.get("long", []) + ps.get("long", [])):
+        # a build that starts like a dev server (vite build) ends: it is not long / 개발 서버처럼 시작하는 빌드는 끝난다
+        if any(matches(p, part) for p in c.get("long", []) + ps.get("long", [])) and \
+                not any(matches(p, part) for p in c.get("outputs", [])):
             return "long"
     if re.search(r"(^|\s)&\s*$", cmd.strip()) or cmd.strip().startswith("nohup "):
         return "long"
@@ -1873,6 +1957,62 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
                     if full != root and not full.startswith(root.rstrip("/") + "/"):
                         return _("it names files outside the project")
     return None
+
+
+# a command's own redirects at its end: what stays on this Mac when only the command goes out (heavy_segment)
+# 명령 끝의 자기 출력 보내기: 명령만 나갈 때 이 Mac 에 남는 것 (heavy_segment)
+REDIRECT_AT = re.compile(r"(?:(?<=\s)|^)\d+(?=[<>])|&>|[<>]")
+REDIRECTS = re.compile(r"(?:\s*(?:\d*>&(?:\d+|-)(?=\s|$)|(?:\d*>>?|&>>?)(?!&)\s*[^\s<>&|;]+))+\s*")
+
+
+def _masked(s):
+    """s with what quotes hold made into x, the same length: what is left is syntax. / 따옴표 안을 x 로 (길이는 같게)"""
+    return re.sub(r"'[^']*'|\"[^\"]*\"", lambda m: "x" * len(m.group(0)), s)
+
+
+def heavy_segment(cmd, project_settings=None, cwd=None, root=None):
+    """For a line that has to stay here as a whole: (before, command, after) when only one of its commands is heavy
+    and that command could go out by itself, so `before + run -c command + after` does the same with only that part
+    on a worker. The line is plainly simple (plain_pieces); the command is not fed by a pipe or a < and comes after no
+    cd; its own redirects at its end (> f, 2>&1 ...) stay in after, done here, so its output reaches this Mac's file;
+    by itself it would go out (stays_here, through the hook); it is short (not a dev server or Docker); a build only
+    when it is the line's only one; and no other command of the line uses a build's outputs. Else None: the line stays
+    here as it is.
+    통째로는 여기 남아야 하는 줄에서, 무거운 명령이 하나뿐이고 그것만은 나갈 수 있으면 (앞, 명령, 뒤): `앞 + run -c
+    명령 + 뒤` 는 그 부분만 일꾼에서 돌며 같은 일을 한다. 줄은 분명히 단순하고, 명령은 파이프나 < 로 입력을 받지 않고
+    cd 뒤에 오지 않는다. 명령 끝의 자기 출력 보내기 (> f, 2>&1 ...) 는 뒤에 남아 여기서 하므로, 출력은 이 Mac 의 파일로
+    간다. 혼자서는 나갈 수 있고 (훅을 거친 stays_here), 짧은 것이고 (개발 서버나 Docker 가 아님), 빌드라면 줄의 유일한
+    빌드이고, 줄의 다른 명령은 빌드 산출물을 쓰지 않는다. 아니면 None: 줄은 그대로 여기 남는다."""
+    pieces = plain_pieces(cmd)
+    if not pieces or not heavy(cmd, project_settings) or docker_line(cmd):
+        return None
+    hits = [k for k, (p, _sep) in enumerate(pieces) if heavy(p.strip(), project_settings)]
+    if len(hits) != 1:
+        return None
+    k = hits[0]
+    if k and pieces[k - 1][1] == "|":
+        return None   # its input would not reach a worker / 입력이 일꾼에 가지 않는다
+    if any((_words(p) or [""])[0] in ("cd", "pushd", "popd") for p, _sep in pieces[:k]):
+        return None
+    raw = pieces[k][0]
+    m = REDIRECT_AT.search(_masked(raw))
+    at = m.start() if m else len(raw)
+    if at < len(raw) and not REDIRECTS.fullmatch(_masked(raw[at:])):
+        return None   # a redirect amid its words, or an input / 낱말 사이의 출력 보내기, 또는 입력
+    seg = raw[:at].strip()
+    if not seg or "$" in seg or kind_of(seg, project_settings) != "short" or \
+            stays_here(seg, project_settings, cwd, root, "short", hook=True):
+        return None
+    if is_build(cmd, project_settings) and not is_build(seg, project_settings):
+        return None
+    home = build_home(root)
+    if any(uses_outputs(p.strip(), project_settings, root, cwd, home) for j, (p, _sep) in enumerate(pieces) if j != k):
+        return None
+    lead = raw[:len(raw) - len(raw.lstrip())]
+    before = "".join(p + sep for p, sep in pieces[:k]) + lead
+    mid = raw[len(lead) + len(seg):]
+    after = mid + pieces[k][1] + "".join(p + sep for p, sep in pieces[k + 1:])
+    return before, seg, after
 
 
 # words that run the next one, and their options that take a value / 다음 말을 실행하는 말과 값을 받는 옵션

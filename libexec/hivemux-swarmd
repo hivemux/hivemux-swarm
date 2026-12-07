@@ -266,6 +266,9 @@ class Worker(Node):
         self.state_file = os.path.join(C.WORKERS, self.name + ".json")
         st = C.read_json(self.state_file, {}) or {}
         self.used_roots = st.get("used_roots", {})
+        # copies of linked git worktrees: theirs go once the worktree is gone here / 연결된 git 워크트리의 사본: 여기서
+        # 워크트리가 사라지면 사본도 간다
+        self.worktrees = set(st.get("worktrees") or [])
         # projects whose same path on the worker holds the worker's own files: their copy goes under
         # ~/hivemux-swarm.noindex instead (when root is set) / 일꾼의 같은 경로에 일꾼 자신의 파일이 있는 프로젝트:
         # 사본은 ~/hivemux-swarm.noindex 아래로 (root 를 정했을 때)
@@ -284,7 +287,7 @@ class Worker(Node):
 
     def save(self):
         C.write_json(self.state_file, {"host": self.w["host"], "tools": self.tools, "used_roots": self.used_roots,
-                                       "moved": self.moved, "layout": self.layout,
+                                       "worktrees": sorted(self.worktrees), "moved": self.moved, "layout": self.layout,
                                        "deps": self.deps, "home": self.home, "sessions_per_conn": self.limit,
                                        "token": self.token, "addrs": self.addrs,
                                        "docker_owned": sorted(self.docker_owned),
@@ -923,27 +926,37 @@ class Worker(Node):
             self.ready[root] = None
             self.d.kick()
 
-    async def prepare(self, root, settings):
+    async def prepare(self, root, settings, outer=None):
         """First copy and dependency install, in the background: until both are done this worker gets no jobs
-        from the project. 첫 복사와 의존성 설치를 뒤에서. 둘 다 끝나기 전에는 이 일꾼에 그 프로젝트 일을 주지 않는다."""
+        from the project. outer: the project a worktree lies in, whose copy holds this one.
+        첫 복사와 의존성 설치를 뒤에서. 둘 다 끝나기 전에는 이 일꾼에 그 프로젝트 일을 주지 않는다. outer: 워크트리가 든
+        프로젝트. 그 사본 안에 이 사본이 있다."""
         if self.ready.get(root) == "preparing":
             return
         self.ready[root] = "preparing"
         self.ready_t[root] = time.time()
         # the copy is made now, so housekeeping and remove know it, used or not / 사본은 지금 생긴다: 쓰든 안 쓰든 정리가 안다
         self.used_roots[root] = time.time()
+        if C.linked_worktree(root) is not None:
+            self.worktrees.add(root)
         self.save()
+        # a worktree inside another project: the worker's own files at that project's path keep it out of there too
+        # 다른 프로젝트 안의 워크트리: 그 프로젝트 경로에 있는 일꾼 자신의 파일이 이 사본도 거기 두지 않는다
+        outer = outer if outer and root.startswith(outer.rstrip("/") + "/") else None
         try:
             dest = self.rpath(root)
-            rc, data, err = await self.agent("prep", "--dir", dest, timeout=30)
-            if data.get("prep") == "occupied" and root not in self.moved and C.copy_root(self.w) != C.COPY_ROOT:
+            within = ("--outer", self.rpath(outer)) if outer else ()
+            rc, data, err = await self.agent("prep", "--dir", dest, *within, timeout=30)
+            held = outer if data.get("outer") else root
+            if data.get("prep") == "occupied" and held not in self.moved and C.copy_root(self.w) != C.COPY_ROOT:
                 # the worker's own checkout at the same path stays untouched; the copy goes elsewhere
                 # 같은 경로의 일꾼 자신의 작업은 그대로 두고, 사본은 다른 곳에
-                self.moved[root] = C.COPY_ROOT + root
+                self.moved[held] = C.COPY_ROOT + held
                 self.save()
-                log(self.name, root, "holds the worker's own files; the copy goes to", self.moved[root])
+                log(self.name, held, "holds the worker's own files; the copy goes to", self.moved[held])
                 dest = self.rpath(root)
-                rc, data, err = await self.agent("prep", "--dir", dest, timeout=30)
+                within = ("--outer", self.rpath(outer)) if outer else ()
+                rc, data, err = await self.agent("prep", "--dir", dest, *within, timeout=30)
             if data.get("prep") == "occupied":
                 self.ready[root] = "occupied"
                 log(self.name, root, "is occupied by files that are not a swarm copy; set root for this worker")
@@ -1436,7 +1449,7 @@ class Daemon:
                         (st.startswith("failed") and time.time() - n.ready_t.get(root, 0) > 120):
                     if st == "ready":
                         n.ready[root] = "deps changed"
-                    asyncio.ensure_future(n.prepare(root, req.get("settings", {})))
+                    asyncio.ensure_future(n.prepare(root, req.get("settings", {}), req.get("outer")))
             if not n.master:
                 if not root and req["kind"] != "docker":
                     # no project, so no copy there to run in / 프로젝트가 없으니 거기엔 돌 사본도 없다
@@ -1679,6 +1692,9 @@ class Daemon:
                     await send(w, {"op": "install", "queued": ok, "spec": self.specs.get(msg.get("tool"))})
                 elif op == "rmcopy":
                     await send(w, await self.rmcopy(msg.get("node"), msg.get("root")))
+                elif op == "tidy":
+                    await self.tidy()   # housekeeping now, not in 10 minutes / 10분 뒤가 아니라 지금 정리
+                    await send(w, {"op": "tidy", "ok": True})
                 elif op == "fetch":
                     await send(w, await self.fetch(msg.get("node"), msg.get("root"), msg.get("paths") or []))
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -2038,6 +2054,7 @@ class Daemon:
         rc, data, err = await n.agent("rmcopy", "--dir", n.rpath(root), timeout=300)
         C.mark_builds_gone(n.name, root)
         n.used_roots.pop(root, None)
+        n.worktrees.discard(root)
         n.moved.pop(root, None)
         n.ready.pop(root, None)
         n.deps.pop(root, None)
@@ -2118,19 +2135,29 @@ class Daemon:
         """Every 10 minutes: orphans on workers, copies unused for copy_keep_days. / 10분마다: 고아, 오래된 사본"""
         while True:
             await asyncio.sleep(600)
-            keep = self.cfg["limits"]["copy_keep_days"] * 86400
-            for n in list(self.workers.values()):
-                if not n.connected:
-                    continue
-                try:
-                    await n.agent("reap", timeout=30)
-                    for root, t in list(n.used_roots.items()):
-                        if time.time() - t > keep and not any(j["root"] == root and j["node"] == n.name
-                                                              for j in self.jobs.values()):
-                            log(n.name, "dropping unused copy of", root)
-                            await self.rmcopy(n.name, root)
-                except Exception as e:
-                    log("housekeeping", n.name, e)
+            await self.tidy()
+
+    async def tidy(self):
+        """Orphans on workers; copies unused for copy_keep_days, and those of worktrees gone here (agents' worktrees
+        come and go). / 일꾼의 고아. copy_keep_days 동안 쓰지 않은 사본, 그리고 여기서 사라진 워크트리의 사본 (에이전트의
+        워크트리는 생겼다 사라진다)."""
+        keep = self.cfg["limits"]["copy_keep_days"] * 86400
+        for n in list(self.workers.values()):
+            if not n.connected:
+                continue
+            try:
+                await n.agent("reap", timeout=30)
+                for root, t in list(n.used_roots.items()):
+                    if any(j["root"] == root and j["node"] == n.name for j in self.jobs.values()):
+                        continue
+                    if time.time() - t > keep:
+                        log(n.name, "dropping unused copy of", root)
+                        await self.rmcopy(n.name, root)
+                    elif root in n.worktrees and not os.path.isdir(root):
+                        log(n.name, "dropping the copy of a worktree gone here:", root)
+                        await self.rmcopy(n.name, root)
+            except Exception as e:
+                log("housekeeping", n.name, e)
 
     def status(self):
         return {"op": "status", "pid": os.getpid(), "since": round(time.time() - self.started),

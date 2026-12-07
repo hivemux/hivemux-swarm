@@ -25,8 +25,10 @@ send = [
   "docker build", "docker run", "docker compose up", "docker-compose up", "docker buildx build",
 ]
 
-# kinds: which patterns are long-running (placed once, ports relayed) and which are Docker
-# 종류: 어느 패턴이 오래 도는 것 (한 번 배정, 포트 중계) 이고 어느 것이 Docker 인지
+# kinds: which patterns are long-running (placed once, ports relayed) and which are Docker; a command that is also
+# a build below (vite build) is not long-running
+# 종류: 어느 패턴이 오래 도는 것 (한 번 배정, 포트 중계) 이고 어느 것이 Docker 인지. 아래의 빌드이기도 한 명령
+# (vite build) 은 오래 도는 것이 아니다
 long = ["npm run dev", "npm start", "pnpm dev", "pnpm run dev", "yarn dev", "bun run dev", "bun dev",
         "npx next dev", "next dev", "vite", "npx vite", "python -m http.server", "python3 -m http.server"]
 docker = ["docker build", "docker run", "docker compose up", "docker-compose up", "docker buildx build"]
@@ -39,7 +41,8 @@ docker = ["docker build", "docker run", "docker compose up", "docker-compose up"
 # tsc --noEmit, go build ./... 는 남기는 것이 없다.
 outputs = ["npm run build*", "pnpm build", "pnpm run build*", "yarn build", "yarn run build*", "bun run build*",
            "npx tsc", "tsc", "cargo build", "go build", "make", "cmake --build", "swift build", "mvn package",
-           "mvn install", "gradle build", "./gradlew build", "dotnet build", "xcodebuild"]
+           "mvn install", "gradle build", "./gradlew build", "dotnet build", "xcodebuild", "vite build",
+           "npx vite build"]
 
 # commands that use a build's outputs: when the build home is a worker they run there (so does a command naming a
 # path inside one of output_dirs below, such as out/app). A project adds more with [commands] uses = [...];

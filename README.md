@@ -27,7 +27,10 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
   CocoaPods), and those under `examples/`, `docs/` and the like, only when a job that needs them comes. A failed
   install keeps only the jobs that need it (in its folder, above it, or below it; Bundler's and mix's only the jobs
   that use them) off that worker. `node_modules`, `target`, `.venv` and the like are never copied; each computer has
-  its own.
+  its own. A linked git worktree (`git worktree add`: a hivemux team's `.hivemux/worktrees/*`, Claude's
+  `.claude/worktrees/*`) is a project of its own, with its own copy, installs and build home, and the settings and
+  on/off of the project it lies in (or of its main checkout's); the project's copy leaves worktrees out. A worktree's
+  copy goes soon after the worktree is gone on the master, and like any copy after `copy_keep_days` unused.
 - **The same job as here**: a job on a worker gets the environment of Claude's shell (`settings.json` `env`,
   `DATABASE_URL`, ...; not this Mac's own `PATH`, `HOME`, toolchain settings such as `JAVA_HOME`, `CC`, `LDFLAGS`,
   `RUSTC_WRAPPER`, nor any value naming a path that exists on this Mac outside the project; `/app` of a URL and
@@ -41,7 +44,13 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
   need git history, which copies lack, unless `--allow-no-vcs`), `jest -o`/`--changedSince`, or that run in the
   background with `&` (`run --on NAME` refuses those: what they start would end with the line there); outside a git
   project, also `-u` snapshot updates and `--fix`; and, through the hook, a line with `cd`, since Claude Code follows
-  the folder of what it ran.
+  the folder of what it ran. When such a line is a plain chain of simple commands (`&&`, `||`, `;`, `|`) with one
+  heavy command, the hook sends only that one out, with its own redirects outside: `mkdir -p out && npx vite build >
+  out/build.txt 2>&1; echo $?` becomes `mkdir -p out && hivemux-swarm run -c 'npx vite build' > out/build.txt 2>&1;
+  echo $?`, so the rest runs here as written and the output lands in the master's file. The line stays here whole
+  when the command takes input (a pipe into it, `<`), comes after a `cd`, would stay here by itself, is a dev server,
+  when the line has two heavy commands or anything less plain (`$(...)`, a subshell, a variable), or when another
+  command of it uses a build's outputs.
 - **What comes back**: in a git project, what a job on a worker changed in the sources comes back after it: the
   synced files it changed, renamed or deleted, and new files git does not ignore (generated code, a Prisma client
   outside `node_modules`, `.d.ts` files next to the sources, `go generate`, snapshots written by `-u`, `--fix`).
