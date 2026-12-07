@@ -239,6 +239,8 @@ class Worker(Node):
         self.ready_said = {}         # project root -> a failure as people read it / 사람이 읽는 실패 이유
         self.ready_t = {}
         self.deps = {}               # project root -> {lock: hash} installed / 설치한 잠금 파일 해시
+        self.deps_bad = {}           # project root -> {lock: [hash, why (English), why as people read it, time]}
+        self.deps_busy = set()       # (root, lock) being installed / 설치 중
         self.syncing = {}            # project root -> (start time, future) / 진행 중인 sync
         self.installing = {}         # spec -> "queued" | "installing" | "failed: why" | "done" (English)
         self.install_said = {}       # spec -> a failure as people read it / 사람이 읽는 실패 이유
@@ -547,6 +549,7 @@ class Worker(Node):
                 self.moved.pop(root, None)
                 self.ready.pop(root, None)
                 self.deps.pop(root, None)
+                self.deps_bad.pop(root, None)
         self.layout = 2
         self.save()
 
@@ -672,8 +675,10 @@ class Worker(Node):
             self.wake.set()
 
     # ---------------------------------------------------------- tools / 도구
-    def tool_ok(self, tool):
-        """'' when the worker can run this tool like the master, else why not. / 마스터처럼 쓸 수 있으면 ''"""
+    def tool_ok(self, tool, root=None):
+        """'' when the worker can run this tool like the master, else why not. root: the project, whose own Python
+        (uv, Poetry) makes python3's minor version not matter. / 마스터처럼 쓸 수 있으면 ''. root: 프로젝트. 그 자신의
+        Python (uv, Poetry) 이 있으면 python3 의 작은 버전은 상관없다."""
         mine = self.d.master.tools.get(tool)
         theirs = self.tools.get(tool)
         spec = self.d.specs.get(tool)
@@ -688,7 +693,9 @@ class Worker(Node):
             return _("needs %s", spec)
         if not theirs:
             return _("no %s", tool)
-        a, b = C.version_key(tool, mine and mine.get("version")), C.version_key(tool, theirs.get("version"))
+        loose = tool == "python3" and root and C.own_python(self.d.deps_list(root) or [])
+        a = C.version_key(tool, mine and mine.get("version"), loose)
+        b = C.version_key(tool, theirs.get("version"), loose)
         if mine and a and b and a != b:
             return _("%s %s here, %s on master", tool, theirs.get("version"), mine.get("version"))
         return ""
@@ -927,12 +934,26 @@ class Worker(Node):
         self.ready_t[root] = time.time()
 
     async def install_deps(self, root):
-        dest = self.rpath(root)
-        done = self.deps.setdefault(root, {})
-        for lock, d, cmd, h in C.deps_of(root):
+        """The installs a copy makes before its first job (deps_upfront). One that fails keeps only the jobs that need
+        it off this worker (deps_block). 사본이 첫 작업 전에 하는 설치. 실패한 것은 그것이 필요한 작업만 이 일꾼에서 뺀다."""
+        deps = await asyncio.get_event_loop().run_in_executor(None, C.deps_of, root)
+        for ent in deps:
+            b = self.deps_bad.get(root, {}).get(ent[0])
+            if C.deps_upfront(ent[0], ent[2]) and self.deps.get(root, {}).get(ent[0]) != ent[3] and \
+                    not (b and b[0] == ent[3] and time.time() - b[3] < 600):   # failed lately: tried later
+                await self.install_one(root, ent)
+        self.save()
+
+    async def install_one(self, root, ent):
+        """One dependency install in the copy; its result is kept per lock file. / 사본에서 의존성 설치 하나. 결과는 잠금 파일마다"""
+        lock, d, cmd, h = ent
+        if (root, lock) in self.deps_busy:
+            return
+        self.deps_busy.add((root, lock))
+        try:
             tool = C.tools_for(cmd.split()[0])
             for t in tool:
-                bad = self.tool_ok(t)
+                bad = self.tool_ok(t, root)
                 if bad and self.d.cfg["install"]["mode"] in ("on-demand", "eager"):
                     self.request_install(t)
                 # an install on its way (or a check that it is there): wait for it rather than fail and wait for the
@@ -940,22 +961,54 @@ class Worker(Node):
                 spec = self.d.specs.get(t)
                 while bad and spec and self.installing.get(spec) in ("queued", "installing") and self.connected:
                     await asyncio.sleep(1)
-                    bad = self.tool_ok(t)
+                    bad = self.tool_ok(t, root)
                 if bad:
                     raise RuntimeError(_("%s needs %s first (%s)", cmd.split()[0], t, bad))
             env = C.spec_env(self.d.specs.get(t) for t in tool)
             sub = os.path.dirname(lock)   # client/package-lock.json fills client/node_modules
-            rc, data, err = await self.agent("deps", "--dir", dest + ("/" + sub if sub else ""), "--hash", h,
-                                             "--check", os.path.relpath(d, sub or "."), "--env", json.dumps(env),
+            rc, data, err = await self.agent("deps", "--dir", self.rpath(root) + ("/" + sub if sub else ""), "--hash",
+                                             h, "--check", os.path.relpath(d, sub or "."), "--env", json.dumps(env),
                                              "--", cmd, timeout=1800)
+            if rc == 255 and not self.connected:
+                return   # the connection went: tried again when it is back / 연결이 끊겼다: 돌아오면 다시
             if rc != 0:
                 raise RuntimeError(_("%s failed on %s: %s", cmd, self.name, err.strip()[-300:]))
-            done[lock] = h
-        self.save()
+            self.deps.setdefault(root, {})[lock] = h
+            self.deps_bad.get(root, {}).pop(lock, None)
+            log(self.name, "deps", lock, "installed for", root)
+        except Exception as e:
+            en, said = failed(e)
+            self.deps_bad.setdefault(root, {})[lock] = [h, en, said, time.time()]
+            log(self.name, "deps", lock, "for", root, en)
+        finally:
+            self.deps_busy.discard((root, lock))
+            self.save()
+            self.d.kick()
 
-    def deps_current(self, root):
-        have = self.deps.get(root, {})
-        return all(have.get(lock) == h for lock, _x, _x, h in C.deps_of(root))
+    def deps_current(self, root, deps):
+        """The installs made before the first job are there for these lock files (or failed for them lately).
+        첫 작업 전의 설치가 이 잠금 파일들로 되어 있다 (또는 최근에 실패했다)."""
+        have, bad = self.deps.get(root, {}), self.deps_bad.get(root, {})
+        return all(have.get(lock) == h or (lock in bad and bad[lock][0] == h and time.time() - bad[lock][3] < 600)
+                   for lock, _x, cmd, h in deps if C.deps_upfront(lock, cmd))
+
+    def deps_block(self, root, deps, req):
+        """Why a job cannot run in this copy yet for its dependencies, and whether that lasts; ("", False) when
+        it can. An install it needs that is not there starts now. / 의존성 때문에 작업이 아직 이 사본에서 돌 수 없는
+        이유와 그것이 계속되는지. 돌 수 있으면 ("", False). 필요한데 없는 설치는 지금 시작한다."""
+        have, bad = self.deps.get(root, {}), self.deps_bad.get(root, {})
+        for ent in C.deps_needed(deps, root, req.get("cwd"), req.get("tools") or []):
+            lock, _d, cmd, h = ent
+            if have.get(lock) == h:
+                continue
+            folder = os.path.dirname(lock) or "."
+            b = bad.get(lock)
+            if b and b[0] == h and time.time() - b[3] < 600:
+                return _("dependencies in %s failed: %s", folder, b[2]), True
+            if (root, lock) not in self.deps_busy:
+                asyncio.ensure_future(self.install_one(root, ent))
+            return _("installing dependencies: %s in %s", cmd, folder), False
+        return "", False
 
     # ---------------------------------------------------------- forwards / 포워딩
     async def forward(self, spec):
@@ -1132,6 +1185,10 @@ class Daemon:
         self.started = time.time()
         self.code = C.code_version()  # the code this one runs; C.agent_body() is read now too / 이 프로세스가 도는 코드
         C.agent_body()
+        self.clients = 0             # client connections open now / 지금 열린 클라이언트 연결
+        self._deps = {}              # project root -> (time, C.deps_of) / 프로젝트의 의존성 설치 목록
+        self._deps_reading = set()
+        self.renewing = False        # stopping to start again with new code / 새 코드로 다시 뜨려고 멈추는 중
         self.my = C.host_addrs()     # where this master can be reached / 이 마스터에 닿는 주소들
 
     def kick(self):
@@ -1303,6 +1360,7 @@ class Daemon:
         # builds and tests prefer the computer of the last build: its caches are warm / 빌드와 테스트는 마지막 빌드의
         # 컴퓨터를 좋아한다: 캐시가 데워져 있다
         bh = (C.build_home(root) or {}) if root and req["kind"] == "short" and not follow else {}
+        deps = self.deps_list(root) if root else []
         for n in nodes:
             if req.get("on") and n.name != req["on"]:
                 continue
@@ -1325,7 +1383,8 @@ class Daemon:
                 # start the copy now, whatever else keeps this worker out for the moment
                 # 다른 이유로 지금은 못 쓰더라도 사본은 지금 시작한다
                 st = n.ready.get(root)
-                if st in (None, "deps changed") or (st == "ready" and not n.deps_current(root)) or \
+                if st in (None, "deps changed") or (st == "ready" and deps is not None and
+                                                    not n.deps_current(root, deps)) or \
                         (st.startswith("failed") and time.time() - n.ready_t.get(root, 0) > 120):
                     if st == "ready":
                         n.ready[root] = "deps changed"
@@ -1347,7 +1406,7 @@ class Daemon:
                 else:
                     bad = ""
                     for t in req.get("tools", []):
-                        bad = n.tool_ok(t)
+                        bad = n.tool_ok(t, root)
                         if bad:
                             if cfg["install"]["mode"] in ("on-demand", "eager"):
                                 n.request_install(t)
@@ -1363,6 +1422,16 @@ class Daemon:
                     if n.ready.get(root) == "occupied":
                         never[n.name] = why[n.name]
                     continue
+                if root and req["kind"] != "docker":
+                    if deps is None:   # read in a moment / 곧 읽힌다
+                        why[n.name] = _("copy %s", copy_word("preparing"))
+                        continue
+                    bad, lasting = n.deps_block(root, deps, req)
+                    if bad:
+                        why[n.name] = bad
+                        if lasting:
+                            never[n.name] = bad
+                        continue
                 if not n.slot():
                     asyncio.ensure_future(n.grow())
                     why[n.name] = _("connections full")
@@ -1392,6 +1461,25 @@ class Daemon:
             return None, {"failed": _("the outputs of `%s` are on %s (%s); %s", bhome.get("cmd") or "?", follow,
                                       _("%s has been busy for %ds", follow, waited), _("build again"))}
         return (best[1] if best else None), why
+
+    def deps_list(self, root):
+        """C.deps_of(root), read off the event loop: the last list (refreshed in the background after 5 s), or None
+        before the first. / 이벤트 루프 밖에서 읽은 C.deps_of(root): 마지막 목록 (5초 뒤 뒤에서 새로), 처음엔 None."""
+        ent = self._deps.get(root)
+        if (not ent or time.time() - ent[0] > 5) and root not in self._deps_reading:
+            self._deps_reading.add(root)
+            fut = asyncio.get_event_loop().run_in_executor(None, C.deps_of, root)
+
+            def got(f):
+                self._deps_reading.discard(root)
+                try:
+                    self._deps[root] = (time.time(), f.result())
+                except Exception as e:
+                    log("deps of", root, e)
+                    self._deps[root] = (time.time(), [])
+                self.kick()
+            fut.add_done_callback(got)
+        return ent[1] if ent else None
 
     def give_cores(self, n, est):
         """Cores a job may use: its estimate, more when the computer is idle (up to half of it); never more than the
@@ -1811,6 +1899,7 @@ class Daemon:
         n.moved.pop(root, None)
         n.ready.pop(root, None)
         n.deps.pop(root, None)
+        n.deps_bad.pop(root, None)
         n.save()
         return {"op": "rmcopy", "ok": rc == 0, "data": data}
 

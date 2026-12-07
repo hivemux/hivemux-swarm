@@ -757,6 +757,10 @@ def cmd_deps(args):
     d, h = os.path.expanduser(o["dir"]), o["hash"]
     cmd = " ".join(rest) if len(rest) != 1 else rest[0]
     stamp = os.path.join(d, o.get("check", ""), ".hivemux-swarm-deps") if o.get("check") else None
+    if not os.path.isdir(d):
+        sys.stderr.write(_("swarm: no folder %s on this worker", d) + "\n")
+        print(json.dumps({"deps": "failed", "exit": 1}))
+        return 1
     with Lock("deps-" + hashlib.sha1(d.encode()).hexdigest()):
         if stamp and os.path.isfile(stamp):
             with open(stamp) as f:

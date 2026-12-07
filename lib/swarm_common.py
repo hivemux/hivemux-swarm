@@ -478,16 +478,28 @@ DEPS = [
 ]
 # folders not searched for lock files: what installs fill, and other people's code / 잠금 파일을 찾지 않는 폴더
 DEPS_SKIP = {"deps", "_build", "vendor", ".bundle"}
+# installs only the jobs that use these tools need (a Gemfile for CocoaPods in a React Native app): made when such a
+# job comes, and a failure keeps only those jobs here / 이 도구를 쓰는 작업만 필요한 설치 (React Native 앱의 CocoaPods 용
+# Gemfile): 그런 작업이 올 때 하고, 실패해도 그 작업만 여기 남는다
+DEPS_FOR = {"bundle install": {"bundle", "rake"}, "mix deps.get": {"mix"}}
+# folders of examples and docs: their installs are made only for a job inside them
+# 예제와 문서 폴더: 그 설치는 그 안의 작업을 위해서만 한다
+EXAMPLE_DIRS = {"examples", "example", "samples", "sample", "demo", "demos", "docs", "doc", "website", "fixtures",
+                "testdata"}
 _deps_seen = {}
 
 
 def deps_of(root):
     """[(lock file, folder, command, hash)] for the dependency installs a project needs on a worker, paths relative
-    to root: at the root and in folders up to two levels down (client/, packages/api/), each folder once.
-    프로젝트가 일꾼에서 필요한 의존성 설치들. root 와 그 아래 두 단계까지의 폴더에서, 폴더마다 한 번."""
+    to root: at the root and in folders up to two levels down (client/, packages/api/), each folder once; only lock
+    files a copy gets (not in a folder git ignores).
+    프로젝트가 일꾼에서 필요한 의존성 설치들. root 와 그 아래 두 단계까지의 폴더에서, 폴더마다 한 번. 사본에 가는
+    잠금 파일만 (git 이 무시하는 폴더의 것은 아니다)."""
     hit = _deps_seen.get(root)
     if hit and time.time() - hit[0] < 5:
         return hit[1]
+    git = git_root(root) is not None
+    skip = set(NEVER_SEND) | DEPS_SKIP | (set() if git else set(output_dirs()))
     subs = [""]
     for sub in subs:
         if sub.count("/") >= 2:
@@ -499,21 +511,57 @@ def deps_of(root):
         for n in names:
             rel = sub + n + "/"
             p = os.path.join(root, rel)
-            if n.startswith(".") or n in NEVER_SEND or n in DEPS_SKIP or rel.startswith(NEVER_SEND_PATHS) or \
+            if n.startswith(".") or n in skip or rel.startswith(NEVER_SEND_PATHS) or \
                     not os.path.isdir(p) or os.path.islink(p[:-1]) or os.path.exists(os.path.join(p, ".git")):
                 continue
             subs.append(rel)
-    out = []
+    found = []
     for sub in subs:
         seen_dirs = set()
         for lock, d, cmd in DEPS:
-            p = os.path.join(root, sub, lock)
-            if os.path.isfile(p) and d not in seen_dirs:
-                with open(p, "rb") as f:
-                    h = hashlib.sha256(f.read()).hexdigest()[:16]
-                out.append((sub + lock, sub + d, cmd, h))
+            if os.path.isfile(os.path.join(root, sub, lock)) and d not in seen_dirs:
+                found.append((sub + lock, sub + d, cmd))
                 seen_dirs.add(d)
+    if git and found:
+        # what git ignores is not in the copy / git 이 무시하는 것은 사본에 없다
+        sent = set(_git_files(root, "--cached", "--others", "--exclude-standard", "--", *[f[0] for f in found]) or [])
+        found = [f for f in found if f[0] in sent]
+    out = []
+    for lock, d, cmd in found:
+        try:
+            with open(os.path.join(root, lock), "rb") as f:
+                h = hashlib.sha256(f.read()).hexdigest()[:16]
+        except OSError:
+            continue
+        out.append((lock, d, cmd, h))
     _deps_seen[root] = (time.time(), out)
+    return out
+
+
+def deps_upfront(lock, cmd):
+    """True for an install a copy makes before its first job: not one only some tools need, nor one of examples.
+    사본이 첫 작업 전에 하는 설치면 True: 일부 도구만 필요한 것도, 예제의 것도 아니다."""
+    return cmd not in DEPS_FOR and not set(lock.split("/")[:-1]) & EXAMPLE_DIRS
+
+
+def deps_needed(deps, root, cwd, tools):
+    """The installs (entries of deps_of) a job in cwd with these tools needs: those of its folder and the folders
+    above, and those of the folders below (not examples); Bundler's and mix's only for jobs that use them.
+    cwd 에서 이 도구들로 도는 작업에 필요한 설치: 그 폴더와 위 폴더의 것, 그리고 아래 폴더의 것 (예제는 아니다).
+    Bundler 와 mix 의 것은 그것을 쓰는 작업에만."""
+    rel = os.path.relpath(os.path.realpath(cwd), os.path.realpath(root)) if cwd else "."
+    rel = "" if rel == "." else rel
+    out = []
+    for ent in deps:
+        lock, _d, cmd, _h = ent
+        folder = os.path.dirname(lock)
+        above = folder == "" or rel == folder or rel.startswith(folder + "/")
+        below = (rel == "" or folder.startswith(rel + "/")) and deps_upfront(lock, cmd)
+        if not (above or below):
+            continue
+        if cmd in DEPS_FOR and not DEPS_FOR[cmd] & set(tools or []):
+            continue
+        out.append(ent)
     return out
 
 
@@ -1775,13 +1823,20 @@ def major(v):
 MINOR_MATTERS = {"python3", "swift", "go"}
 
 
-def version_key(tool, v):
+def version_key(tool, v, loose=False):
     """The part of a version two computers must share to run the tool's jobs alike: major.minor for python3,
-    swift and go, the major for the rest. / 두 컴퓨터가 같아야 하는 버전의 앞부분."""
+    swift and go, the major for the rest (loose: the major for all). / 두 컴퓨터가 같아야 하는 버전의 앞부분 (loose: 모두 큰 버전)."""
     m = re.match(r"(\d+)\.(\d+)", v or "")
-    if tool in MINOR_MATTERS and m:
+    if tool in MINOR_MATTERS and m and not loose:
         return "%s.%s" % m.groups()
     return major(v)
+
+
+def own_python(deps):
+    """True when a project's installs (deps_of) make its own Python environment (uv, Poetry): its jobs run with
+    the interpreter that picks, not the worker's python3. / 프로젝트의 설치가 자신의 Python 환경을 만들면 (uv, Poetry)
+    True: 작업은 일꾼의 python3 가 아니라 그것이 고른 인터프리터로 돈다."""
+    return any(os.path.basename(lock) in ("uv.lock", "poetry.lock") for lock, _d, _c, _h in deps)
 
 
 def spec_env(specs):
