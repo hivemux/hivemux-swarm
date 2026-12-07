@@ -34,24 +34,31 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
   `-u` snapshot updates and `--fix`; and, through the hook, a line with `cd`, since Claude Code follows the folder
   of what it ran.
 - **What comes back**: in a git project, what a job on a worker changed in the sources comes back after it: the
-  synced files it changed or deleted, and new files git does not ignore (generated code, a Prisma client outside
-  `node_modules`, `.d.ts` files next to the sources, `go generate`, snapshots written by `-u`, `--fix`). The agent
-  compares the copy with what was synced (the file list and each file's time and size), so only those files travel.
-  A file you changed on the master meanwhile is kept, and a short note names it. Build output git ignores
-  (`dist/`, `target/`, `.next/`, `build/`, `.build/`, `node_modules`) stays where it was made.
-- **Builds** go to workers like tests. The computer of a project's last build is its build home
-  (`build-homes.json`); a build on the master makes the master the home again. Commands that use the outputs follow
-  it there: `./target/...`, `node dist/...`, `npm start`, `npm run start|preview|serve`, `cargo run`, `swift run`,
-  `go run`, `python -m http.server`, and any command naming a path in one of the project's ignored output folders
-  (`uses` in [share/commands.toml](share/commands.toml); `[commands] uses` adds more). Their ports and output come
-  back as for any job. The next build or test of the project prefers the build home when it fits, so its caches
-  are reused. When the home is offline or its copy is gone, the last build runs again first, wherever the command
-  lands; when it is only busy, the command waits for it up to `queue_wait_s`. Never on old outputs of another
-  computer. Output folders git tracks (a committed `dist/`) are not sent over the build home's newer ones.
-- **Apps**: `open` of an `.app` (or of a path in an output folder) built on a worker brings only that back and
-  opens it on the master's screen, when the worker has the master's CPU type (`uname -m`); otherwise the project
-  is built on the master first. Xcode builds for the simulator or the Mac go out with `-derivedDataPath` inside the
-  copy (`.hivemux/swarm/DerivedData`, unless the command names one), so `open` finds the app.
+  synced files it changed, renamed or deleted, and new files git does not ignore (generated code, a Prisma client
+  outside `node_modules`, `.d.ts` files next to the sources, `go generate`, snapshots written by `-u`, `--fix`).
+  The agent compares the copy with what was synced (the file list and each file's time and size), so only those
+  files travel, and they are put in place at once. A file you changed on the master meanwhile is kept, and a short
+  note names it. Build output git ignores (`dist/`, `target/`, `.next/`, `build/`, `.build/`, `node_modules`) stays
+  where it was made, and so do new files inside submodules and programs built for another OS or CPU (each named in
+  a note).
+- **Builds** go to workers like tests. The computer of a project's last build that ended well (exit 0) is its build
+  home (`build-homes.json`); a build on the master makes the master the home again. Builds are the `outputs`
+  patterns in [share/commands.toml](share/commands.toml); `make` counts only with no target or `all`, `build`,
+  `release`, `debug`. Commands that use the outputs follow the home: `./target/...`, `node dist/...`, `npm start`,
+  `npm run start|preview|serve`, `cargo run`, `swift run`, `go run`, `python -m http.server` (`uses`;
+  `[commands] uses` adds more), and commands naming a path inside an output folder (`output_dirs`: `dist/`,
+  `build/`, `out/`, `target/`, ... that git tracks nothing in, plus Xcode's derived path). `[commands] remove` keeps
+  a command here. Their ports and output come back as for any job. The next build or test of the project prefers
+  the build home when it fits, so its caches are reused. When the home is offline, gone, or busy past
+  `queue_wait_s`, a command that needs its outputs fails at once with ``the outputs of `<build>` are on <worker>
+  (...); build again``, and Claude runs the build again; swarm never rebuilds by itself, and never runs on old outputs
+  of another computer. Through the hook, a line that uses them but has to stay here (a `cd`, a redirect) is refused
+  with the same advice.
+- **Apps**: `open` of an `.app` or a program in an output folder built on a worker brings only that back and opens it
+  on the master's screen, when the worker runs macOS on the master's CPU type; otherwise, for anything else in an
+  output folder (a page needs the files around it), and over an app the master built itself, it says to build here.
+  Xcode builds for the simulator or the Mac go out with `-derivedDataPath` inside the copy
+  (`.hivemux/swarm/DerivedData`, unless the command names one), so `open` finds the app.
 - **Tools**: a tool missing on a worker is installed there the way it is installed on the master (Homebrew,
   mise, rustup, cargo, npm -g, uv, pipx), in the background; meanwhile the job runs elsewhere.
 - **Dev servers** stay on the computer they started on; their ports open on the master's `localhost` (and with
@@ -190,7 +197,8 @@ remove = ["npm run dev"]    # keep these here
 uses = ["./bin/server"]     # more commands that use build outputs: they follow the build home
 
 [results]
-paths = ["coverage", "test-results"]   # brought back after a run, ignored or not (cleared on the worker before it)
+paths = ["coverage", "test-results"]   # brought back after a run, ignored or not (cleared on the worker before it;
+                                       # a path git tracks files in is synced and comes back as changed files)
 
 [ports]
 needs = [5432, 6379]        # master ports a worker must reach as localhost (your database)
