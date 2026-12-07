@@ -146,6 +146,7 @@ def panel(p, n, state, w, me):
     else:
         L.append(lab("jobs") + p.fg("faint", _("none")))
     for root, s in sorted((n.get("ready") or {}).items()):
+        s = s or "starting"
         if s != "ready":
             bad = s.startswith("failed") or s == "occupied"
             L.append("  " + p.fg("amber" if bad else "honey", ("!" if bad else "↻") + " " +

@@ -33,6 +33,9 @@ echo "== setup ($T)"
 # 알림 파일은 ~/.config 대신 $T 아래, 로그인 항목 없음, 알림 포트도 따로
 export HIVEMUX_SWARM_TEST_BEACON_DIR="$T/beacon"
 mkdir -p "$T/home/config" && printf '[master]\nbeacon_port = 47399\n' > "$T/home/config/config.toml"
+# an upload cut short earlier left half an agent on pc2 / 앞서 끊긴 전송이 pc2 에 에이전트 반쪽을 남겼다
+AR=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(C.agent_remote({}), len(C.agent_body()))' "$HERE/../lib")
+mkdir -p "$(dirname "$T/home_1/${AR% *}")" && head -c 1000 "$HERE/../agent/hivemux-swarm-agent" > "$T/home_1/${AR% *}"
 for i in 2 3; do
   "$S" add 127.0.0.1 --name pc$i --port 230$((i-1)) --identity "$T/client_key" --root "$T/pc$i" "${SSH_OPTS[@]}" >/dev/null
 done
@@ -69,6 +72,7 @@ npm install --package-lock-only -s >/dev/null 2>&1
 "$S" run -c 'npm test' >/dev/null 2>&1; sleep 3   # starts the copies / 사본을 시작한다
 
 echo "== run"
+check "a cut-short agent on a worker is sent again" "[ \$(wc -c < $T/home_1/${AR% *}) -eq ${AR#* } ]"
 out=$("$S" run --on pc2 -c 'npm test' 2>&1); rc=$?
 check "runs on a worker, exit 0" "[ $rc = 0 ]"
 check "worker paths shown as master paths" "echo \"\$out\" | grep -q \"test in $(cd $P && pwd -P)\""
@@ -114,6 +118,11 @@ check "the scheduler hit no errors serving clients" "! grep -q 'serve: Traceback
 check "a client that leaves takes its request out of the line" "grep -q 'client left the line' $T/home/data/swarmd.log"
 out=$("$S" run -c 'npm test' 2>&1); rc=$?
 check "  ...and the project's next job runs" "[ $rc = 0 ]"
+chmod 000 package-lock.json
+"$S" run -c 'npm test' >/dev/null 2>&1 & bg=$!
+for i in $(seq 1 30); do kill -0 $bg 2>/dev/null || break; sleep 1; done
+kill $bg 2>/dev/null; wait $bg; rc=$?; chmod 644 package-lock.json
+check "a lock file the scheduler cannot read: the job runs anyway" "[ $rc = 0 ]"
 
 echo "== a project path with a space"
 SP="$T/my proj"; mkdir -p "$SP" && cd "$SP" && git init -q && echo 'echo spaced-ok' > run.sh && touch .hivemux-swarm.toml
@@ -271,6 +280,10 @@ cd "$P"; "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1; rc=$?
 check "  ...and runs there" "[ $rc = 0 ]"
 code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{"token":"wrong","addrs":{}}' http://127.0.0.1:47399/beacon)
 check "a beacon with a wrong token is refused" "[ $code = 403 ]"
+c1=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '[]' http://127.0.0.1:47399/beacon)
+c2=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -d '{"token":"\u00e9","addrs":{}}' http://127.0.0.1:47399/beacon)
+c3=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST --data-binary $'{"token":"\xc3\xa9"}' http://127.0.0.1:47399/beacon)
+check "  ...and one that is not an object, or a token not in ASCII, gets an answer" "[ $c1 = 400 ] && [ $c2 = 403 ] && [ $c3 = 403 ]"
 # another machine at pc3's address: a different host key / pc3 주소에 다른 기계: 호스트 키가 다르다
 "$S" daemon stop >/dev/null
 cp "$T/home/data/known_hosts" "$T/known.bak"
@@ -329,6 +342,90 @@ PY
 sleep 1; kill $mp 2>/dev/null; wait $mp 2>/dev/null
 check "join: a finish without the worker's secret is refused, and only the first counts" "[ \"$codes\" = '403 200 no' ] && grep -q 'me@127.0.0.1 answered' $J/m3"
 unset HIVEMUX_SWARM_PAIR_PORT HIVEMUX_SWARM_TEST_JOIN_DIR
+KH="$T/keyhome"; mkdir -p "$KH/.ssh"; printf 'ssh-ed25519 AAAAme me@laptop' > "$KH/.ssh/authorized_keys"
+KL=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_pair as P; print(P.key_line("ssh-ed25519 AAAAswarm hivemux-swarm@m"))' "$HERE/../lib")
+HOME="$KH" sh -c "$KL"; HOME="$KH" sh -c "$KL"
+check "the pasted line puts the key on a line of its own, once" "[ \"\$(cat $KH/.ssh/authorized_keys)\" = \"\$(printf 'ssh-ed25519 AAAAme me@laptop\\nssh-ed25519 AAAAswarm hivemux-swarm@m')\" ]"
+
+echo "== small parts"
+cd "$P"
+# py 'code' args...: Python with lib on the path and load(name, file) for the scripts without .py
+# py '코드' 인자...: lib 을 경로에 두고, .py 가 아닌 스크립트를 load(이름, 파일) 로 읽는 Python
+cat > "$T/py.py" <<'PY'
+import importlib.machinery as M, importlib.util as U, os, sys
+sys.path.insert(0, os.path.join(os.environ["SWARM_SRC"], "lib"))
+def load(n, p):
+    l = M.SourceFileLoader(n, p); m = U.module_from_spec(U.spec_from_loader(n, l)); l.exec_module(m); return m
+code, sys.argv = sys.argv[1], sys.argv[1:]
+exec(code)
+PY
+py() { SWARM_SRC="$HERE/.." python3 "$T/py.py" "$@"; }
+cat > "$T/toml.txt" <<'EOF'
+[[worker]]
+name = "a"
+ssh_opt = ["LocalCommand=echo [x"]
+
+[[worker]]
+name = "b"
+EOF
+check "a [ inside a quoted TOML value keeps the rest of the file" \
+  "py 'import swarm_common as C; sys.exit([w[\"name\"] for w in C.parse_toml(open(sys.argv[1]).read())[\"worker\"]] != [\"a\", \"b\"])' $T/toml.txt"
+mkdir -p "$T/cfgq/config" && printf '[master]\nreserve_cores = "2"\n' > "$T/cfgq/config/config.toml"
+check "a number written as text in config.toml is read as a number" \
+  "HIVEMUX_SWARM_HOME=$T/cfgq py 'import swarm_common as C; sys.exit(C.load_config()[\"master\"][\"reserve_cores\"] != 2)'"
+cat > "$T/ns.py" <<'PY'
+b = load("hs", sys.argv[1])
+n = {"name": "w", "connected": True, "m": {"cores": 1}, "ready": {"/p": None}, "jobs": [], "cpu_used": 0,
+     "cpu_cap": 1, "mem_used": 0, "mem_cap": 1}
+sys.exit(b.node_state(n)[0] != "setup" or "starting" not in "\n".join(b.status_plain({"nodes": [n], "queue": [], "ports": {}})))
+PY
+check "status with a copy that has no state yet" "py \"\$(cat $T/ns.py)\" $S"
+B="$T/brew"; mkdir -p "$B/Cellar/hivemux-swarm/0.1.3/libexec" "$B/opt" && touch "$B/Cellar/hivemux-swarm/0.1.3/libexec/hivemux-swarmd"
+ln -s ../Cellar/hivemux-swarm/0.1.3 "$B/opt/hivemux-swarm"
+out=$(py 'print(load("hs", sys.argv[1]).stable_path(sys.argv[2]))' "$S" "$B/opt/hivemux-swarm/libexec/hivemux-swarmd")
+check "the login item names Homebrew's opt path, not a version's" "echo \"\$out\" | grep -q '/brew/opt/hivemux-swarm/libexec/hivemux-swarmd\$'"
+cat > "$T/dk.py" <<'PY'
+import asyncio
+d = load("swarmd", sys.argv[1])
+async def main():
+    async def h(r, w):
+        await r.readuntil(b"\r\n\r\n")
+        body = b'{"message":"client version too old"}'
+        w.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        await w.drain()
+        w.close()
+    srv = await asyncio.start_unix_server(h, sys.argv[2])
+    print(await d.docker_published(sys.argv[2]))
+    srv.close()
+asyncio.run(main())
+PY
+out=$(py "$(cat "$T/dk.py")" "$HERE/../libexec/hivemux-swarmd" "$T/dk.sock" 2>&1)
+check "an error from a Docker engine is not a list of containers" "[ \"\$out\" = None ]"
+# reap: a job file from before a reboot names a group that may be someone else's now
+# reap: 재부팅 전 작업 파일의 그룹은 이제 남의 것일 수 있다
+RH="$T/reaphome"; mkdir -p "$RH/.cache/hivemux-swarm/jobs"; AGT="$HERE/../agent/hivemux-swarm-agent"
+gp=$(python3 -c 'import subprocess; print(subprocess.Popen(["sleep", "60"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)')
+dead=$(python3 -c 'import subprocess; p = subprocess.Popen(["true"]); p.wait(); print(p.pid)')
+printf '{"job":"old","pgid":%d,"agent":%d,"boot":"another boot","start":"x"}' $gp $dead > "$RH/.cache/hivemux-swarm/jobs/old.json"
+HOME="$RH" python3 "$AGT" reap >/dev/null
+check "reap leaves a group from before a reboot alone" "kill -0 $gp"
+HOME="$RH" py 'import json; a = load("agent", sys.argv[1]); g = int(sys.argv[3])
+open(sys.argv[2], "w").write(json.dumps({"job": "now", "pgid": g, "agent": int(sys.argv[4]), "boot": a.boot_id(), "start": a.started_at(g)}))' \
+  "$AGT" "$RH/.cache/hivemux-swarm/jobs/now.json" $gp $dead
+HOME="$RH" python3 "$AGT" reap >/dev/null
+check "  ...and ends one that is still the job's" "! kill -0 $gp 2>/dev/null"
+kill $gp 2>/dev/null
+py3=""; for v in 3.14 3.13 3.12; do command -v python$v >/dev/null && { py3=python$v; break; }; done
+if [ -n "$py3" ]; then
+  D3="$T/py3"; mkdir -p "$D3/config" && printf '[master]\nbeacon_port = 0\n' > "$D3/config/config.toml"
+  HIVEMUX_SWARM_HOME="$D3" $py3 -W error::DeprecationWarning "$HERE/../libexec/hivemux-swarmd" >"$D3/err" 2>&1 & dp=$!
+  for i in $(seq 1 50); do [ -S "$D3/data/sock" ] && break; sleep 0.2; done
+  kill $dp 2>/dev/null; wait $dp
+  check "the scheduler starts on a newer Python ($py3), no deprecated event loop" "grep -q started $D3/data/swarmd.log && ! grep -q Error $D3/err"
+fi
+p1=$("$S" status --json | python3 -c "import json,sys;print(json.load(sys.stdin)['pid'])")
+p2=$(HIVEMUX_SWARM_TEST_CODE=other "$S" status --json | python3 -c "import json,sys;print(json.load(sys.stdin)['pid'])")
+check "an idle scheduler from other code (an upgrade) is started again" "[ -n \"$p1\" ] && [ -n \"$p2\" ] && [ \"$p1\" != \"$p2\" ]"
 
 # every language file: the same lines as the code, the same %s / %d in the same order
 # 모든 언어 파일: 코드와 같은 줄, 같은 %s / %d 를 같은 순서로

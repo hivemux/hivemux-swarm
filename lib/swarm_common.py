@@ -105,6 +105,27 @@ def _strip_comment(line):
     return out.strip()
 
 
+def _open_brackets(line):
+    """[ minus ] outside quoted strings: more than 0 means an array goes on to the next line.
+    따옴표 밖의 [ 수에서 ] 수를 뺀 것: 0 보다 크면 배열이 다음 줄로 이어진다."""
+    n, quote, esc = 0, None, False
+    for ch in line:
+        if quote:
+            if esc:
+                esc = False
+            elif ch == "\\" and quote == '"':
+                esc = True
+            elif ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "[":
+            n += 1
+        elif ch == "]":
+            n -= 1
+    return n
+
+
 def parse_toml(text, name="toml"):
     root, cur = {}, None
     cur = root
@@ -116,7 +137,7 @@ def parse_toml(text, name="toml"):
             pending = ""
         if not line:
             continue
-        if line.count("[") > line.count("]") and "=" in line:
+        if _open_brackets(line) > 0 and "=" in line:
             pending = line
             continue
         where = "%s:%d" % (name, n)
@@ -165,7 +186,16 @@ def load_config():
     for k, v in DEFAULTS.items():
         if isinstance(v, dict):
             out[k] = dict(v)
-            out[k].update(c.get(k, {}) or {})
+            got = c.get(k, {}) or {}
+            for kk, vv in (got.items() if isinstance(got, dict) else []):
+                d = v.get(kk)
+                if isinstance(d, (int, float)) and not isinstance(d, bool) and not isinstance(vv, (int, float)):
+                    # a number written as text ("2"): read it, else keep the default / 글자로 쓴 숫자
+                    try:
+                        vv = type(d)(float(vv)) if isinstance(d, int) and float(vv).is_integer() else float(vv)
+                    except (TypeError, ValueError):
+                        vv = d
+                out[k][kk] = vv
         else:
             out[k] = c.get(k, v)
     for w in out["worker"]:
@@ -631,14 +661,23 @@ def remote_path(w, path):
     return copy_root(w) + path
 
 
+_agent_body = None
+
+
 def agent_body():
-    """The agent as sent to workers: the file with every language's words filled in (share/lang/*.json).
-    일꾼에 보내는 에이전트: 파일에 모든 언어의 문구를 채워 넣은 것."""
-    import swarm_i18n
-    with open(AGENT, "rb") as f:
-        body = f.read()
-    mark = b"LANGS = {}  # filled in by the master when it sends this file"
-    return body.replace(mark, b"LANGS = " + json.dumps(swarm_i18n.all_tables(), ensure_ascii=True).encode(), 1)
+    """The agent as sent to workers: the file with every language's words filled in (share/lang/*.json). Read once:
+    a running scheduler keeps sending the agent it started with, even after an upgrade removed the files.
+    일꾼에 보내는 에이전트: 파일에 모든 언어의 문구를 채워 넣은 것. 한 번만 읽는다: 업그레이드로 파일이 지워져도
+    돌고 있는 배정 담당은 시작할 때의 에이전트를 계속 보낸다."""
+    global _agent_body
+    if _agent_body is None:
+        import swarm_i18n
+        with open(AGENT, "rb") as f:
+            body = f.read()
+        mark = b"LANGS = {}  # filled in by the master when it sends this file"
+        _agent_body = body.replace(mark, b"LANGS = " + json.dumps(swarm_i18n.all_tables(),
+                                                                  ensure_ascii=True).encode(), 1)
+    return _agent_body
 
 
 _agent_hash = None
@@ -649,6 +688,20 @@ def agent_hash():
     if _agent_hash is None:
         _agent_hash = hashlib.sha256(agent_body()).hexdigest()[:16]
     return _agent_hash
+
+
+def code_version():
+    """A fingerprint of this copy of swarm's code, so a command can tell a scheduler started from other code (an
+    upgrade) and restart it. / 이 swarm 코드의 지문. 다른 코드 (업그레이드) 로 시작한 배정 담당을 알아보고 다시 띄운다."""
+    h = hashlib.sha256(os.environ.get("HIVEMUX_SWARM_TEST_CODE", "").encode())
+    for p in [os.path.join(ROOT, "libexec", "hivemux-swarmd"), AGENT] + sorted(
+            os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".py")):
+        try:
+            with open(p, "rb") as f:
+                h.update(f.read())
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
 
 
 def agent_remote(w):

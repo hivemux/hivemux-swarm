@@ -16,8 +16,8 @@ case "$cmd" in
     : > "$dir/workers.txt"
     for i in $(seq 1 "$n"); do
       port=$((2300 + i)); wh="$dir/home_$i"
-      mkdir -p "$wh/.local/share" "$wh/.config"
-      for t in .local/share/mise .config/mise .cargo go .bun .docker .orbstack; do
+      mkdir -p "$wh/.local/share" "$wh/.config" "$wh/.cache"
+      for t in .local/share/mise .config/mise .cache/node .cargo go .bun .docker .orbstack; do
         if [ -e "$HOME/$t" ] && [ ! -e "$wh/$t" ]; then ln -s "$HOME/$t" "$wh/$t"; fi
       done
       cat > "$dir/sshd_$i.conf" <<C

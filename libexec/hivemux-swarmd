@@ -271,6 +271,9 @@ class Worker(Node):
                     rc, _x, _x = await run(C.ssh_base(self.w) + ["-S", path, "-O", "check", self.w["host"]], timeout=5)
                     if rc == 0:
                         c = Conn(path, proc)
+                        # ssh writes a line for each forwarded connection (TCP_NODELAY on macOS): read them, or the
+                        # pipe fills and ssh stops / 포워딩한 연결마다 한 줄씩 쓴다: 읽어 주지 않으면 파이프가 차서 멈춘다
+                        asyncio.ensure_future(drain(proc.stderr))
                         self.conns.append(c)
                         log(self.name, "connection", n, "open")
                         return c
@@ -347,9 +350,12 @@ class Worker(Node):
     async def push_agent(self):
         remote = C.agent_remote(self.w)
         body = C.agent_body()
-        script = ("mkdir -p ~/.cache/hivemux-swarm && if [ -f {r} ]; then cat >/dev/null; else cat > {r}.tmp && "
-                  "mv {r}.tmp {r}; fi; python3 -c 1 >/dev/null 2>&1 || {{ echo no-python3 >&2; exit 9; }}"
-                  ).format(r=remote)
+        # a cut upload ends cat fine too: only a file of the full size goes in (and a short one is replaced)
+        # 끊긴 전송도 cat 은 잘 끝난다: 크기가 다 찬 파일만 넣는다 (짧은 것은 바꾼다)
+        script = ("mkdir -p ~/.cache/hivemux-swarm && if [ -f {r} ] && [ $(($(wc -c < {r}))) -eq {n} ]; then "
+                  "cat >/dev/null; else cat > {r}.tmp && [ $(($(wc -c < {r}.tmp))) -eq {n} ] && mv {r}.tmp {r} || "
+                  "{{ rm -f {r}.tmp; echo cut short >&2; exit 1; }}; fi; "
+                  "python3 -c 1 >/dev/null 2>&1 || {{ echo no-python3 >&2; exit 9; }}").format(r=remote, n=len(body))
         rc, _x, err = await run(self.ssh() + [script], stdin=body, timeout=30)
         if rc == 9:
             raise ConnectionError(_("python3 is missing on %s (install the Xcode command line tools there: "
@@ -956,6 +962,8 @@ class Daemon:
         self.jobs = {}               # job id -> dict
         self._kick = asyncio.Event()
         self.started = time.time()
+        self.code = C.code_version()  # the code this one runs; C.agent_body() is read now too / 이 프로세스가 도는 코드
+        C.agent_body()
         self.my = C.host_addrs()     # where this master can be reached / 이 마스터에 닿는 주소들
 
     def kick(self):
@@ -1004,25 +1012,33 @@ class Daemon:
                     n = int(v.strip())
             if line.startswith(b"POST /beacon ") and 0 < n <= 16384:
                 msg = json.loads(await asyncio.wait_for(r.readexactly(n), 5))
+                # anyone on the network can send anything: check the shapes / 네트워크의 누구나 보낼 수 있다: 모양을 본다
+                if not isinstance(msg, dict) or not isinstance(msg.get("addrs") or {}, dict):
+                    raise ValueError("not a beacon")
+                tok = str(msg.get("token", "")).encode("utf-8", "replace")
                 code = 403
                 for wk in self.workers.values():
-                    if hmac.compare_digest(str(msg.get("token", "")), wk.token):
+                    if hmac.compare_digest(tok, str(wk.token).encode()):
                         a = msg.get("addrs") or {}
+                        lst = lambda v: v if isinstance(v, list) else []  # noqa: E731
                         clean = {"name": str(a.get("name") or "")[:255],
-                                 "lan": [str(x) for x in (a.get("lan") or [])][:8],
-                                 "ts": [str(x) for x in (a.get("ts") or [])][:4]}
+                                 "lan": [str(x) for x in lst(a.get("lan"))][:8],
+                                 "ts": [str(x) for x in lst(a.get("ts"))][:4]}
                         if all(re.match(r"^[A-Za-z0-9.-]*$", x) for x in [clean["name"]] + clean["lan"] + clean["ts"]):
                             wk.hear(clean)
                             code = 200
                         break
-        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, OSError):
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, TypeError, OSError):
             pass
+        except Exception:
+            log("beacon:", traceback.format_exc())
         try:
             w.write(b"HTTP/1.0 %d %s\r\nContent-Length: 0\r\n\r\n" % (code, b"OK" if code == 200 else b"NO"))
             await w.drain()
-            w.close()
         except OSError:
             pass
+        finally:
+            w.close()
 
     def nodes(self):
         out = [self.master] if self.cfg["master"].get("use", True) else []
@@ -1169,7 +1185,13 @@ class Daemon:
             proj = p.req["project"]
             if proj in seen:
                 continue
-            node, why = self.choose(p)
+            try:
+                node, why = self.choose(p)
+            except Exception:
+                # one bad request (a setting, a lock file it cannot read) must not stop the line: it runs here
+                # 요청 하나의 문제 (설정, 읽을 수 없는 lock 파일) 로 줄 전체가 서면 안 된다: 여기서 돌린다
+                log("choose:", p.req.get("id"), traceback.format_exc())
+                node, why = self.master, {"note": _("could not choose a computer: running on the master")}
             waited = time.time() - p.t
             if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and not p.req.get("on"):
                 if "master" not in p.req.get("exclude", []) or not self.workers:
@@ -1220,7 +1242,9 @@ class Daemon:
                     continue
                 op = msg.get("op")
                 if op == "ping":
-                    await send(w, {"op": "pong", "pid": os.getpid()})
+                    await send(w, {"op": "pong", "pid": os.getpid(), "code": self.code,
+                                   "busy": bool(self.queue or self.jobs or
+                                                any(n.reserved for n in [self.master] + list(self.workers.values())))})
                 elif op == "status":
                     await send(w, self.status())
                 elif op == "reload":
@@ -1527,7 +1551,7 @@ class Daemon:
                 "nodes": [dict(n.state(self.cfg), **({} if n.master else {
                     "host": n.w["host"], "conns": [{"path": os.path.basename(c.path), "sessions": c.sessions,
                                                     "alive": c.alive()} for c in n.conns],
-                    "ready": n.ready, "installing": n.installing, "docker": n.docker_ok, "beacon": n.beacon,
+                    "ready": {k: v or "starting" for k, v in n.ready.items()}, "installing": n.installing, "docker": n.docker_ok, "beacon": n.beacon,
                     "missing": [t for t in ALL_TOOLS if self.master.tools.get(t) and n.tool_ok(t)]}))
                     for n in self.nodes()],
                 "queue": [{"cmd": p.req["cmd"][:80], "project": p.req["project"], "wait": round(time.time() - p.t, 1),
@@ -1564,11 +1588,16 @@ async def docker_published(sock):
         cs = json.loads(body)
     except ValueError:
         return None
+    if not isinstance(cs, list):
+        return None   # an error from the engine: {"message": ...} / 엔진의 오류
     out = []
     for c in cs:
-        ports = sorted({int(p["PublicPort"]) for p in c.get("Ports", []) or []
-                        if p.get("PublicPort") and p.get("Type") == "tcp"})
-        out.append({"id": c.get("Id", ""), "created": c.get("Created", 0), "ports": ports})
+        try:
+            ports = sorted({int(p["PublicPort"]) for p in c.get("Ports", []) or []
+                            if isinstance(p, dict) and p.get("PublicPort") and p.get("Type") == "tcp"})
+            out.append({"id": str(c.get("Id", "")), "created": float(c.get("Created", 0) or 0), "ports": ports})
+        except (AttributeError, TypeError, ValueError):
+            continue
     return out
 
 
@@ -1581,6 +1610,14 @@ def path_map(remote, master):
     if remote.startswith(("/tmp/", "/var/")):
         pairs.insert(0, ["/private" + remote, master])
     return pairs
+
+
+async def drain(stream):
+    try:
+        while await stream.read(65536):
+            pass
+    except Exception:
+        pass
 
 
 async def send(w, obj):
@@ -1597,8 +1634,9 @@ async def main():
     try:
         fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        # not a failure: launchd must not start it again and again / 실패가 아니다: launchd 가 거듭 띄우지 않게
         print("hivemux-swarmd is already running", file=sys.stderr)
-        return 1
+        return 0
     d = Daemon()
     try:
         os.unlink(C.SOCK)
@@ -1625,7 +1663,7 @@ async def main():
                 d.kick()
     tasks.append(asyncio.ensure_future(ticker()))
     stop = asyncio.Event()
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     loop.add_signal_handler(signal.SIGHUP, lambda: asyncio.ensure_future(d.load_workers()))
@@ -1649,4 +1687,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.get_event_loop().run_until_complete(main()))
+    sys.exit(asyncio.run(main()))   # 3.14 has no loop until one runs / 3.14 는 돌기 전엔 루프가 없다

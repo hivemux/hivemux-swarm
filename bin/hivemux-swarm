@@ -74,11 +74,13 @@ class Link:
 
 def connect(timeout=None, start=True):
     """A Link to the scheduler, starting it when it is not running; None when it does not answer in time.
-    배정 담당과의 Link. 꺼져 있으면 띄운다. 제때 답이 없으면 None."""
+    An idle scheduler started from other code (an upgrade) is restarted with this code.
+    배정 담당과의 Link. 꺼져 있으면 띄운다. 제때 답이 없으면 None. 다른 코드 (업그레이드) 로 시작해 한가한 배정
+    담당은 이 코드로 다시 띄운다."""
     cfg = C.load_config()
     timeout = timeout or float(cfg["limits"]["answer_s"])
 
-    hung = []
+    hung, pong = [], {}
 
     def attempt():
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -91,8 +93,10 @@ def connect(timeout=None, start=True):
         try:
             link = Link(s)
             link.send({"op": "ping"})
-            if (link.recv() or {}).get("op") == "pong":
+            r = link.recv() or {}
+            if r.get("op") == "pong":
                 s.settimeout(None)
+                pong.update(r)
                 return link
         except (OSError, ValueError):
             pass
@@ -103,6 +107,19 @@ def connect(timeout=None, start=True):
         return None
 
     link = attempt()
+    if link and start and pong.get("code") != C.code_version():
+        busy = pong.get("busy")
+        if busy is None:   # one from before pong said so / pong 이 그것을 말하기 전의 것
+            try:
+                link.send({"op": "status"})
+                st = link.recv() or {}
+                busy = bool(st.get("queue") or any(n.get("jobs") for n in st.get("nodes") or []))
+            except (OSError, ValueError):
+                busy = True
+        if not busy:
+            link.close()
+            restart_daemon(pong.get("pid"))
+            link = attempt()
     if link or not start or hung:
         return link
     start_daemon()
@@ -121,8 +138,51 @@ def start_daemon():
                      stderr=open(C.LOG + ".err", "a"), start_new_session=True, cwd="/")
 
 
-def ask(op, **kw):
-    link = connect(timeout=3)
+LABEL = "dev.hivemux.swarmd"
+
+
+def launchd_loaded():
+    """True when launchd runs the scheduler (daemon install): it would start a stopped one again.
+    launchd 가 배정 담당을 맡고 있으면 True (daemon install): 멈춘 것을 다시 띄운다."""
+    if os.environ.get("HIVEMUX_SWARM_HOME"):
+        return False   # launchd's runs with the usual folders, not these / launchd 의 것은 이 폴더가 아니다
+    try:
+        return subprocess.run(["launchctl", "print", "gui/%d/%s" % (os.getuid(), LABEL)],
+                              capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def stop_daemon(pid):
+    """Stop the scheduler and wait until it is gone. / 배정 담당을 멈추고 끝날 때까지 기다린다."""
+    if launchd_loaded():
+        # out of launchd for this login, so it stays stopped; the next login (or daemon install) loads it again
+        # 이번 로그인 동안 launchd 에서 뺀다. 다음 로그인 (또는 daemon install) 때 다시 올라간다
+        subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), LABEL)], capture_output=True)
+    if not pid:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    for _i in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+
+
+def restart_daemon(pid):
+    """Stop it, and give it back to launchd when launchd had it. / 멈추고, launchd 가 맡고 있었으면 다시 맡긴다."""
+    loaded = launchd_loaded()
+    stop_daemon(pid)
+    if loaded and os.path.exists(PLIST):
+        subprocess.run(["launchctl", "bootstrap", "gui/%d" % os.getuid(), PLIST], capture_output=True)
+
+
+def ask(op, start=True, **kw):
+    link = connect(timeout=3, start=start)
     if not link:
         return None
     link.send(dict(op=op, **kw))
@@ -689,12 +749,13 @@ def node_state(n):
     m = n.get("m") or {}
     if not n["connected"] or not m:
         return "bad", n.get("problem") or "not connected"
-    bad = [s for s in list((n.get("ready") or {}).values()) + list((n.get("installing") or {}).values())
-           if s.startswith("failed") or s == "occupied"]
+    # a copy found gone has no state (None) until it is made again / 사라진 사본은 다시 만들 때까지 상태가 없다 (None)
+    states = [s or "starting" for s in list((n.get("ready") or {}).values()) +
+              list((n.get("installing") or {}).values())]
+    bad = [s for s in states if s.startswith("failed") or s == "occupied"]
     if bad:
         return "warn", bad[0]
-    if any(s not in ("ready", "done") for s in list((n.get("ready") or {}).values()) +
-           list((n.get("installing") or {}).values())):
+    if any(s not in ("ready", "done") for s in states):
         return "setup", "setting up"
     if n["jobs"]:
         return "busy", "running"
@@ -740,7 +801,7 @@ def status_plain(st):
                               "docker %s" % (n.get("docker") or "-")]))
         for root, s in sorted((n.get("ready") or {}).items()):
             if s != "ready":
-                out.append("\t".join(["copy", n["name"], root, s]))
+                out.append("\t".join(["copy", n["name"], root, s or "starting"]))
         for spec, s in sorted((n.get("installing") or {}).items()):
             if s != "done":
                 out.append("\t".join(["install", n["name"], spec, s]))
@@ -792,6 +853,7 @@ def cmd_doctor(_argv):
         if n.get("missing"):
             line(None, _("%s cannot run yet: %s", n["name"], ", ".join(n["missing"])))
         for root, s in (n.get("ready") or {}).items():
+            s = s or "starting"
             if s == "occupied":
                 line(False, _("%s: %s already holds files that are not a swarm copy (your own checkout?). Set "
                               "root for this worker in %s", n["name"], root, C.CONF))
@@ -838,13 +900,13 @@ def cmd_install(argv):
 
 
 # ====================================================================== the Claude Code hook / 훅
-def stable_path():
-    """This script's path without a Homebrew version in it, so the hook survives upgrades.
-    Homebrew 버전이 들어가지 않은 이 스크립트의 경로. 업그레이드해도 훅이 그대로 동작한다."""
-    p = os.path.realpath(__file__)
-    m = re.match(r"^(.*)/Cellar/hivemux-swarm/[^/]+/(.*)$", p)
+def stable_path(p=None):
+    """A path (this script's by default) without a Homebrew version in it, so the hook and the login item survive
+    upgrades. 경로 (기본은 이 스크립트) 에서 Homebrew 버전을 뺀 것. 업그레이드해도 훅과 로그인 항목이 그대로 동작한다."""
+    p = os.path.realpath(p or __file__)
+    m = re.match(r"^(.*)/Cellar/([^/]+)/[^/]+/(.*)$", p)
     if m:
-        opt = "%s/opt/hivemux-swarm/%s" % (m.group(1), m.group(2))
+        opt = "%s/opt/%s/%s" % m.groups()
         if os.path.exists(opt):
             return opt
     return p
@@ -947,17 +1009,11 @@ def cmd_daemon(argv):
         print(_("did not start; see %s", C.LOG))
         return 1
     if what in ("stop", "restart"):
-        st = ask("status")
-        if st:
-            os.kill(st["pid"], signal.SIGTERM)
-            for _i in range(100):
-                try:
-                    os.kill(st["pid"], 0)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.1)
+        st = ask("status", start=False)
         if what == "restart":
+            restart_daemon(st["pid"] if st else None)
             return cmd_daemon(["start"])
+        stop_daemon(st["pid"] if st else None)
         print(_("stopped"))
         return 0
     if what == "log":
@@ -971,17 +1027,25 @@ def cmd_daemon(argv):
   <key>Label</key><string>dev.hivemux.swarmd</string>
   <key>ProgramArguments</key><array><string>%s</string><string>%s</string></array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
   <key>StandardErrorPath</key><string>%s</string>
 </dict></plist>
-""" % (sys.executable, DAEMON, C.LOG + ".err"))
-        cmd_daemon(["stop"])
-        subprocess.run(["launchctl", "bootstrap", "gui/%d" % os.getuid(), PLIST], capture_output=True)
+""" % (stable_path(sys.executable), stable_path(DAEMON), C.LOG + ".err"))
+        cmd_daemon(["stop"])   # this also takes the old job out of launchd / launchd 의 옛 항목도 뺀다
+        for _i in range(5):   # bootout may take a moment / bootout 은 잠깐 걸릴 수 있다
+            r = subprocess.run(["launchctl", "bootstrap", "gui/%d" % os.getuid(), PLIST], capture_output=True,
+                               text=True)
+            if r.returncode == 0:
+                break
+            time.sleep(0.5)
+        if r.returncode != 0:
+            print(_("launchctl could not load %s: %s", PLIST, (r.stderr or r.stdout).strip()), file=sys.stderr)
+            return 1
         print(_("the scheduler now starts at login (%s)", PLIST))
         return 0
     if what == "uninstall":
-        subprocess.run(["launchctl", "bootout", "gui/%d/dev.hivemux.swarmd" % os.getuid()], capture_output=True)
+        subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), LABEL)], capture_output=True)
         try:
             os.unlink(PLIST)
         except FileNotFoundError:
