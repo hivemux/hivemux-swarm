@@ -698,6 +698,19 @@ open(sys.argv[2], "w").write(json.dumps({"job": "now", "pgid": g, "agent": int(s
 HOME="$RH" python3 "$AGT" reap >/dev/null
 check "  ...and ends one that is still the job's" "! kill -0 $gp 2>/dev/null"
 kill $gp 2>/dev/null
+# a folder a worker's copy lacks: its own line shows under --on, not before the job then runs here
+# 일꾼 사본에 없는 폴더: 일꾼의 줄은 --on 일 때 보인다. 그 뒤 여기서 도는 작업 앞에는 보이지 않는다
+cat > "$T/nd.py" <<'PY'
+s = load("hs", sys.argv[1])
+link = types.SimpleNamespace(proto=2, send=lambda o: None, recv=lambda: None)
+placed = {"id": "jnd", "cwd": sys.argv[3] + "/nowhere", "ssh": ["/bin/sh", "-c"], "agent": sys.argv[2], "env": {},
+          "node": "w", "map": None}
+print(s.run_remote(link, placed, "true", "short", None, quiet_nodir=sys.argv[4] == "1")[:2])
+PY
+mkdir -p "$T/nd"; nd() { HOME="$T/nd" cap 30 py "import types; $(cat $T/nd.py)" "$S" "$AGT" "$T/nd" "$1" 2>&1; }
+o1=$(nd 1); o0=$(nd 0)
+check "a folder the worker's copy lacks: its 'no folder' line is not shown when the job runs here instead" \
+  "[ \"\$o1\" = \"('nodir', 127)\" ] && [ \$(echo \"\$o0\" | grep -c 'no folder') = 1 ] || { echo \"\$o1\"; false; }"
 py3=""; for v in 3.14 3.13 3.12; do command -v python$v >/dev/null && { py3=python$v; break; }; done
 if [ -n "$py3" ]; then
   D3="$T/py3"; mkdir -p "$D3/config" && printf '[master]\nbeacon_port = 0\n' > "$D3/config/config.toml"

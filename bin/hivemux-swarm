@@ -363,11 +363,14 @@ class Filter:
         self.src, self.dst, self.marks = src, dst, marks
         self.map = [(a.encode(), b.encode()) for a, b in mapping] if mapping else None
         self.on_mark = None
+        self.mute = False   # what comes after a mark is dropped / 표시 뒤에 오는 것은 버린다
         self.held = b""
         self.t = threading.Thread(target=self.pump, daemon=True)
         self.t.start()
 
     def out(self, data, final=False):
+        if self.mute:
+            return
         if self.map:
             data = self.held + data
             self.held = b""
@@ -438,9 +441,11 @@ def parse_mark(text):
     return out
 
 
-def run_remote(link, placed, cmd, kind, root=None):
-    """Run on a worker over the pooled connection; ('exit', code, stats) or ('lost', None, None).
-    풀 연결로 일꾼에서 실행. ('exit', 코드, 통계) 또는 ('lost', None, None)."""
+def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
+    """Run on a worker over the pooled connection; ('exit', code, stats) or ('lost', None, None). quiet_nodir: the
+    worker's "no folder" line is not shown (the job runs here instead).
+    풀 연결로 일꾼에서 실행. ('exit', 코드, 통계) 또는 ('lost', None, None). quiet_nodir: 일꾼의 "폴더 없음" 줄을
+    보이지 않는다 (작업은 대신 여기서 돈다)."""
     # the job gets this shell's environment, as it would here, with the scheduler's on top
     # 작업은 여기서처럼 이 셸의 환경을 받고, 그 위에 배정 담당의 것을 얹는다
     remote = placed.get("remote_root")
@@ -505,6 +510,8 @@ def run_remote(link, placed, cmd, kind, root=None):
         m = parse_mark(text)
         if "exit" in m:
             result.update(m)
+            if m.get("nodir") == "1" and quiet_nodir:
+                err.mute = True
         elif "ports" in m:
             ports = [int(x) for x in m["ports"].split(",") if x]
             if ports:
@@ -1004,7 +1011,7 @@ def cmd_run(argv):
             send_quiet(link, {"op": "done", "exit": rc, "record": False})
             link.close()
             return rc
-        state, code, stats = run_remote(link, placed, run_cmd, kind, root)
+        state, code, stats = run_remote(link, placed, run_cmd, kind, root, quiet_nodir=not on)
         if state == "nodir":
             # the worker has no such folder (not in its copy, e.g. a folder git does not track): run it here
             # 일꾼에 그 폴더가 없다 (git 이 모르는 폴더 등): 여기서 돌린다

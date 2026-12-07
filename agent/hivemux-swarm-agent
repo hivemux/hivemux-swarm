@@ -549,8 +549,10 @@ def cmd_exec(args):
     cwd = os.path.expanduser(o.get("cwd") or HOME)
     root = os.path.expanduser(o["root"]) if o.get("root") else None
     if not os.path.isdir(cwd):
-        sys.stderr.write(_("swarm: no folder %s on this worker", cwd) + "\n")
+        # the mark first: a job that then runs on the master does not show this line too
+        # 표시를 먼저: 그 뒤 마스터에서 도는 작업은 이 줄을 함께 보이지 않는다
         sys.stderr.write("%s exit=%d secs=0 cpu=0 rss=0 nodir=1\n" % (MARK, 127))
+        sys.stderr.write(_("swarm: no folder %s on this worker", cwd) + "\n")
         return 127
     front = front_path(extra)
     venv = venv_of(cwd, root)
