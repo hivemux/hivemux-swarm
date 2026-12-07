@@ -216,8 +216,9 @@ The commands sent out by default are in [share/commands.toml](share/commands.tom
 
 Claude Code checks its permission rules against the command a hook returns. The hook therefore says "allow" only
 when your rules allowed the original command; otherwise Claude Code asks as it always does, showing the wrapped
-command. A command your deny rules match is never rewritten. In auto mode the hook leaves the decision to auto
-mode.
+command. A command your deny or ask rules match (or `claude --disallowedTools`) is never rewritten, so you are still
+asked. When the hook cannot read a settings file or claude's arguments, it leaves the session's commands alone and
+says so in the scheduler's log. In auto mode the hook leaves the decision to auto mode.
 
 ## Copies on workers
 

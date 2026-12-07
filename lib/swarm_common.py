@@ -5,7 +5,7 @@ hivemux-swarm (명령) 과 hivemux-swarmd (배정 담당) 가 함께 쓴다: 경
 
 Python 3.9, standard library only (macOS ships 3.9 with the command line tools).
 """
-import fcntl, hashlib, json, os, re, shlex, socket, subprocess, time
+import fcntl, hashlib, json, os, re, shlex, socket, subprocess, sys, time
 
 from swarm_i18n import _
 
@@ -918,10 +918,55 @@ def read_settings(path):
     return s if isinstance(s, dict) else None
 
 
+def proc_argv(pid):
+    """(argv, cwd) of a process of ours, its arguments kept apart (sysctl KERN_PROCARGS2, proc_pidinfo), or None.
+    우리 프로세스의 (argv, cwd). 인자는 하나하나 따로 (sysctl KERN_PROCARGS2, proc_pidinfo). 못 읽으면 None."""
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        size = ctypes.c_size_t(0)
+        mib = (ctypes.c_int * 3)(1, 49, pid)   # CTL_KERN, KERN_PROCARGS2
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        raw = buf.raw[:size.value]
+        argc = int.from_bytes(raw[:4], sys.byteorder)
+        i = raw.index(b"\0", 4)             # the executable's path / 실행 파일 경로
+        while i < len(raw) and raw[i] == 0:
+            i += 1
+        argv = [x.decode("utf-8", "surrogateescape") for x in raw[i:].split(b"\0")[:argc]]
+        if len(argv) != argc:
+            return None
+        info = ctypes.create_string_buffer(2352)   # struct proc_vnodepathinfo: cdir, rdir / 현재 폴더, 루트
+        n = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(pid, 9, ctypes.c_uint64(0), info, 2352)
+        cwd = info.raw[152:152 + 1024].split(b"\0")[0].decode("utf-8", "surrogateescape") if n == 2352 else ""
+        return argv, cwd
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _rule_list(v):
+    """Rules from a --allowedTools/--disallowedTools value: split at commas and spaces outside (...).
+    --disallowedTools 값의 규칙들: (...) 밖의 쉼표와 공백에서 나눈다."""
+    out, cur, depth = [], "", 0
+    for c in v:
+        if c in ", \t\n" and depth == 0:
+            if cur:
+                out.append(cur)
+            cur = ""
+            continue
+        depth += {"(": 1, ")": -1}.get(c, 0)
+        cur += c
+    return out + ([cur] if cur else [])
+
+
 def _claude_flags():
-    """--settings and --setting-sources of the Claude Code above us: ([settings values], sources or None), or None
-    when we cannot tell. / 위에 있는 Claude Code 의 --settings 와 --setting-sources. 알 수 없으면 None."""
-    vals, sources, pid = [], None, os.getppid()
+    """--settings (each a dict, or None when it cannot be read), --setting-sources and --disallowedTools of the
+    Claude Code above us: ([settings], sources or None, [deny rules]), or None when we cannot tell.
+    위에 있는 Claude Code 의 --settings (각각 dict, 못 읽으면 None), --setting-sources, --disallowedTools. 알 수 없으면 None."""
+    vals, sources, deny, pid = [], None, [], os.getppid()
     for _i in range(4):
         if pid <= 1:
             break
@@ -931,28 +976,53 @@ def _claude_flags():
         except (OSError, subprocess.TimeoutExpired):
             return None
         ppid, _s, args = r.stdout.strip().partition(" ")
-        for m in re.finditer(r"(?:^|\s)--settings(?:=|\s+)", args):
-            vals.append(args[m.end():])
-        m = re.search(r"(?:^|\s)--setting-sources(?:=|\s+)(\S*)", args)
-        if m and sources is None:
-            sources = [x.strip() for x in m.group(1).split(",") if x.strip()]
+        if re.search(r"--(settings|setting-sources|disallowedTools|disallowed-tools)\b", args):
+            got = proc_argv(pid)
+            if got is None:
+                return None   # its arguments cannot be told apart / 인자를 나눠 볼 수 없다
+            argv, pcwd = got
+            i = 1
+            while i < len(argv):
+                a = argv[i]
+                name, eq, val = a.partition("=")
+                if name in ("--settings", "--setting-sources", "--disallowedTools", "--disallowed-tools"):
+                    vs, i = ([val], i + 1) if eq else (argv[i + 1:i + 2], i + 2)
+                    if not eq and name.startswith("--disallowed"):
+                        # it takes every word up to the next option / 다음 옵션까지의 모든 낱말을 받는다
+                        while i < len(argv) and not argv[i].startswith("-"):
+                            vs.append(argv[i])
+                            i += 1
+                    for v in vs:
+                        if name == "--settings":
+                            vals.append(_flag_settings(v, pcwd))
+                        elif name == "--setting-sources":
+                            if sources is None:
+                                sources = [x.strip() for x in v.split(",") if x.strip()]
+                        else:
+                            deny += _rule_list(v)
+                    continue
+                i += 1
         try:
             pid = int(ppid)
         except ValueError:
             break
-    return vals, sources
+    return vals, sources, deny
 
 
-def _flag_settings(v):
-    """The settings a --settings value gives (inline JSON or an absolute file), or None. / --settings 값의 설정"""
-    if v.startswith("{"):
+def _flag_settings(v, cwd=""):
+    """The settings a --settings value gives (inline JSON, or a file, relative to cwd), or None.
+    --settings 값의 설정 (JSON 그대로, 또는 cwd 에서 본 파일). 못 읽으면 None."""
+    if v.lstrip().startswith("{"):
         try:
-            s = json.JSONDecoder().raw_decode(v)[0]
+            s = json.JSONDecoder().raw_decode(v.lstrip())[0]
         except ValueError:
             return None
         return s if isinstance(s, dict) else None
-    path = v.split()[0] if v.split() else ""
-    return read_settings(path) if path.startswith("/") and os.path.isfile(path) else None
+    path = os.path.join(cwd, os.path.expanduser(v)) if cwd or v.startswith(("/", "~")) else ""
+    if not path or not os.path.isabs(path):
+        return None
+    s = read_settings(path)
+    return s if os.path.isfile(path) else None
 
 
 def _local_roots(cwd):
@@ -984,8 +1054,10 @@ def claude_rules(cwd):
         return _rules_cache[key]
     out = None
     flags = _claude_flags()
+    if flags is None:
+        hook_log("cannot read the arguments of the Claude Code above; this session's commands stay here")
     if flags is not None:
-        vals, sources = flags
+        vals, sources, cli_deny = flags
         ok = lambda src: sources is None or src in sources  # noqa: E731
         files = [(user_settings_path(), ok("user")), (os.path.join(MANAGED_DIR, "managed-settings.json"), True)]
         drop = os.path.join(MANAGED_DIR, "managed-settings.d")
@@ -1007,9 +1079,16 @@ def claude_rules(cwd):
             if rp not in seen:
                 seen.add(rp)
                 sets.append((read_settings(p), allow))
-        sets += [(_flag_settings(v), True) for v in vals]
+        sets += [(v, True) for v in vals]
+        if files is None:
+            hook_log("cannot read %s; this session's commands stay here" % os.path.join(MANAGED_DIR,
+                                                                                    "managed-settings.d"))
+        for s, _a in sets:
+            if s is None:
+                hook_log("a settings file of this session cannot be read; its commands stay here")
+                break
         if files is not None and all(s is not None for s, _a in sets):
-            out = {"allow": [], "deny": [], "ask": []}
+            out = {"allow": [], "deny": list(cli_deny), "ask": []}
             for s, allow in sets:
                 perms = s.get("permissions") or {}
                 if not isinstance(perms, dict):
@@ -1025,6 +1104,16 @@ def claude_rules(cwd):
                     break
     _rules_cache[key] = out
     return out
+
+
+def hook_log(text):
+    """A line in the scheduler's log (English) when the hook leaves a session's commands alone, so doctor and the
+    log say why. / 훅이 세션의 명령을 내버려 둘 때 배정 담당의 로그에 한 줄 (영어): 왜인지 남긴다."""
+    try:
+        with open(LOG, "a") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + "hook: " + text + "\n")
+    except OSError:
+        pass
 
 
 def claude_project_dir(cwd):
@@ -1181,14 +1270,16 @@ def allowed_by_rules(cmd, cwd):
 
 
 def denied_by_rules(cmd, cwd):
-    """True when a deny rule hits a command of the line, or, with deny rules set, when the line is not plainly
-    simple (we cannot check it, so we leave it to Claude Code), or when a settings file cannot be read.
-    거부 규칙에 걸리면 True. 거부 규칙이 있는데 줄이 단순하지 않거나, 설정 파일을 읽을 수 없어도 True
-    (따질 수 없으니 Claude Code 에 맡긴다)."""
+    """True when a deny or ask rule (settings, or --disallowedTools) hits a command of the line, or, with such rules
+    set, when the line is not plainly simple (we cannot check it, so we leave it to Claude Code), or when a settings
+    file cannot be read. 거부·확인 규칙 (설정, 또는 --disallowedTools) 에 걸리면 True. 그런 규칙이 있는데 줄이 단순하지
+    않거나, 설정 파일을 읽을 수 없어도 True (따질 수 없으니 Claude Code 에 맡긴다)."""
     rules = claude_rules(cwd)
     if rules is None:
         return True
-    stop = rules["deny"]
+    # ask rules too: the rewritten line would no longer match them, and the user would not be asked
+    # 확인 규칙도: 바꾼 줄은 그 규칙에 맞지 않아 사용자에게 묻지 않게 된다
+    stop = rules["deny"] + rules["ask"]
     if not stop:
         return False
     parts = plain_parts(cmd)

@@ -334,6 +334,19 @@ check "  ...and one in \$CLAUDE_CONFIG_DIR" "[ -z \"\$out\" ]"
 out=$(printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" sh -c '"$0" hook; true' "$S" \
   --settings '{"permissions":{"deny":["Bash(npm test)"]}}')
 check "  ...and one given to claude with --settings" "[ -z \"\$out\" ]"
+out=$(printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" sh -c '"$0" hook; true' "$S" \
+  --disallowedTools Edit 'Bash(npm test:*)')
+check "  ...and one given with --disallowedTools" "[ -z \"\$out\" ]"
+mkdir -p "$T/rel dir" && echo '{"permissions":{"deny":["Bash(npm test)"]}}' > "$T/rel dir/team.json"
+out=$(cd "$T/rel dir" && printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" sh -c '"$0" hook; true' \
+  "$S" --settings ./team.json)
+check "  ...and one in a --settings file named from claude's folder (a path with a space)" "[ -z \"\$out\" ]"
+out=$(printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" sh -c '"$0" hook; true' "$S" \
+  'what does the --settings flag do')
+check "  ...while --settings inside another argument leaves the hook on" "echo \"\$out\" | grep -q 'run -c'"
+FA="$T/askhome"; mkdir -p "$FA/.claude"; echo '{"permissions":{"ask":["Bash(npm test:*)"]}}' > "$FA/.claude/settings.json"
+out=$(printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FA" "$S" hook)
+check "hook: an ask rule keeps the command as it is, so the user is still asked" "[ -z \"\$out\" ]"
 WT="$T/wtmain"; mkdir -p "$WT" && git -C "$WT" init -q && git -C "$WT" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x
 git -C "$WT" worktree add -q "$WT/.claude/worktrees/feat" 2>/dev/null; touch "$WT/.claude/worktrees/feat/.hivemux-swarm.toml"
 WTC="{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"$WT/.claude/worktrees/feat\",\"permission_mode\":\"default\"}"
