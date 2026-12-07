@@ -445,12 +445,15 @@ def clear_results(root, rels):
 
 
 def cmd_exec(args):
-    o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear"})
+    o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear", "cmd", "beat"})
     cmd = " ".join(rest) if len(rest) != 1 else rest[0]
     job = re.sub(r"[^A-Za-z0-9_.-]", "_", o.get("job", "job"))
     # "-": the environment is the first line of stdin, kept off the command line / "-": 표준 입력의 첫 줄
     raw = read_line(0) if o.get("env") == "-" else (o.get("env") or "").encode()
     extra = json.loads(raw) if raw.strip() else {}
+    if o.get("cmd") == "-":
+        # the command on the next line: no login shell (tcsh, fish) reads it / 다음 줄의 명령: 어느 로그인 셸도 읽지 않는다
+        cmd = json.loads(read_line(0) or b'""')
     cwd = os.path.expanduser(o.get("cwd") or HOME)
     root = os.path.expanduser(o["root"]) if o.get("root") else None
     if not os.path.isdir(cwd):

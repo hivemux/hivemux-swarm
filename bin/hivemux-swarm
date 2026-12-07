@@ -41,6 +41,7 @@ def print(*args, **kw):  # noqa: A001
 
 DAEMON = os.path.join(os.path.dirname(HERE), "libexec", "hivemux-swarmd")
 MARK = b"\x1eswarm"
+BEAT = 30   # seconds a worker waits without a sign of the master before it ends the job / 마스터 소식 없이 기다리는 초
 
 
 def note(text):
@@ -352,21 +353,23 @@ def run_remote(link, placed, cmd, kind, root=None):
     env = C.forward_env(os.environ, root, remote)
     env.update(C.keep_own_flags(placed.get("env") or {}, os.environ))
     env["HIVEMUX_SWARM"] = "0"
-    # the worker speaks this Mac's language, as for the scheduler's calls / 일꾼도 이 Mac 의 언어로
-    args = ["HIVEMUX_SWARM_LANG=" + swarm_i18n.code(), "python3", placed["agent"], "exec", "--job", placed["id"],
-            "--cwd", placed["cwd"], "--env", "-"]
+    # a byte this often tells the worker the master is still here; quiet for BEAT s, it ends the job
+    # 이만큼마다 한 바이트로 마스터가 아직 있다고 알린다. BEAT 초 동안 조용하면 일꾼이 작업을 끝낸다
+    beat = float(os.environ.get("HIVEMUX_SWARM_TEST_BEAT") or BEAT)
+    args = ["exec", "--job", placed["id"], "--cwd", placed["cwd"], "--env", "-", "--cmd", "-", "--beat", "%g" % beat]
     if remote:
         # results left by an earlier run must not come back as this one's / 앞선 실행의 결과가 이번 것으로 오지 않게
         args += ["--root", remote, "--clear", json.dumps(placed.get("results") or [])]
     if kind == "long":
         args += ["--ports", "1"]
-    args += ["--", cmd]
-    argv = placed["ssh"] + [" ".join(shlex.quote(a) for a in args)]
+    # the worker speaks this Mac's language, as for the scheduler's calls / 일꾼도 이 Mac 의 언어로
+    argv = placed["ssh"] + [C.agent_line(placed["agent"], args, {"HIVEMUX_SWARM_LANG": swarm_i18n.code()})]
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        # on stdin, not the command line, where the worker's process list would show secrets
-        # 명령줄이 아니라 표준 입력으로: 명령줄은 일꾼의 프로세스 목록에 비밀을 드러낸다
-        p.stdin.write((json.dumps(env) + "\n").encode())
+        # on stdin, not the command line, where the worker's process list would show secrets (and where the
+        # worker's login shell would read the command) / 명령줄이 아니라 표준 입력으로: 명령줄은 일꾼의 프로세스 목록에
+        # 비밀을 드러낸다 (그리고 일꾼의 로그인 셸이 명령을 읽는다)
+        p.stdin.write((json.dumps(env) + "\n" + json.dumps(cmd) + "\n").encode())
         p.stdin.flush()
     except OSError:
         pass
@@ -622,10 +625,10 @@ def send_quiet(link, obj):
 
 
 # ====================================================================== add / remove 일꾼 등록
-def ssh_check(w, script, timeout=30):
-    r = subprocess.run(C.ssh_base(w) + [w["host"], script], capture_output=True, text=True, timeout=timeout,
-                       stdin=subprocess.DEVNULL)
-    return r.returncode, r.stdout, r.stderr
+def ssh_check(w, script, timeout=30, stdin=None):
+    r = subprocess.run(C.ssh_base(w) + [w["host"], C.sh_c(script)], capture_output=True, timeout=timeout,
+                       input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL)
+    return r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
 
 
 def measure_sessions(w):
@@ -678,6 +681,9 @@ def cmd_add(argv):
             print(_("unknown option %s", argv[i]), file=sys.stderr)
             return 2
     w.setdefault("name", C.worker_name(w["host"]))
+    if w["name"] == C.MASTER_NAME:
+        print(_("%s is the master's own name; give this worker another with --name", w["name"]), file=sys.stderr)
+        return 2
     cfg = C.load_config()
     if any(x["name"] == w["name"] for x in cfg["worker"]):
         print(_("%s is already a worker (hivemux swarm remove %s first)", w["name"], w["name"]), file=sys.stderr)
@@ -775,17 +781,21 @@ def cmd_remove(argv):
     for root in list((st.get("used_roots") or {}).keys()):
         r = ask("rmcopy", node=gone["name"], root=root)
         print(_("  removed copy of %s", root) if r and r.get("ok") else _("  could not remove copy of %s", root))
-    # its beacon login item, and the key pairing let in / 알림 로그인 항목과, 한 줄 붙여 넣기가 등록한 키
-    script = ("python3 %s beacon-remove >/dev/null 2>&1; " % C.agent_remote(gone))
+    # its beacon login item, and the key pairing let in. The agent comes on stdin: the one there may be another
+    # version's, or none / 알림 로그인 항목과, 한 줄 붙여 넣기가 등록한 키. 에이전트는 표준 입력으로: 거기 것은 다른 버전이거나 없을 수 있다
+    script = "python3 - beacon-remove >/dev/null && echo beacon-removed; "
     if gone.get("identity") == C.KEY and os.path.exists(C.KEY + ".pub"):
         with open(C.KEY + ".pub") as f:
             body = f.read().split()[1]
         script += ("f=~/.ssh/authorized_keys; [ -f $f ] && grep -vF %s $f > $f.swarm-tmp; "
                    "[ -f $f.swarm-tmp ] && chmod 600 $f.swarm-tmp && mv $f.swarm-tmp $f; " % shlex.quote(body))
     try:
-        rc, _out, _err = ssh_check(gone, script + "echo ok", timeout=20)
-        print(_("  removed its beacon and swarm's key there") if rc == 0 else
-              _("  could not remove its beacon and swarm's key there"))
+        rc, out, err = ssh_check(gone, script + "echo ok", timeout=20, stdin=C.agent_body())
+        if rc == 0 and "beacon-removed" in out:
+            print(_("  removed its beacon and swarm's key there"))
+        else:
+            print(_("  could not remove its beacon and swarm's key there: %s",
+                    (err.strip().splitlines() or [_("no answer")])[-1][:200]))
     except subprocess.TimeoutExpired:
         print(_("  could not reach it to remove its beacon and swarm's key"))
     subprocess.run(["ssh-keygen", "-R", C.host_alias(gone["name"]), "-f", C.KNOWN],

@@ -59,11 +59,15 @@ def _value(s, where):
         inner = s[1:-1].strip()
         if not inner:
             return []
-        items, buf, depth, quote = [], "", 0, None
+        items, buf, depth, quote, esc = [], "", 0, None, False
         for ch in inner:
             if quote:
                 buf += ch
-                if ch == quote:
+                if esc:
+                    esc = False
+                elif ch == "\\" and quote == '"':
+                    esc = True   # \" stays inside the string / \" 는 문자열 안
+                elif ch == quote:
                     quote = None
                 continue
             if ch in "\"'":
@@ -92,10 +96,14 @@ def _value(s, where):
 
 
 def _strip_comment(line):
-    out, quote = "", None
+    out, quote, esc = "", None, False
     for ch in line:
         if quote:
-            if ch == quote:
+            if esc:
+                esc = False
+            elif ch == "\\" and quote == '"':
+                esc = True
+            elif ch == quote:
                 quote = None
         elif ch in "\"'":
             quote = ch
@@ -200,12 +208,21 @@ def load_config():
             out[k] = c.get(k, v)
     for w in out["worker"]:
         w.setdefault("name", worker_name(w["host"]))
+        if w["name"] == MASTER_NAME:
+            w["name"] = "worker-" + MASTER_NAME   # one from before the name was kept / 이름을 막기 전의 것
     return out
 
 
+MASTER_NAME = "master"   # the master's own name in placement and status: no worker takes it / 일꾼은 못 쓴다
+
+
 def worker_name(host):
-    h = host.split("@")[-1]
-    return re.sub(r"[^A-Za-z0-9_-]", "-", h.split(".")[0]) or "worker"
+    """A worker's name from its host: the first label of a host name, the whole of an IP address.
+    호스트로 지은 일꾼 이름: 호스트 이름은 첫 마디, IP 주소는 전체."""
+    h = addr_of(host).strip("[]")
+    if not (re.match(r"^\d+(\.\d+){3}$", h) or ":" in h):
+        h = h.split(".")[0]
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", h).strip("-") or "worker"
 
 
 def toml_str(v):
@@ -624,18 +641,28 @@ def files_print(root, files):
     return h.hexdigest()
 
 
-def ssh_base(w):
-    """ssh options for a worker entry (host, port, identity, ssh_opts) / 일꾼 항목의 ssh 옵션"""
-    o = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2",
-         "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "-o", "StrictHostKeyChecking=accept-new"]
+def _opt_path(p):
+    """A path inside an -o value: ssh splits those at spaces unless quoted. / -o 값 안의 경로: 공백에서 나뉘지 않게"""
+    return '"%s"' % p if re.search(r"\s", p) else p
+
+
+def ssh_base(w, first=()):
+    """ssh options for a worker entry (host, port, identity, ssh_opts). ssh keeps the first value it sees, so: first
+    (what a caller must have), then how swarm knows the worker (batch mode, its host key filed under its name),
+    then the worker's ssh_opts, then swarm's defaults they may change (timeouts, keepalives).
+    일꾼 항목의 ssh 옵션. ssh 는 처음 본 값을 쓰므로: first (부르는 쪽에 꼭 필요한 것), swarm 이 일꾼을 알아보는 방법
+    (배치 모드, 이름으로 적은 호스트 키), 일꾼의 ssh_opts, 그것이 바꿀 수 있는 swarm 의 기본값 (시간 제한, 연결 유지)."""
+    o = ["ssh"] + list(first) + ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
     if w.get("name"):
-        o += ["-o", "UserKnownHostsFile=" + KNOWN, "-o", "HostKeyAlias=" + host_alias(w["name"])]
+        o += ["-o", "UserKnownHostsFile=" + _opt_path(KNOWN), "-o", "HostKeyAlias=" + host_alias(w["name"])]
+    for x in w.get("ssh_opts", []):
+        o += ["-o", x]
+    o += ["-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2", "-o", "ConnectTimeout=5",
+          "-o", "LogLevel=ERROR"]
     if w.get("port"):
         o += ["-p", str(w["port"])]
     if w.get("identity"):
         o += ["-i", os.path.expanduser(w["identity"]), "-o", "IdentitiesOnly=yes"]
-    for x in w.get("ssh_opts", []):
-        o += ["-o", x]
     return o
 
 
@@ -698,7 +725,28 @@ def ssh_on(w, ctl):
     # when the connection refuses a session, ssh would quietly dial a new one: ProxyCommand=false makes that
     # dial fail at once instead / 연결이 세션을 거절하면 ssh 는 몰래 새로 연결한다: ProxyCommand=false 로 그 연결을
     # 바로 실패시킨다
-    return ssh_base(w) + ["-o", "ControlMaster=no", "-o", "ProxyCommand=false", "-S", ctl]
+    # before the worker's ssh_opts: a ProxyJump there would win over a ProxyCommand after it
+    # 일꾼의 ssh_opts 보다 앞에: 거기의 ProxyJump 가 뒤에 오는 ProxyCommand 를 이긴다
+    return ssh_base(w, ["-o", "ControlMaster=no", "-o", "ProxyCommand=false"]) + ["-S", ctl]
+
+
+def rsh(w, ctl):
+    """ssh_on as one rsync -e string: rsync splits it at spaces and keeps quoted words whole.
+    ssh_on 을 rsync -e 문자열 하나로: rsync 는 공백에서 나누고 따옴표 안은 한 단어로 둔다."""
+    return " ".join(shlex.quote(x) for x in ssh_on(w, ctl))
+
+
+def sh_c(script):
+    """A script for ssh to run on a worker, whatever that user's login shell is (tcsh and fish do not read sh).
+    일꾼 사용자의 로그인 셸이 무엇이든 (tcsh, fish 는 sh 문법이 아니다) ssh 가 돌릴 스크립트."""
+    return "sh -c " + shlex.quote(script)
+
+
+def agent_line(agent, args, env=None):
+    """The command line that runs the agent on a worker: env, not VAR=..., so any login shell takes it; one line of
+    plain words and '...' quotes. / 일꾼에서 에이전트를 돌리는 명령줄. VAR=... 가 아니라 env 로: 어느 셸이든 받는다."""
+    return " ".join(["env"] + [shlex.quote("%s=%s" % kv) for kv in (env or {}).items()] +
+                    ["python3", agent] + [shlex.quote(str(a)) for a in args])
 
 
 # Copies live under a folder whose name ends in .noindex: Spotlight skips it, so a first copy (and its

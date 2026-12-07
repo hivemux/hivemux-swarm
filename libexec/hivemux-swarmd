@@ -333,16 +333,15 @@ class Worker(Node):
     def ssh(self, conn=None):
         return C.ssh_on(self.w, (conn or self.conns[0]).path) + [self.w["host"]]
 
-    async def agent(self, *args, stdin=None, timeout=60, conn=None):
+    async def agent(self, *args, stdin=None, timeout=60, conn=None, lang=None):
         """Run the agent on the worker: (exit, parsed last JSON line or {}, stderr text) / 일꾼에서 에이전트 실행"""
         if not self.conns or not self.conns[0].alive():
             return 255, {}, "not connected"
         kegs = C.spec_env(self.d.specs.values()).get("HIVEMUX_SWARM_KEGS", "")
-        rc, out, err = await run(self.ssh(conn) + ["HIVEMUX_SWARM_LANG=" + swarm_i18n.code(),
-                                                   "HIVEMUX_SWARM_KEGS=" + shlex.quote(kegs), "python3",
-                                                   C.agent_remote(self.w)]
-                                 + [shlex.quote(str(a)) for a in args],   # ssh hands these to a shell there
-                                 stdin=stdin, timeout=timeout)
+        # one line for the login shell there, whichever it is / 거기 로그인 셸이 무엇이든 받는 한 줄
+        line = C.agent_line(C.agent_remote(self.w), args, {"HIVEMUX_SWARM_LANG": lang or swarm_i18n.code(),
+                                                           "HIVEMUX_SWARM_KEGS": kegs})
+        rc, out, err = await run(self.ssh(conn) + [line], stdin=stdin, timeout=timeout)
         data = {}
         for line in reversed(out.decode(errors="replace").splitlines()):
             try:
@@ -361,7 +360,7 @@ class Worker(Node):
                   "cat >/dev/null; else cat > {r}.tmp && [ $(($(wc -c < {r}.tmp))) -eq {n} ] && mv {r}.tmp {r} || "
                   "{{ rm -f {r}.tmp; echo cut short >&2; exit 1; }}; fi; "
                   "python3 -c 1 >/dev/null 2>&1 || {{ echo no-python3 >&2; exit 9; }}").format(r=remote, n=len(body))
-        rc, _x, err = await run(self.ssh() + [script], stdin=body, timeout=30)
+        rc, _x, err = await run(self.ssh() + [C.sh_c(script)], stdin=body, timeout=30)
         if rc == 9:
             raise ConnectionError(_("python3 is missing on %s (install the Xcode command line tools there: "
                                     "xcode-select --install)", self.name))
@@ -403,7 +402,7 @@ class Worker(Node):
                 await self.push_agent()
                 await self.refresh_tools()
                 watch = await asyncio.create_subprocess_exec(
-                    *(self.ssh() + ["python3", C.agent_remote(self.w), "watch"]),
+                    *(self.ssh() + [C.agent_line(C.agent_remote(self.w), ["watch"])]),
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
                 self.connected = True
                 self.problem = ""
@@ -522,14 +521,8 @@ class Worker(Node):
         if rc != 0 or self.beacon.startswith("failed"):
             log(self.name, "beacon:", self.beacon)
 
-    def identity_known(self):
-        """Its host key is on file under its name, so another machine at an address is refused.
-        이름으로 호스트 키가 적혀 있다: 그 주소의 다른 기계는 거절된다."""
-        try:
-            with open(C.KNOWN) as f:
-                return any(line.split(" ", 1)[0] == C.host_alias(self.name) for line in f)
-        except OSError:
-            return False
+    async def identity_known(self):
+        return await host_known(self.name)
 
     def candidates(self):
         """Addresses to try besides the current one: LAN first, Tailscale last. / 지금 주소 말고 시도할 곳"""
@@ -574,7 +567,7 @@ class Worker(Node):
         """Where the worker is now, if it moved: LAN addresses it told us, then its old LAN /24s, then
         Tailscale. Only a machine with its host key counts. / 일꾼이 옮겼으면 지금 있는 곳: 알려 준 LAN 주소,
         옛 LAN 대역, 마지막으로 Tailscale. 호스트 키가 같은 기계만 인정한다."""
-        if not self.identity_known():
+        if not await self.identity_known():
             return None
         lan, ts = self.candidates()
         for a in lan:
@@ -742,8 +735,7 @@ class Worker(Node):
         res = [x.strip("/") for x in (settings.get("results", {}) or {}).get("paths", []) if x.strip("/")]
         files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env, res)
         dest = self.rpath(root)
-        rsh = " ".join(C.ssh_on(self.w, self.conns[0].path))
-        base = ["rsync", "-a", "--delete" if files is None else "-a", "-e", rsh]
+        base = ["rsync", "-a", "--delete" if files is None else "-a", "-e", C.rsh(self.w, self.conns[0].path)]
         if files is None:
             skip = list(C.NEVER_SEND) + ["/" + x for x in C.NEVER_SEND_PATHS + tuple(res)] + \
                 ([] if send_env else [".env*"])
@@ -898,6 +890,16 @@ class Worker(Node):
             self.docker_ok = data.get("engine")
             return local
         return None
+
+
+async def host_known(name):
+    """A worker's host key is on file under its name, so another machine at an address is refused. ssh-keygen finds
+    it hashed too (HashKnownHosts yes). / 이름으로 호스트 키가 적혀 있다: 그 주소의 다른 기계는 거절된다. ssh-keygen 은
+    해시된 줄 (HashKnownHosts yes) 도 찾는다."""
+    if not os.path.exists(C.KNOWN):
+        return False
+    rc, _x, _x = await run(["ssh-keygen", "-F", C.host_alias(name), "-f", C.KNOWN], timeout=10)
+    return rc == 0
 
 
 # ====================================================================== port relays / 포트 중계
