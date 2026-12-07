@@ -7,7 +7,8 @@ join, step by step (the master is `add` waiting, the worker is `join`):
      Both show the same 6 digits made from (key, both nonces). The master committed to its nonce before seeing the
      worker's, so nobody in the middle can steer the digits; matching digits mean both talk to each other.
   3. both users press y; the worker polls /join/SID/wait until the master said yes
-  4. the worker lets the key in, waits for Remote Login, POST /join/SID/done with where it is (like the line)
+  4. the worker lets the key in, waits for Remote Login, POST /join/SID/done with where it is (like the line) and
+     the secret its nonce is the sha256 of: only that worker can finish, and only the first finish counts
 It runs nothing fetched from the network. / 네트워크에서 받은 코드는 실행하지 않는다.
 """
 import hashlib, http.server, json, os, queue, re, secrets, shutil, socket, subprocess, sys, tempfile, threading, time
@@ -35,24 +36,32 @@ def mac_name():
     return r.stdout.strip() or socket.gethostname()
 
 
+def key_line(pub):
+    """Shell that lets our key in on its own line: a file whose last line has no newline gets one first, and a key
+    already there on a line of its own is not added again.
+    우리 키를 한 줄로 넣는 셸: 마지막 줄에 줄바꿈이 없으면 먼저 넣고, 이미 한 줄로 있으면 다시 넣지 않는다."""
+    f = "~/.ssh/authorized_keys"
+    return ("mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -qxF '%s' %s 2>/dev/null || "
+            "{ [ -s %s ] && [ -n \"$(tail -c 1 %s)\" ] && echo >> %s; echo '%s' >> %s; }; } && chmod 600 %s"
+            % (pub, f, f, f, f, pub, f, f))
+
+
 def pair_line(pub, url):
     """The one line to paste on the new worker: lets our key in, waits for Remote Login, tells us where it is.
     새 일꾼에 붙여 넣을 한 줄: 키 등록, 원격 로그인 대기, 주소 알림."""
-    body = pub.split()[1]
     words = ("Turn on Remote Login in the window that opens", "Done.", "Tell the master: hivemux swarm add %s")
     q = lambda lg, w: I.table(lg).get(w, w).replace("%s", "").replace("'", "'\\''")  # noqa: E731
     pick = ("L=$(defaults read -g AppleLanguages 2>/dev/null | sed -n '2s/[^a-zA-Z]*\\([a-zA-Z]*\\).*/\\1/p'); "
             "R='%s'; D='%s'; X='%s'; " % tuple(q("en", w) for w in words)
             + "".join("[ \"$L\" = %s ] && R='%s' && D='%s' && X='%s'; " % ((lg,) + tuple(q(lg, w) for w in words))
                       for lg in I.available() if lg != "en"))
-    return (pick + "mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -qF '%s' ~/.ssh/authorized_keys 2>/dev/null || "
-            "echo '%s' >> ~/.ssh/authorized_keys; } && chmod 600 ~/.ssh/authorized_keys && "
+    return (pick + key_line(pub) + " && "
             "{ nc -z -G 2 127.0.0.1 22 2>/dev/null || { echo \"$R\"; open x-apple.systempreferences:com.apple.Sharing-Settings.extension; "
             "until nc -z -G 2 127.0.0.1 22 2>/dev/null; do sleep 2; done; }; } && "
             "{ xcode-select -p >/dev/null 2>&1 || xcode-select --install 2>/dev/null; true; } && "
             "A=\"$(whoami)@$(scutil --get LocalHostName).local\" && "
             "curl -fsS -m 5 --data-urlencode \"a=$A\" --data-urlencode \"ip=$(ipconfig getifaddr en0 || "
-            "ipconfig getifaddr en1)\" %s >/dev/null && echo \"$D\" || echo \"$X$A\"" % (body, pub, url))
+            "ipconfig getifaddr en1)\" %s >/dev/null && echo \"$D\" || echo \"$X$A\"" % url)
 
 
 # ====================================================================== master: waiting / 마스터: 기다리기
@@ -114,6 +123,8 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
             parts = self.path.strip("/").split("/")
             if parts == [token]:
                 with lock:
+                    if got:   # the first answer counts, not a later one / 처음 답만 센다
+                        return self.reply(409)
                     got.update(self.form(), peer=self.client_address[0])
                 done.set()
                 return self.reply(200)
@@ -129,8 +140,14 @@ def pair(wait=900, me="hivemux swarm", use_airdrop=False):
                              state="asked")
                     asks.put(parts[1])
                     return self.reply(200, {"nonce": s["nm"]})
-                if parts[2] == "done" and s["state"] == "ok":
-                    got.update(self.form(), peer=self.client_address[0])
+                if parts[2] == "done" and s["state"] == "ok" and not got:
+                    # the session id went over the network in clear; the secret behind the nonce did not, until now
+                    # 세션 id 는 평문으로 오갔다. nonce 뒤의 비밀은 지금 처음 보낸다
+                    f = self.form()
+                    if hashlib.sha256(f.pop("key", "").encode()).hexdigest() != s.get("nw"):
+                        return self.reply(403)
+                    s["state"] = "done"
+                    got.update(f, peer=self.client_address[0])
                     done.set()
                     return self.reply(200)
             self.reply(409)
@@ -282,7 +299,7 @@ def _let_in(pub):
     os.chmod(d, 0o700)
     path = os.path.join(d, "authorized_keys")
     have = open(path).read() if os.path.exists(path) else ""
-    if pub.split()[1] not in have:
+    if not any(ln.split()[:2] == pub.split()[:2] for ln in have.splitlines()):
         with open(path, "a") as f:
             f.write(("" if not have or have.endswith("\n") else "\n") + pub + "\n")
     os.chmod(path, 0o600)
@@ -324,7 +341,8 @@ def join(argv):
         pub, sid = hello.get("pub", ""), hello.get("sid", "")
         if not KEY_RE.match(pub) or not re.match(r"^[\w-]+$", sid):
             raise ValueError(_("odd answer"))
-        nw = secrets.token_hex(16)
+        key = secrets.token_hex(16)
+        nw = hashlib.sha256(key.encode()).hexdigest()   # the master learns the key only when we finish / 끝낼 때 알린다
         nm = _call(base, "/join/%s/nonce" % sid, {"nonce": nw, "name": mac_name()}).get("nonce", "")
         if hashlib.sha256(nm.encode()).hexdigest() != hello.get("commit"):
             raise ValueError(_("the master's answer does not match what it promised"))
@@ -367,7 +385,7 @@ def join(argv):
         if ip:
             break
     try:
-        _call(base, "/join/%s/done" % sid, {"a": a, "ip": ip})
+        _call(base, "/join/%s/done" % sid, {"a": a, "ip": ip, "key": key})
     except (OSError, ValueError):
         print("  " + _("Tell the master: hivemux swarm add %s", a))
         return 1

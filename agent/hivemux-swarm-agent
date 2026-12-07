@@ -299,6 +299,41 @@ def live_jobs():
     return out
 
 
+def started_at(pid):
+    """When a process started, as ps says it ("" when there is none). / 프로세스가 시작한 때 (없으면 "")"""
+    try:
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                           env=dict(os.environ, LC_ALL="C"))
+        return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def boot_id():
+    """Changes with every boot. / 부팅마다 바뀐다."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        pass
+    try:
+        r = subprocess.run(["sysctl", "-n", "kern.bootsessionuuid"], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def still_ours(j):
+    """True when the group a job file names is still that job's, not a new one with the same number: same boot, and
+    its leader is the process we started (or gone, leaving its group: a number is not given out again while a group
+    has it). 작업 파일의 그룹이 아직 그 작업의 것이면 True: 같은 부팅이고, 리더가 우리가 띄운 프로세스 (또는 리더는 끝나고
+    그룹만 남음: 그룹이 있는 동안 그 번호는 다시 쓰이지 않는다)."""
+    if not j.get("boot") or not j.get("start") or j["boot"] != boot_id():
+        return False
+    now = started_at(j["pgid"])
+    return not now or now == j["start"]
+
+
 def end_group(pgid, grace=5.0):
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -359,7 +394,7 @@ def cmd_exec(args):
     jf = os.path.join(JOBS, job + ".json")
     with open(jf, "w") as f:
         json.dump({"job": job, "pid": p.pid, "pgid": p.pid, "agent": os.getpid(), "cwd": cwd, "cmd": cmd,
-                   "started": t0}, f)
+                   "started": t0, "start": started_at(p.pid), "boot": boot_id()}, f)
     if o.get("ports") == "1":
         # a long-running job: say which ports its group listens on, whenever that changes
         # 오래 도는 작업: 그룹이 듣는 포트가 바뀔 때마다 알린다
@@ -434,7 +469,8 @@ def cmd_reap(_args):
             continue
         if alive(j.get("agent", 0)):
             continue
-        if group_alive(j["pgid"]):
+        # a file from before a reboot names a number someone else may have now / 재부팅 전 파일의 번호는 남의 것일 수 있다
+        if group_alive(j["pgid"]) and still_ours(j):
             end_group(j["pgid"], grace=3.0)
             n += 1
         try:

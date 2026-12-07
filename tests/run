@@ -89,6 +89,11 @@ mkdir -p .hivemux/work && echo x > .hivemux/work/profile.txt
 "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1
 check "hivemux's own work folder is not sent" "[ ! -e $T/pc2$(pwd -P)/.hivemux/work/profile.txt ]"
 rm -rf .hivemux
+FL="$T/fl"; mkdir -p "$FL/.claude/worktrees/feat" "$FL/sub/inner" && git -C "$FL" init -q && git -C "$FL/sub/inner" init -q
+echo S=1 > "$FL/.env"; echo S=2 > "$FL/.claude/worktrees/feat/.env"; echo S=3 > "$FL/sub/inner/.env"; echo S=4 > "$FL/.env.local"
+fl() { python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(" ".join(sorted(f for f in C.file_list(sys.argv[2], sys.argv[3] == "1") if ".env" in f)))' "$HERE/../lib" "$FL" "$1"; }
+check "the .env files of other checkouts inside are not sent" "[ \"\$(fl 1)\" = '.env .env.local' ]"
+check "env = false: no .env file git does not track is sent" "[ -z \"\$(fl 0)\" ]"
 mkdir -p node_modules/scratch; out=$(cd node_modules/scratch && "$S" run --on pc2 -c 'echo hi' 2>&1); rc=$?
 check "a folder the copy lacks: says so, exit 127" "[ $rc = 127 ] && echo \"\$out\" | grep -q 'no folder'"
 rm -rf node_modules/scratch
@@ -292,6 +297,37 @@ d1=$(grep -o 'Code: [0-9 ]*' "$J/w2" | grep -o '[0-9][0-9 ]*$'); d2=$(grep -o 'C
 check "join: both show the same digits" "[ -n \"$d1\" ] && [ \"$d1\" = \"$d2\" ]"
 check "  ...the master's key is let in" "[ $rc = 0 ] && grep -qF \"\$(cut -d' ' -f2 $J/home/data/id_ed25519.pub)\" $J/ssh/authorized_keys"
 check "  ...and the master hears where it is" "grep -q 'answered' $J/m2"
+# someone else on the network tries to finish the join: only the worker that knows its secret can, once
+# 네트워크의 다른 누가 join 을 끝내려 한다: 비밀을 아는 일꾼만, 한 번만 끝낼 수 있다
+( sleep 4; echo y ) | PYTHONUNBUFFERED=1 HIVEMUX_SWARM_HOME="$J/home" "$S" add >"$J/m3" 2>&1 & mp=$!
+sleep 1
+codes=$(python3 - "$HIVEMUX_SWARM_PAIR_PORT" <<'PY'
+import hashlib, json, secrets, sys, time, urllib.error, urllib.parse, urllib.request
+base = "http://127.0.0.1:%s" % sys.argv[1]
+def call(path, data=None):
+    body = urllib.parse.urlencode(data).encode() if data is not None else None
+    try:
+        with urllib.request.urlopen(base + path, data=body, timeout=5) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+    except OSError:
+        return 0, {}
+sid = call("/join/hello")[1]["sid"]
+key = secrets.token_hex(16)
+call("/join/%s/nonce" % sid, {"nonce": hashlib.sha256(key.encode()).hexdigest(), "name": "t"})
+for i in range(20):
+    if call("/join/%s/wait" % sid)[1].get("state") == "ok":
+        break
+    time.sleep(0.5)
+a = call("/join/%s/done" % sid, {"a": "x@10.0.0.66", "key": "guess"})[0]
+b = call("/join/%s/done" % sid, {"a": "me@127.0.0.1", "key": key})[0]
+c = call("/join/%s/done" % sid, {"a": "x@10.0.0.66", "key": key})[0]
+print(a, b, "again" if c == 200 else "no")
+PY
+)
+sleep 1; kill $mp 2>/dev/null; wait $mp 2>/dev/null
+check "join: a finish without the worker's secret is refused, and only the first counts" "[ \"$codes\" = '403 200 no' ] && grep -q 'me@127.0.0.1 answered' $J/m3"
 unset HIVEMUX_SWARM_PAIR_PORT HIVEMUX_SWARM_TEST_JOIN_DIR
 
 # every language file: the same lines as the code, the same %s / %d in the same order

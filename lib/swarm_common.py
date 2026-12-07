@@ -426,16 +426,31 @@ def file_list(root, send_env=True):
     files = [f for f in r.stdout.decode("utf-8", "surrogateescape").split("\0") if f]
     # deleted but not yet committed files are still listed by --cached / 지웠지만 커밋 전인 파일도 나온다
     files = [f for f in files if not f.startswith(NEVER_SEND_PATHS) and os.path.lexists(os.path.join(root, f))]
-    if send_env:
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in NEVER_SEND]
-            for fn in filenames:
-                if fn.startswith(".env"):
-                    rel = os.path.relpath(os.path.join(dirpath, fn), root)
-                    if rel not in files:
-                        files.append(rel)
-            if dirpath.count(os.sep) - root.count(os.sep) >= 3:
-                dirnames[:] = []
+    if not send_env:
+        # untracked .env.local or .envrc that .gitignore misses stay here too (committed ones are the repository's)
+        # .gitignore 가 놓친 추적 안 된 .env.local, .envrc 도 여기 남는다 (커밋된 것은 저장소의 것)
+        try:
+            r = subprocess.run(["git", "-C", root, "ls-files", "-z", "--others", "--exclude-standard"],
+                               capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        loose = set(r.stdout.decode("utf-8", "surrogateescape").split("\0"))
+        return [f for f in files if not (f in loose and os.path.basename(f).startswith(".env"))]
+    for dirpath, dirnames, filenames in os.walk(root):
+        # not other checkouts' (worktrees, nested repositories): their secrets are theirs, and their folders would
+        # appear in the copy / 다른 체크아웃 (워크트리, 안에 든 저장소) 의 것은 보내지 않는다
+        dirnames[:] = [d for d in dirnames if d not in NEVER_SEND and not
+                       (os.path.relpath(os.path.join(dirpath, d), root) + "/").startswith(NEVER_SEND_PATHS)
+                       and not os.path.exists(os.path.join(dirpath, d, ".git"))]
+        for fn in filenames:
+            if fn.startswith(".env"):
+                rel = os.path.relpath(os.path.join(dirpath, fn), root)
+                if rel not in files:
+                    files.append(rel)
+        if dirpath.count(os.sep) - root.count(os.sep) >= 3:
+            dirnames[:] = []
     return files
 
 
