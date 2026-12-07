@@ -707,7 +707,7 @@ def cmd_status(argv):
         print(_("the scheduler is not running (it starts with the next hivemux swarm command)"))
         return 1
     if "--json" in argv:
-        print(json.dumps(st, indent=1))
+        _print(json.dumps(st, indent=1))
         return 0
     ui = T.Style()
     if not ui.tty:
@@ -755,7 +755,7 @@ def status_plain(st):
 
 
 def hook_installed():
-    s = C.read_json(os.path.expanduser("~/.claude/settings.json"), {}) or {}
+    s = C.read_settings(C.user_settings_path()) or {}
     for ent in (s.get("hooks", {}) or {}).get("PreToolUse", []) or []:
         for h in ent.get("hooks", []) or []:
             if "hivemux-swarm" in h.get("command", "") and " hook" in h.get("command", ""):
@@ -866,7 +866,7 @@ def cmd_hook(argv):
         return 0
     out = decide(data)
     if out:
-        print(json.dumps(out))
+        _print(json.dumps(out))   # as it is: no rewording of the command / 그대로: 명령의 말을 바꾸지 않는다
     return 0
 
 
@@ -900,14 +900,18 @@ def decide(data):
 
 
 def hook_settings(what):
-    path = os.path.expanduser("~/.claude/settings.json")
-    s = C.read_json(path, {}) or {}
-    hooks = s.setdefault("hooks", {})
-    pre = hooks.setdefault("PreToolUse", [])
-    mine = lambda h: "hivemux-swarm" in h.get("command", "") and h.get("command", "").rstrip().endswith(" hook")
     if what == "status":
         print(_("installed") if hook_installed() else _("not installed"))
         return 0
+    path = C.user_settings_path()
+    s = C.read_settings(path)
+    if s is None:
+        # writing back what we could read would drop the rest / 읽은 것만 다시 쓰면 나머지가 사라진다
+        print(_("cannot read %s as JSON; fix it and try again (nothing changed)", path), file=sys.stderr)
+        return 1
+    hooks = s.setdefault("hooks", {})
+    pre = hooks.setdefault("PreToolUse", [])
+    mine = lambda h: "hivemux-swarm" in h.get("command", "") and h.get("command", "").rstrip().endswith(" hook")
     for ent in pre:
         ent["hooks"] = [h for h in ent.get("hooks", []) if not mine(h)]
     pre[:] = [e for e in pre if e.get("hooks")]
@@ -922,8 +926,8 @@ def hook_settings(what):
         bdir = os.path.join(C.DATA, "backups")
         os.makedirs(bdir, exist_ok=True)
         shutil.copy2(path, os.path.join(bdir, "settings.json.%s" % time.strftime("%Y%m%d-%H%M%S")))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    C.write_json(path, s)
+    # through a link (dotfiles), so the link stays / 링크 (dotfiles) 를 따라 쓴다. 링크는 그대로
+    C.write_json(os.path.realpath(path), s)
     print(_("hook installed (%s); Claude sessions started from now on use it", path) if what == "install" else
           _("hook removed (%s); Claude sessions started from now on run commands where they are", path))
     return 0

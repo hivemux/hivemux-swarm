@@ -11,6 +11,7 @@ S="$HERE/../bin/hivemux-swarm"
 T="${T:-$(mktemp -d /tmp/swarm-test.XXXX)}"
 export HIVEMUX_SWARM_HOME="$T/home"
 export HIVEMUX_SWARM_LANG=en  # the checks read English / 검사는 영어 문구를 읽는다
+export HIVEMUX_SWARM_TEST_MANAGED_DIR="$T/managed"   # Claude Code's managed settings / 관리 설정
 pass=0; fail=0
 ok() { echo "  ok    $1"; pass=$((pass+1)); }
 no() { echo "  FAIL  $1"; fail=$((fail+1)); }
@@ -155,7 +156,7 @@ check "  ...within 2 s" "[ \$(( \$(date +%s) - t0 )) -le 2 ]"
 echo "== hook"
 FH="$T/fakehome"; mkdir -p "$FH/.claude"
 echo '{"permissions":{"allow":["Bash(npm test:*)","Bash(npm run test:*)"]}}' > "$FH/.claude/settings.json"
-h() { printf "%s" "$1" | env -u CLAUDE_PROJECT_DIR HOME="$FH" "$S" hook; }
+h() { printf "%s" "$1" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" "$S" hook; }
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
 check "hook rewrites a test, allow when the rule allowed it" "echo \"\$out\" | grep -q 'run -c' && echo \"\$out\" | grep -q '\"allow\"'"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test & rm -rf x\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}")
@@ -174,6 +175,46 @@ out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"cwd\":\"$
 check "hook leaves other commands alone" "[ -z \"\$out\" ]"
 out=$(h "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"/\"}")
 check "hook leaves projects that are not on alone" "[ -z \"\$out\" ]"
+# deny rules from every place Claude Code reads them / Claude Code 가 거부 규칙을 읽는 모든 곳
+NT="{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"$P\",\"permission_mode\":\"default\"}"
+mkdir -p "$T/managed"; echo '{"permissions":{"deny":["Bash(npm test:*)"]}}' > "$T/managed/managed-settings.json"
+out=$(h "$NT"); rm -rf "$T/managed"
+check "hook: a managed deny rule keeps the command as it is" "[ -z \"\$out\" ]"
+mkdir -p "$T/managed/managed-settings.d"; echo '{"permissions":{"deny":["Bash(npm test)"]}}' > "$T/managed/managed-settings.d/10-x.json"
+out=$(h "$NT"); rm -rf "$T/managed"
+check "  ...and one in managed-settings.d" "[ -z \"\$out\" ]"
+mkdir -p "$T/cfgdir"; echo '{"permissions":{"deny":["Bash(npm test:*)"]}}' > "$T/cfgdir/settings.json"
+out=$(printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR CLAUDE_CONFIG_DIR="$T/cfgdir" HOME="$FH" "$S" hook)
+check "  ...and one in \$CLAUDE_CONFIG_DIR" "[ -z \"\$out\" ]"
+out=$(printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" sh -c '"$0" hook; true' "$S" \
+  --settings '{"permissions":{"deny":["Bash(npm test)"]}}')
+check "  ...and one given to claude with --settings" "[ -z \"\$out\" ]"
+WT="$T/wtmain"; mkdir -p "$WT" && git -C "$WT" init -q && git -C "$WT" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x
+git -C "$WT" worktree add -q "$WT/.claude/worktrees/feat" 2>/dev/null; touch "$WT/.claude/worktrees/feat/.hivemux-swarm.toml"
+WTC="{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test\"},\"cwd\":\"$WT/.claude/worktrees/feat\",\"permission_mode\":\"default\"}"
+out=$(h "$WTC")
+check "hook: a worktree's command is sent out" "echo \"\$out\" | grep -q 'run -c'"
+echo '{"permissions":{"deny":["Bash(npm test)"]}}' > "$WT/.claude/settings.local.json"
+out=$(h "$WTC")
+check "  ...not when the main checkout's local settings deny it" "[ -z \"\$out\" ]"
+FB="$T/bomhome"; mkdir -p "$FB/.claude"
+printf '\xef\xbb\xbf{"model":"x","permissions":{"deny":["Bash(npm test:*)"]}}' > "$FB/.claude/settings.json"
+hb() { printf "%s" "$1" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FB" "$S" hook; }
+out=$(hb "$NT")
+check "hook: settings that start with a BOM still deny" "[ -z \"\$out\" ]"
+HOME="$FB" env -u CLAUDE_CONFIG_DIR "$S" hook install >/dev/null 2>&1
+check "hook install keeps everything settings with a BOM hold" "python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(not (s[\"model\"] == \"x\" and s[\"permissions\"][\"deny\"] and s[\"hooks\"][\"PreToolUse\"]))' $FB/.claude/settings.json"
+echo '{"model": "x",' > "$FB/.claude/settings.json"
+HOME="$FB" env -u CLAUDE_CONFIG_DIR "$S" hook install >/dev/null 2>&1; rc=$?
+check "  ...and writes nothing over settings it cannot read" "[ $rc = 1 ] && [ \"\$(cat $FB/.claude/settings.json)\" = '{\"model\": \"x\",' ]"
+out=$(hb "$NT")
+check "hook: settings it cannot read keep the command as it is" "[ -z \"\$out\" ]"
+mkdir -p "$FB/dot"; echo '{"model":"y"}' > "$FB/dot/settings.json"; ln -sf "$FB/dot/settings.json" "$FB/.claude/settings.json"
+HOME="$FB" env -u CLAUDE_CONFIG_DIR "$S" hook install >/dev/null 2>&1
+check "hook install writes through a settings link" "[ -L $FB/.claude/settings.json ] && grep -q PreToolUse $FB/dot/settings.json"
+out=$(printf "%s" "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- --grep 'hivemux swarm status'\"},\"cwd\":\"$P\"}" |
+  env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" PATH=/usr/bin:/bin "$S" hook)
+check "hook: the command comes back word for word without hivemux installed" "echo \"\$out\" | grep -q 'hivemux swarm status'"
 
 if [ -n "$LX" ]; then
   echo "== dev server on a Linux worker, port relayed"

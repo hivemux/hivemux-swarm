@@ -212,7 +212,7 @@ def write_config(c):
 
 def read_json(path, default=None):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8-sig") as f:
             return json.load(f)
     except (FileNotFoundError, ValueError):
         return default
@@ -642,12 +642,139 @@ def agent_remote(w):
 
 
 # ------------------------------------------------------------------ Claude permission rules / Claude 권한 규칙
-def _rules(kind):
-    out = []
-    paths = [os.path.expanduser("~/.claude/settings.json")]
-    for p in paths:
-        s = read_json(p, {}) or {}
-        out += [r for r in (s.get("permissions", {}) or {}).get(kind, []) if isinstance(r, str)]
+def claude_dir():
+    """Claude Code's user folder: $CLAUDE_CONFIG_DIR, else ~/.claude. / Claude Code 의 사용자 폴더."""
+    return os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+
+
+def user_settings_path():
+    return os.path.join(claude_dir(), "settings.json")
+
+
+# managed settings an administrator puts there; tests point it elsewhere / 관리자가 두는 설정. 시험은 다른 곳을 가리킨다
+MANAGED_DIR = os.environ.get("HIVEMUX_SWARM_TEST_MANAGED_DIR") or (
+    "/Library/Application Support/ClaudeCode" if os.uname().sysname == "Darwin" else "/etc/claude-code")
+
+
+def read_settings(path):
+    """A Claude Code settings file: {} when there is none, None when it is there but cannot be read (a BOM is fine).
+    Claude Code 설정 파일: 없으면 {}, 있는데 읽을 수 없으면 None (BOM 은 괜찮다)."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            s = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    return s if isinstance(s, dict) else None
+
+
+def _claude_flags():
+    """--settings and --setting-sources of the Claude Code above us: ([settings values], sources or None), or None
+    when we cannot tell. / 위에 있는 Claude Code 의 --settings 와 --setting-sources. 알 수 없으면 None."""
+    vals, sources, pid = [], None, os.getppid()
+    for _i in range(4):
+        if pid <= 1:
+            break
+        try:
+            r = subprocess.run(["ps", "-ww", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True,
+                               timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        ppid, _s, args = r.stdout.strip().partition(" ")
+        for m in re.finditer(r"(?:^|\s)--settings(?:=|\s+)", args):
+            vals.append(args[m.end():])
+        m = re.search(r"(?:^|\s)--setting-sources(?:=|\s+)(\S*)", args)
+        if m and sources is None:
+            sources = [x.strip() for x in m.group(1).split(",") if x.strip()]
+        try:
+            pid = int(ppid)
+        except ValueError:
+            break
+    return vals, sources
+
+
+def _flag_settings(v):
+    """The settings a --settings value gives (inline JSON or an absolute file), or None. / --settings 값의 설정"""
+    if v.startswith("{"):
+        try:
+            s = json.JSONDecoder().raw_decode(v)[0]
+        except ValueError:
+            return None
+        return s if isinstance(s, dict) else None
+    path = v.split()[0] if v.split() else ""
+    return read_settings(path) if path.startswith("/") and os.path.isfile(path) else None
+
+
+def _local_roots(cwd):
+    """Where Claude Code may keep this session's settings.local.json besides the project folder: the git root and the
+    main checkout's root (for a worktree). / 프로젝트 폴더 말고 settings.local.json 이 있을 수 있는 곳: git 루트와 본 체크아웃."""
+    try:
+        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    lines = r.stdout.splitlines() if r.returncode == 0 else []
+    if len(lines) != 2:
+        return []
+    return [lines[0], os.path.dirname(os.path.realpath(os.path.join(cwd, lines[1])))]
+
+
+_rules_cache = {}
+
+
+def claude_rules(cwd):
+    """{"allow", "deny", "ask": [rules]} from every settings file Claude Code takes rules from in a session at cwd,
+    or None when one of them is there but cannot be read: then we cannot know what it denies.
+    Rules found only where Claude Code may not look (a main checkout's local file, sources it was told to skip)
+    count for deny and ask, never for allow.
+    cwd 에서 Claude Code 가 규칙을 읽는 모든 설정 파일의 규칙. 하나라도 읽을 수 없으면 None (무엇을 막는지 모른다).
+    Claude Code 가 보지 않을 수도 있는 곳의 규칙은 거부와 확인에만 센다. 허용에는 쓰지 않는다."""
+    key = os.path.realpath(cwd)
+    if key in _rules_cache:
+        return _rules_cache[key]
+    out = None
+    flags = _claude_flags()
+    if flags is not None:
+        vals, sources = flags
+        ok = lambda src: sources is None or src in sources  # noqa: E731
+        files = [(user_settings_path(), ok("user")), (os.path.join(MANAGED_DIR, "managed-settings.json"), True)]
+        drop = os.path.join(MANAGED_DIR, "managed-settings.d")
+        try:
+            files += [(os.path.join(drop, f), True) for f in sorted(os.listdir(drop)) if f.endswith(".json")]
+        except FileNotFoundError:
+            pass
+        except OSError:
+            files = None
+        d = claude_project_dir(cwd)
+        if files is not None and d:
+            files += [(os.path.join(d, ".claude", "settings.json"), ok("project")),
+                      (os.path.join(d, ".claude", "settings.local.json"), ok("local"))]
+        if files is not None:
+            files += [(os.path.join(r, ".claude", "settings.local.json"), False) for r in _local_roots(cwd)]
+        sets, seen = [], set()
+        for p, allow in files or []:
+            rp = os.path.realpath(p)
+            if rp not in seen:
+                seen.add(rp)
+                sets.append((read_settings(p), allow))
+        sets += [(_flag_settings(v), True) for v in vals]
+        if files is not None and all(s is not None for s, _a in sets):
+            out = {"allow": [], "deny": [], "ask": []}
+            for s, allow in sets:
+                perms = s.get("permissions") or {}
+                if not isinstance(perms, dict):
+                    out = None
+                    break
+                for kind in ("allow", "deny", "ask") if allow else ("deny", "ask"):
+                    rules = perms.get(kind) or []
+                    if not isinstance(rules, list):
+                        out = None
+                        break
+                    out[kind] += [r for r in rules if isinstance(r, str)]
+                if out is None:
+                    break
+    _rules_cache[key] = out
     return out
 
 
@@ -665,19 +792,6 @@ def claude_project_dir(cwd):
         if parent == d:
             return None
         d = parent
-
-
-def project_rules(cwd, kind):
-    """Rules of that one project only, as Claude Code reads them; not of every folder above.
-    그 프로젝트 하나의 규칙만, Claude Code 처럼. 위의 모든 폴더가 아니라."""
-    out = []
-    d = claude_project_dir(cwd)
-    if not d:
-        return out
-    for name in ("settings.json", "settings.local.json"):
-        s = read_json(os.path.join(d, ".claude", name), {}) or {}
-        out += [r for r in (s.get("permissions", {}) or {}).get(kind, []) if isinstance(r, str)]
-    return out
 
 
 def bash_rule_matches(rule, cmd):
@@ -803,11 +917,11 @@ EXECUTORS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "exec", "xargs"
 def allowed_by_rules(cmd, cwd):
     """True when the line is plainly simple, every command of it is allowed by an allow rule, and none hits a deny
     or ask rule. 줄이 분명히 단순하고, 모든 명령이 허용 규칙에 맞고, 거부·확인 규칙에 걸리지 않으면 True."""
-    allow = _rules("allow") + project_rules(cwd, "allow")
-    stop = _rules("deny") + _rules("ask") + project_rules(cwd, "deny") + project_rules(cwd, "ask")
+    rules = claude_rules(cwd)
     parts = plain_parts(cmd)
-    if not parts:
+    if not parts or rules is None:
         return False
+    allow, stop = rules["allow"], rules["deny"] + rules["ask"]
     for p in parts:
         if any(bash_rule_matches(r, p) or bash_rule_matches(r, _bare(p)) for r in stop):
             return False
@@ -818,9 +932,13 @@ def allowed_by_rules(cmd, cwd):
 
 def denied_by_rules(cmd, cwd):
     """True when a deny rule hits a command of the line, or, with deny rules set, when the line is not plainly
-    simple (we cannot check it, so we leave it to Claude Code).
-    거부 규칙에 걸리면 True. 거부 규칙이 있는데 줄이 단순하지 않아도 True (따질 수 없으니 Claude Code 에 맡긴다)."""
-    stop = _rules("deny") + project_rules(cwd, "deny")
+    simple (we cannot check it, so we leave it to Claude Code), or when a settings file cannot be read.
+    거부 규칙에 걸리면 True. 거부 규칙이 있는데 줄이 단순하지 않거나, 설정 파일을 읽을 수 없어도 True
+    (따질 수 없으니 Claude Code 에 맡긴다)."""
+    rules = claude_rules(cwd)
+    if rules is None:
+        return True
+    stop = rules["deny"]
     if not stop:
         return False
     parts = plain_parts(cmd)
