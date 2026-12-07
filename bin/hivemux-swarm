@@ -321,18 +321,33 @@ def parse_mark(text):
     return out
 
 
-def run_remote(link, placed, cmd, kind):
+def run_remote(link, placed, cmd, kind, root=None):
     """Run on a worker over the pooled connection; ('exit', code, stats) or ('lost', None, None).
     풀 연결로 일꾼에서 실행. ('exit', 코드, 통계) 또는 ('lost', None, None)."""
-    env = dict(placed.get("env") or {})
+    # the job gets this shell's environment, as it would here, with the scheduler's on top
+    # 작업은 여기서처럼 이 셸의 환경을 받고, 그 위에 배정 담당의 것을 얹는다
+    remote = placed.get("remote_root")
+    env = C.forward_env(os.environ, root, remote)
+    env.update(C.keep_own_flags(placed.get("env") or {}, os.environ))
+    env["HIVEMUX_SWARM"] = "0"
     # the worker speaks this Mac's language, as for the scheduler's calls / 일꾼도 이 Mac 의 언어로
-    args = ["HIVEMUX_SWARM_LANG=" + swarm_i18n.code(), "python3", placed["agent"], "exec", "--job", placed["id"], "--cwd", placed["cwd"], "--env",
-            json.dumps(env)]
+    args = ["HIVEMUX_SWARM_LANG=" + swarm_i18n.code(), "python3", placed["agent"], "exec", "--job", placed["id"],
+            "--cwd", placed["cwd"], "--env", "-"]
+    if remote:
+        # results left by an earlier run must not come back as this one's / 앞선 실행의 결과가 이번 것으로 오지 않게
+        args += ["--root", remote, "--clear", json.dumps(placed.get("results") or [])]
     if kind == "long":
         args += ["--ports", "1"]
     args += ["--", cmd]
     argv = placed["ssh"] + [" ".join(shlex.quote(a) for a in args)]
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        # on stdin, not the command line, where the worker's process list would show secrets
+        # 명령줄이 아니라 표준 입력으로: 명령줄은 일꾼의 프로세스 목록에 비밀을 드러낸다
+        p.stdin.write((json.dumps(env) + "\n").encode())
+        p.stdin.flush()
+    except OSError:
+        pass
     result = {}
     blocked = []
 
@@ -460,6 +475,10 @@ def cmd_run(argv):
         print(_("swarm: this Docker command mounts folders of this Mac, which %s does not have at those paths; "
                 "run it without --on", on), file=sys.stderr)
         return 2
+    reason = not on and C.stays_here(cmd, settings, cwd, root, kind)
+    if reason:
+        note(_("running here: %s", reason))
+        on = "master"
     link = connect()
     if not link:
         return run_local(cmd, why=_("the scheduler did not answer; running here"))
@@ -529,7 +548,7 @@ def cmd_run(argv):
             send_quiet(link, {"op": "done", "exit": rc, "record": False})
             link.close()
             return rc
-        state, code, stats = run_remote(link, placed, cmd, kind)
+        state, code, stats = run_remote(link, placed, cmd, kind, root)
         if state == "nodir":
             # the worker has no such folder (not in its copy, e.g. a folder git does not track): run it here
             # 일꾼에 그 폴더가 없다 (git 이 모르는 폴더 등): 여기서 돌린다
@@ -949,6 +968,8 @@ def decide(data):
         return None
     root, settings = C.project_of(cwd)
     if not root or not C.heavy(cmd, settings):
+        return None
+    if C.stays_here(cmd, settings, cwd, root, C.kind_of(cmd, settings), hook=True):
         return None
     if C.denied_by_rules(cmd, cwd):
         return None

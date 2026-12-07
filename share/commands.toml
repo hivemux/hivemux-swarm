@@ -30,3 +30,12 @@ send = [
 long = ["npm run dev", "npm start", "pnpm dev", "pnpm run dev", "yarn dev", "bun run dev", "bun dev",
         "npx next dev", "next dev", "vite", "npx vite"]
 docker = ["docker build", "docker run", "docker compose up", "docker-compose up", "docker buildx build"]
+
+# builds whose output this computer uses: they stay here unless the project's [results] paths bring outputs back
+# (or its [commands] add names them). make with only test, check, lint or vet targets, tsc --noEmit and
+# go build ./... leave nothing and go out.
+# 이 컴퓨터가 산출물을 쓰는 빌드: 프로젝트의 [results] paths 가 산출물을 가져오지 않으면 (또는 [commands] add 에
+# 적지 않으면) 여기서 돈다. test, check, lint, vet 대상만 있는 make, tsc --noEmit, go build ./... 는 남기는 것이 없어 나간다.
+outputs = ["npm run build*", "pnpm build", "pnpm run build*", "yarn build", "yarn run build*", "bun run build*",
+           "npx tsc", "tsc", "cargo build", "go build", "make", "cmake --build", "swift build", "mvn package",
+           "mvn install", "gradle build", "./gradlew build", "dotnet build"]

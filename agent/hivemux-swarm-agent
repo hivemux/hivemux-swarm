@@ -45,7 +45,7 @@ hivemux swarm 일꾼 에이전트: 파일 하나. 마스터가 ssh 로 보내며
 
 Python 3.9 (macOS command line tools), standard library only.
 """
-import fcntl, hashlib, json, os, platform, re, resource, select, shutil, signal, subprocess, sys, threading, time
+import fcntl, hashlib, json, os, platform, re, resource, select, shlex, shutil, signal, subprocess, sys, threading, time
 
 HOME = os.path.expanduser("~")
 
@@ -97,14 +97,39 @@ MASTER = os.path.join(STATE, "master.json")      # the master's watch: when it l
 EXTRA_PATH = [
     os.path.join(HOME, ".local/share/mise/shims"), os.path.join(HOME, ".local/bin"),
     os.path.join(HOME, ".cargo/bin"), os.path.join(HOME, "go/bin"), os.path.join(HOME, ".bun/bin"),
+    # Homebrew's rustup is keg-only: rustup, cargo and rustc are only here / keg-only 라서 여기에만 있다
+    "/opt/homebrew/opt/rustup/bin", "/usr/local/opt/rustup/bin",
     "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin",
 ]
+BREW_PREFIXES = ("/opt/homebrew", "/usr/local")
+POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 
 
-def tool_env(extra=None):
+def front_path(extra=None):
+    """Folders that go before the worker's own PATH: the keg-only Homebrew formulas the master's tools come from
+    (HIVEMUX_SWARM_KEGS, such as node@22), then where tools usually live.
+    일꾼 자신의 PATH 앞에 둘 폴더: 마스터의 도구가 온 keg-only Homebrew 포뮬러 (HIVEMUX_SWARM_KEGS, 예: node@22),
+    그다음 도구가 흔히 있는 곳."""
+    kegs = ((extra or {}).get("HIVEMUX_SWARM_KEGS") or os.environ.get("HIVEMUX_SWARM_KEGS") or "").split(",")
+    return [os.path.join(b, "opt", k, "bin") for k in kegs if re.match(r"^[\w.+-]+@[\w.+-]+$", k)
+            for b in BREW_PREFIXES] + EXTRA_PATH
+
+
+def shell_argv(cmd, front):
+    """A login shell running cmd with front back before PATH once the profile ran: macOS's path_helper puts
+    /usr/bin first again, and Apple's python3 or the java stub would win over the tools the probe found.
+    cmd 를 돌리는 로그인 셸. 프로필이 돈 뒤 front 를 PATH 앞에 다시 둔다: macOS 의 path_helper 가 /usr/bin 을 다시 앞에
+    두면 Apple 의 python3 나 java 껍데기가 찾아 둔 도구를 이긴다."""
+    sh = login_shell()
+    if os.path.basename(sh) not in POSIX_SHELLS:
+        sh = "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh"   # Claude's commands are POSIX shell
+    return [sh, "-lc", "PATH=%s:\"$PATH\"; export PATH\n%s" % (shlex.quote(":".join(front)), cmd)]
+
+
+def tool_env(extra=None, front=None):
     env = dict(os.environ)
     seen, parts = set(), []
-    for p in EXTRA_PATH + env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(":"):
+    for p in (front or front_path(extra)) + env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(":"):
         if p and p not in seen:
             seen.add(p)
             parts.append(p)
@@ -376,20 +401,77 @@ def parse_opts(args, flags):
     return opts, []
 
 
+def read_line(fd):
+    """One line from fd, read a byte at a time so nothing after it is taken. / 줄 하나. 뒤의 것은 남긴다"""
+    b = b""
+    while not b.endswith(b"\n"):
+        c = os.read(fd, 1)
+        if not c:
+            break
+        b += c
+    return b
+
+
+def venv_of(cwd, root):
+    """The project's .venv (uv sync, poetry install made it) nearest cwd, up to the copy's root, or None.
+    cwd 에서 사본의 루트까지 가장 가까운 프로젝트의 .venv (uv sync, poetry install 이 만든 것)."""
+    d = cwd
+    while True:
+        v = os.path.join(d, ".venv")
+        if os.path.isfile(os.path.join(v, "pyvenv.cfg")) and os.path.isdir(os.path.join(v, "bin")):
+            return v
+        if not root or d == root or not d.startswith(root.rstrip("/") + "/"):
+            return None
+        d = os.path.dirname(d)
+
+
+def clear_results(root, rels):
+    """Take the [results] paths out of the copy before a job, so only what this job makes comes back.
+    작업 전에 사본에서 [results] 경로를 지운다. 이번 작업이 만든 것만 돌아가게."""
+    if not os.path.isfile(os.path.join(root, COPY_MARK)):
+        return   # only in a copy swarm made / swarm 이 만든 사본에서만
+    for rel in rels:
+        rel = str(rel).strip("/")
+        if not rel or ".." in rel.split("/"):
+            continue
+        p = os.path.join(root, rel)
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)
+            elif os.path.lexists(p):
+                os.unlink(p)
+        except OSError:
+            pass
+
+
 def cmd_exec(args):
-    o, rest = parse_opts(args, {"job", "cwd", "env", "ports"})
+    o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear"})
     cmd = " ".join(rest) if len(rest) != 1 else rest[0]
     job = re.sub(r"[^A-Za-z0-9_.-]", "_", o.get("job", "job"))
-    env = tool_env(json.loads(o["env"]) if o.get("env") else None)
+    # "-": the environment is the first line of stdin, kept off the command line / "-": 표준 입력의 첫 줄
+    raw = read_line(0) if o.get("env") == "-" else (o.get("env") or "").encode()
+    extra = json.loads(raw) if raw.strip() else {}
     cwd = os.path.expanduser(o.get("cwd") or HOME)
+    root = os.path.expanduser(o["root"]) if o.get("root") else None
     if not os.path.isdir(cwd):
         sys.stderr.write(_("swarm: no folder %s on this worker", cwd) + "\n")
         sys.stderr.write("%s exit=%d secs=0 cpu=0 rss=0 nodir=1\n" % (MARK, 127))
         return 127
+    front = front_path(extra)
+    venv = venv_of(cwd, root)
+    if venv:
+        # as with the venv active on the master: bare pytest is the project's / 마스터에서 venv 를 켠 것처럼
+        front = [os.path.join(venv, "bin")] + front
+        extra["VIRTUAL_ENV"] = venv
+    env = tool_env(extra, front)
+    if venv:
+        env.pop("PYTHONHOME", None)
+    if root and o.get("clear"):
+        clear_results(root, json.loads(o["clear"]))
     mkdirs(JOBS)
     closed = stdin_closed_event()
     t0 = time.time()
-    p = subprocess.Popen([login_shell(), "-lc", cmd], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+    p = subprocess.Popen(shell_argv(cmd, front), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                          start_new_session=True)
     jf = os.path.join(JOBS, job + ".json")
     with open(jf, "w") as f:
@@ -558,7 +640,8 @@ def cmd_install(args):
 
 
 def cmd_deps(args):
-    o, rest = parse_opts(args, {"dir", "hash", "check"})
+    o, rest = parse_opts(args, {"dir", "hash", "check", "env"})
+    extra = json.loads(o["env"]) if o.get("env") else None
     d, h = os.path.expanduser(o["dir"]), o["hash"]
     cmd = " ".join(rest) if len(rest) != 1 else rest[0]
     stamp = os.path.join(d, o.get("check", ""), ".hivemux-swarm-deps") if o.get("check") else None
@@ -569,7 +652,8 @@ def cmd_deps(args):
                     print(json.dumps({"deps": "same"}))
                     return 0
         with Activity(_("%s in %s", cmd, d.replace(HOME, "~", 1))):
-            p = subprocess.run([login_shell(), "-lc", cmd], cwd=d, env=tool_env(), stdin=subprocess.DEVNULL)
+            p = subprocess.run(shell_argv(cmd, front_path(extra)), cwd=d, env=tool_env(extra),
+                               stdin=subprocess.DEVNULL)
         if p.returncode == 0 and stamp:
             os.makedirs(os.path.dirname(stamp), exist_ok=True)
             with open(stamp, "w") as f:

@@ -5,7 +5,7 @@ hivemux-swarm (명령) 과 hivemux-swarmd (배정 담당) 가 함께 쓴다: 경
 
 Python 3.9, standard library only (macOS ships 3.9 with the command line tools).
 """
-import hashlib, json, os, re, shlex, socket, subprocess
+import hashlib, json, os, re, shlex, socket, subprocess, time
 
 from swarm_i18n import _
 
@@ -408,6 +408,30 @@ def keep_own_flags(env, base):
     return env
 
 
+# what belongs to this Mac's session, not to the job: not sent with a job to a worker
+# 작업이 아니라 이 Mac 의 세션에 속한 것: 일꾼에 보내는 작업에 싣지 않는다
+HOST_ENV = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "PWD", "OLDPWD", "SHLVL", "_", "TERM", "DISPLAY",
+            "MAIL", "PS1", "VIRTUAL_ENV", "COMMAND_MODE", "SECURITYSESSIONID", "LaunchInstanceID", "TMUX", "TMUX_PANE"}
+HOST_ENV_PREFIX = ("SSH_", "XPC_", "__", "TERM_", "MISE_", "PYENV_", "NVM_", "CONDA_", "HOMEBREW_", "ITERM",
+                   "HIVEMUX_", "Apple_")
+
+
+def forward_env(base, root=None, remote_root=None):
+    """The caller's environment for a job on a worker (settings.json env, DATABASE_URL, NODE_OPTIONS, ...): without
+    what belongs to this Mac's session or names its home; the project's path becomes the copy's.
+    일꾼 작업에 실을 호출한 쪽의 환경 (settings.json env, DATABASE_URL, NODE_OPTIONS ...): 이 Mac 의 세션에 속하거나
+    홈을 가리키는 것은 빼고, 프로젝트 경로는 사본 경로로."""
+    home = os.path.expanduser("~").rstrip("/")
+    out = {}
+    for k, v in base.items():
+        if k in HOST_ENV or k.startswith(HOST_ENV_PREFIX):
+            continue
+        if home and home + "/" in (v.replace(root, "") if root else v) + "/":
+            continue
+        out[k] = v.replace(root, remote_root) if root and remote_root else v
+    return out
+
+
 # dependency installs, by lock file: (lock file, folder it fills, command) / 잠금 파일로 본 의존성 설치
 DEPS = [
     ("pnpm-lock.yaml", "node_modules", "pnpm install --frozen-lockfile"),
@@ -417,20 +441,47 @@ DEPS = [
     ("package-lock.json", "node_modules", "npm ci --no-audit --no-fund"),
     ("uv.lock", ".venv", "uv sync --frozen"),
     ("poetry.lock", ".venv", "poetry install --no-interaction"),
+    ("Gemfile.lock", ".bundle", "bundle install"),
+    ("mix.lock", "deps", "mix deps.get"),
 ]
+# folders not searched for lock files: what installs fill, and other people's code / 잠금 파일을 찾지 않는 폴더
+DEPS_SKIP = {"deps", "_build", "vendor", ".bundle"}
+_deps_seen = {}
 
 
 def deps_of(root):
-    """[(lock file, folder, command, hash)] for the dependency installs a project needs on a worker.
-    프로젝트가 일꾼에서 필요한 의존성 설치들."""
-    out, seen_dirs = [], set()
-    for lock, d, cmd in DEPS:
-        p = os.path.join(root, lock)
-        if os.path.isfile(p) and d not in seen_dirs:
-            with open(p, "rb") as f:
-                h = hashlib.sha256(f.read()).hexdigest()[:16]
-            out.append((lock, d, cmd, h))
-            seen_dirs.add(d)
+    """[(lock file, folder, command, hash)] for the dependency installs a project needs on a worker, paths relative
+    to root: at the root and in folders up to two levels down (client/, packages/api/), each folder once.
+    프로젝트가 일꾼에서 필요한 의존성 설치들. root 와 그 아래 두 단계까지의 폴더에서, 폴더마다 한 번."""
+    hit = _deps_seen.get(root)
+    if hit and time.time() - hit[0] < 5:
+        return hit[1]
+    subs = [""]
+    for sub in subs:
+        if sub.count("/") >= 2:
+            continue
+        try:
+            names = sorted(os.listdir(os.path.join(root, sub)))
+        except OSError:
+            continue
+        for n in names:
+            rel = sub + n + "/"
+            p = os.path.join(root, rel)
+            if n.startswith(".") or n in NEVER_SEND or n in DEPS_SKIP or rel.startswith(NEVER_SEND_PATHS) or \
+                    not os.path.isdir(p) or os.path.islink(p[:-1]) or os.path.exists(os.path.join(p, ".git")):
+                continue
+            subs.append(rel)
+    out = []
+    for sub in subs:
+        seen_dirs = set()
+        for lock, d, cmd in DEPS:
+            p = os.path.join(root, sub, lock)
+            if os.path.isfile(p) and d not in seen_dirs:
+                with open(p, "rb") as f:
+                    h = hashlib.sha256(f.read()).hexdigest()[:16]
+                out.append((sub + lock, sub + d, cmd, h))
+                seen_dirs.add(d)
+    _deps_seen[root] = (time.time(), out)
     return out
 
 
@@ -442,31 +493,45 @@ NEVER_SEND = [".git", "node_modules", ".venv", "venv", "target", "dist", "build"
 NEVER_SEND_PATHS = (".hivemux/", ".claude/worktrees/")
 
 
-def file_list(root, send_env=True):
-    """Relative paths to send: what git tracks or would track (.gitignore respected) and the .env* files.
-    None when root is not a git work tree (then rsync walks it with NEVER_SEND).
-    보낼 상대 경로: git 이 추적하거나 추적할 파일 (.gitignore 를 따름) 과 .env* 파일. git 이 아니면 None."""
+def _git_files(root, *args):
+    """git ls-files -z ARGS in root as a list, or None. / root 에서 git ls-files -z ARGS 의 목록, 안 되면 None"""
     try:
-        r = subprocess.run(["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                           capture_output=True, timeout=60)
+        r = subprocess.run(["git", "-C", root, "ls-files", "-z"] + list(args), capture_output=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
         return None
-    files = [f for f in r.stdout.decode("utf-8", "surrogateescape").split("\0") if f]
+    return [f for f in r.stdout.decode("utf-8", "surrogateescape").split("\0") if f]
+
+
+def file_list(root, send_env=True, skip=()):
+    """Relative paths to send: what git tracks or would track (.gitignore respected), the files of submodules and
+    what repositories inside track, and the .env* files; not skip (what jobs make, such as [results]). None when root
+    is not a git work tree (then rsync walks it with NEVER_SEND).
+    보낼 상대 경로: git 이 추적하거나 추적할 파일 (.gitignore 를 따름), 서브모듈의 파일과 안에 든 저장소가 추적하는
+    파일, 그리고 .env* 파일. skip (작업이 만드는 것, [results] 같은) 은 빼고. git 이 아니면 None."""
+    # --others cannot go with --recurse-submodules: two lists / 둘은 함께 쓸 수 없어 목록을 둘로
+    tracked = _git_files(root, "--cached", "--recurse-submodules")
+    loose = _git_files(root, "--others", "--exclude-standard")
+    if tracked is None or loose is None:
+        return None
+    files = []
+    for f in tracked + loose:
+        if f.endswith("/"):
+            # a repository inside that its parent does not track: what it tracks itself (its own untracked
+            # files, .env among them, stay) / 부모가 추적하지 않는, 안에 든 저장소: 그 저장소가 추적하는 것만
+            if not f.startswith(NEVER_SEND_PATHS):
+                files += [f + x for x in _git_files(os.path.join(root, f), "--cached", "--recurse-submodules") or []]
+            continue
+        files.append(f)
     # deleted but not yet committed files are still listed by --cached / 지웠지만 커밋 전인 파일도 나온다
     files = [f for f in files if not f.startswith(NEVER_SEND_PATHS) and os.path.lexists(os.path.join(root, f))]
+    skip = [x.strip("/") for x in skip if x.strip("/")]
+    files = [f for f in files if not any(f == x or f.startswith(x + "/") for x in skip)]
     if not send_env:
         # untracked .env.local or .envrc that .gitignore misses stay here too (committed ones are the repository's)
         # .gitignore 가 놓친 추적 안 된 .env.local, .envrc 도 여기 남는다 (커밋된 것은 저장소의 것)
-        try:
-            r = subprocess.run(["git", "-C", root, "ls-files", "-z", "--others", "--exclude-standard"],
-                               capture_output=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if r.returncode != 0:
-            return None
-        loose = set(r.stdout.decode("utf-8", "surrogateescape").split("\0"))
+        loose = set(loose)
         return [f for f in files if not (f in loose and os.path.basename(f).startswith(".env"))]
     for dirpath, dirnames, filenames in os.walk(root):
         # not other checkouts' (worktrees, nested repositories): their secrets are theirs, and their folders would
@@ -1036,6 +1101,90 @@ def kind_of(cmd, project_settings=None):
     return "short"
 
 
+# flags and variables that make a test or a lint write files of the project (snapshots, golden files, fixes)
+# 테스트나 린트가 프로젝트 파일을 쓰게 하는 옵션과 변수 (스냅숏, 골든 파일, 고치기)
+WRITE_FLAGS = {"-u", "--fix", "--write", "--snapshot-update", "--accept", "-update", "--bless", "--overwrite"}
+WRITE_ENV = re.compile(r"^(?:[A-Z0-9_]*UPDATE[A-Z0-9_]*|TRYBUILD)=(?!(?:0|no|false|never)?$)", re.I)
+TEST_TARGETS = re.compile(r"^(test|tests|check|lint|vet)([-_:.].*)?$")
+MAKE_VALUE = {"-C", "-f", "-I", "-o", "-W", "--directory", "--file", "--include-dir"}
+QUIET_PATHS = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty")
+# paths the same on every Mac / 어느 Mac 에서나 같은 경로
+SAME_PATHS = ("/dev/", "/usr/", "/bin/", "/sbin/", "/System/")
+
+
+def _no_output(w, project_settings):
+    """True when a build (by commands.toml's outputs) leaves nothing this Mac would use.
+    빌드가 (commands.toml 의 outputs) 이 Mac 이 쓸 것을 남기지 않으면 True."""
+    if w[0] == "make":
+        targets, i = [], 1
+        while i < len(w):
+            if w[i] in MAKE_VALUE:
+                i += 2
+                continue
+            if not w[i].startswith("-") and "=" not in w[i] and not w[i].isdigit():
+                targets.append(w[i])
+            i += 1
+        return bool(targets) and all(TEST_TARGETS.match(t) for t in targets)
+    if "tsc" in w[:2]:
+        return "--noEmit" in w
+    if w[:2] == ["go", "build"]:
+        # several packages, or -o /dev/null: go keeps nothing / 패키지 여럿이나 -o /dev/null: 아무것도 남기지 않는다
+        return any(x.endswith("/...") for x in w) or "/dev/null" in w
+    return False
+
+
+def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", hook=False):
+    """Why a line has to run on this Mac, or None: on a worker it would not do the same. It runs in the background;
+    it writes files that would stay on the worker (an update or fix flag, a redirect into a file, a build whose
+    output [results] does not bring back); or it names paths of this Mac or outside the project. Through the hook a
+    line that changes folder stays too: Claude Code follows the folder of what it runs.
+    줄이 이 Mac 에서 돌아야 하는 이유, 아니면 None: 일꾼에서는 같게 돌지 않는다. 뒤에서 돌거나, 일꾼에 남을 파일을
+    쓰거나 (고치기·갱신 옵션, 파일로 보내는 출력, [results] 가 가져오지 않는 빌드 산출물), 이 Mac 이나 프로젝트 밖의
+    경로를 가리키는 줄. 훅을 거치면 폴더를 바꾸는 줄도 남는다: Claude Code 는 돌린 명령의 폴더를 따라간다."""
+    s = cmd.strip()
+    bare = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", "''", s)   # what quotes hold is not syntax / 따옴표 안은 문법이 아니다
+    parts = _simple_parts(bare)
+    first = [(_words(p) or [""])[0].lstrip("({") for p in parts]
+    if re.search(r"(?<![&>|])&(?![&>])", bare) or "nohup" in first:
+        return _("it runs in the background")
+    if hook and any(w in ("cd", "pushd", "popd") for w in first):
+        return _("it changes folder")
+    if kind == "docker":
+        return None   # the docker command runs here; its engine is the worker's / docker 명령은 여기서 돈다
+    for m in re.finditer(r"(?:&>>?|\d*>>?)(?!&)\|?\s*([^\s;&|<>()]*)", bare):
+        if m.group(1) and m.group(1) not in QUIET_PATHS:
+            return _("it writes files that would stay on the worker")
+    if re.search(r"\$\{?(HOME|TMPDIR)\b", s):
+        return _("it names a path on this Mac")
+    ps = project_settings or {}
+    outputs = read_toml(DEFAULT_COMMANDS).get("commands", {}).get("outputs", [])
+    brought = bool((ps.get("results", {}) or {}).get("paths"))
+    for part in _simple_parts(s):
+        try:
+            raw = shlex.split(part)
+        except ValueError:
+            raw = part.split()
+        w = _words(part)
+        if not w:
+            continue
+        if w[0] == "tee" or any(WRITE_ENV.match(x) for x in raw[:len(raw) - len(w)]) or any(
+                (x.split("=")[0] in WRITE_FLAGS and not (x == "-u" and w[0].startswith("python"))) or
+                x.startswith(("--update", "--inline-snapshot=")) for x in w[1:]):
+            return _("it writes files that would stay on the worker")
+        if not brought and any(matches(p, part) for p in outputs) and not _no_output(w, ps) and \
+                not any(matches(p, part) for p in (ps.get("commands", {}) or {}).get("add", [])):
+            return _("its output is used here (list it in [results] paths to send it out)")
+        for x in raw:
+            for c in (x, x.partition("=")[2]):
+                if c.startswith("~") or (c.startswith("/") and not c.startswith(SAME_PATHS)):
+                    return _("it names a path on this Mac")
+                if cwd and root and re.search(r"(^|/)\.\.(/|$)", c):
+                    full = os.path.normpath(os.path.join(os.path.realpath(cwd), c))
+                    if full != root and not full.startswith(root.rstrip("/") + "/"):
+                        return _("it names files outside the project")
+    return None
+
+
 # words that run the next one, and their options that take a value / 다음 말을 실행하는 말과 값을 받는 옵션
 WRAPPERS = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-U", "-D", "-r", "-t"}, "command": set(), "env": {"-u", "-C", "-S"},
             "time": set(), "nice": {"-n"}, "nohup": set(), "exec": {"-a"}}
@@ -1271,3 +1420,32 @@ def major(v):
     if not m:
         return ""
     return m.group(1) if m.group(1) != "0" else m.group(1) + "." + (m.group(2) or "0")
+
+
+# tools whose minor versions differ in what they build (Package.swift tools-version, go.mod go, Python syntax)
+# 작은 버전에 따라 빌드되는 것이 다른 도구
+MINOR_MATTERS = {"python3", "swift", "go"}
+
+
+def version_key(tool, v):
+    """The part of a version two computers must share to run the tool's jobs alike: major.minor for python3,
+    swift and go, the major for the rest. / 두 컴퓨터가 같아야 하는 버전의 앞부분."""
+    m = re.match(r"(\d+)\.(\d+)", v or "")
+    if tool in MINOR_MATTERS and m:
+        return "%s.%s" % m.groups()
+    return major(v)
+
+
+def spec_env(specs):
+    """Environment that makes a worker run the master's tools: MISE_<TOOL>_VERSION for mise specs, and the
+    keg-only Homebrew formulas (node@22, python@3.12) for the agent to put in front of PATH.
+    일꾼이 마스터의 도구를 쓰게 하는 환경: mise 형식엔 MISE_<도구>_VERSION, Homebrew 의 keg-only 포뮬러 (node@22,
+    python@3.12) 는 에이전트가 PATH 앞에 두도록."""
+    env, kegs = {}, []
+    for spec in specs:
+        env.update(mise_env(spec))
+        if spec and spec.startswith("brew:") and "@" in spec and "/" not in spec:
+            kegs.append(spec[5:])
+    if kegs:
+        env["HIVEMUX_SWARM_KEGS"] = ",".join(sorted(set(kegs)))
+    return env

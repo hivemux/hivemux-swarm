@@ -335,7 +335,10 @@ class Worker(Node):
         """Run the agent on the worker: (exit, parsed last JSON line or {}, stderr text) / 일꾼에서 에이전트 실행"""
         if not self.conns or not self.conns[0].alive():
             return 255, {}, "not connected"
-        rc, out, err = await run(self.ssh(conn) + ["HIVEMUX_SWARM_LANG=" + swarm_i18n.code(), "python3", C.agent_remote(self.w)]
+        kegs = C.spec_env(self.d.specs.values()).get("HIVEMUX_SWARM_KEGS", "")
+        rc, out, err = await run(self.ssh(conn) + ["HIVEMUX_SWARM_LANG=" + swarm_i18n.code(),
+                                                   "HIVEMUX_SWARM_KEGS=" + shlex.quote(kegs), "python3",
+                                                   C.agent_remote(self.w)]
                                  + [shlex.quote(str(a)) for a in args],   # ssh hands these to a shell there
                                  stdin=stdin, timeout=timeout)
         data = {}
@@ -637,8 +640,8 @@ class Worker(Node):
             return _("needs %s", spec)
         if not theirs:
             return _("no %s", tool)
-        if mine and C.major(mine.get("version")) and C.major(theirs.get("version")) and \
-                C.major(mine.get("version")) != C.major(theirs.get("version")):
+        a, b = C.version_key(tool, mine and mine.get("version")), C.version_key(tool, theirs.get("version"))
+        if mine and a and b and a != b:
             return _("%s %s here, %s on master", tool, theirs.get("version"), mine.get("version"))
         return ""
 
@@ -689,9 +692,14 @@ class Worker(Node):
             log(self.name, "install", spec)
             rc, _x, err = await self.agent("install", spec, timeout=1800)
             self.installing[spec] = "done" if rc == 0 else "failed: %s" % (err.strip().splitlines() or ["exit %d" % rc])[-1][:200]
+            await self.refresh_tools()
+            # installed is not enough: the tool has to be found now (a keg-only formula is not on PATH)
+            # 설치로 끝이 아니다: 이제 도구가 보여야 한다 (keg-only 포뮬러는 PATH 에 없다)
+            lost = [t for t, sp in self.d.specs.items() if sp == spec and not self.tools.get(t)]
+            if rc == 0 and lost:
+                self.installing[spec] = "failed: " + _("installed, but %s is still not found", lost[0])
             self.ready_t["install:" + spec] = time.time()
             log(self.name, "install", spec, self.installing[spec])
-            await self.refresh_tools()
             self.d.kick()
 
     # ---------------------------------------------------------- copies / 사본
@@ -728,12 +736,15 @@ class Worker(Node):
     async def _sync(self, root, settings):
         t0 = time.time()
         send_env = (settings.get("files", {}) or {}).get("env", True)
-        files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env)
+        # results are what jobs make, cleared on the worker before each: not sent / 결과는 작업이 만든다. 보내지 않는다
+        res = [x.strip("/") for x in (settings.get("results", {}) or {}).get("paths", []) if x.strip("/")]
+        files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env, res)
         dest = self.rpath(root)
         rsh = " ".join(C.ssh_on(self.w, self.conns[0].path))
         base = ["rsync", "-a", "--delete" if files is None else "-a", "-e", rsh]
         if files is None:
-            skip = list(C.NEVER_SEND) + ["/" + x for x in C.NEVER_SEND_PATHS] + ([] if send_env else [".env*"])
+            skip = list(C.NEVER_SEND) + ["/" + x for x in C.NEVER_SEND_PATHS + tuple(res)] + \
+                ([] if send_env else [".env*"])
             argv = base + ["--exclude=" + x for x in skip] + ["--exclude=.hivemux-swarm-copy",
                                                                       root + "/", C.rsync_remote(self.w["host"], dest + "/")]
             rc, _x, err = await run(argv, timeout=900)
@@ -753,7 +764,9 @@ class Worker(Node):
                 if rc != 0 and b"No such file" in err:
                     # a file went away between the list and the copy (a build, an editor): list again, once
                     # 목록과 복사 사이에 파일이 사라졌다 (빌드, 편집기): 한 번 다시 목록을 만든다
-                    files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env)
+                    files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env, res)
+                    if files is None:
+                        raise RuntimeError("sync failed: could not list the files again")
                     with open(lst, "wb") as f:
                         f.write("\0".join(files).encode("utf-8", "surrogateescape"))
                     rc, _x, err = await run(argv, timeout=900)
@@ -826,11 +839,11 @@ class Worker(Node):
                     if self.d.cfg["install"]["mode"] in ("on-demand", "eager"):
                         self.request_install(t)
                     raise RuntimeError(_("%s needs %s first (%s)", cmd.split()[0], t, bad))
-            env = ""
-            for t in tool:
-                env += " ".join("%s=%s" % kv for kv in C.mise_env(self.d.specs.get(t)).items()) + " "
-            rc, data, err = await self.agent("deps", "--dir", dest, "--hash", h, "--check", d, "--",
-                                             (env + cmd).strip(), timeout=1800)
+            env = C.spec_env(self.d.specs.get(t) for t in tool)
+            sub = os.path.dirname(lock)   # client/package-lock.json fills client/node_modules
+            rc, data, err = await self.agent("deps", "--dir", dest + ("/" + sub if sub else ""), "--hash", h,
+                                             "--check", os.path.relpath(d, sub or "."), "--env", json.dumps(env),
+                                             "--", cmd, timeout=1800)
             if rc != 0:
                 raise RuntimeError(_("%s failed on %s: %s", cmd, self.name, err.strip()[-300:]))
             done[lock] = h
@@ -1398,9 +1411,7 @@ class Daemon:
             msg["id"] = jid + "r"
             await send(w, {"op": "note", "text": _("%s: %s; choosing again", node.name, str(e)[:200])})
             return await self.place(msg, w, r)
-        env = reply["env"]
-        for t in msg.get("tools", []):
-            env.update(C.mise_env(self.specs.get(t)))
+        reply["env"].update(C.spec_env(self.specs.get(t) for t in msg.get("tools", [])))
         reply.update({"ssh": C.ssh_on(node.w, conn.path) + [node.w["host"]], "agent": C.agent_remote(node.w),
                       "cwd": node.rpath(msg["cwd"]), "map": path_map(node.rpath(root), root) if root else None,
                       "results": (settings.get("results", {}) or {}).get("paths", []),

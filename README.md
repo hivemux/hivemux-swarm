@@ -20,9 +20,17 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
   (measured every 2 s), what each job usually takes (its history), and puts the job where it fits best. The
   master is a worker too, minus 2 cores and 4 GB kept for Claude and you. When everything is busy, jobs wait in
   line with projects taking turns; after 10 s the master takes it anyway, so a job always starts.
-- **Files**: before a run the worker's copy of the project is brought up to date (what git tracks plus `.env*`,
-  over rsync, usually under 0.1 s). Dependencies are installed on the worker when the lock file changes.
-  `node_modules`, `target`, `.venv` and the like are never copied; each computer has its own.
+- **Files**: before a run the worker's copy of the project is brought up to date (what git tracks, submodules and
+  repositories inside included, plus `.env*`, over rsync, usually under 0.1 s). Dependencies are installed on the
+  worker when a lock file changes, at the root and in folders up to two levels down (npm, pnpm, yarn, bun, uv,
+  poetry, Bundler, mix). `node_modules`, `target`, `.venv` and the like are never copied; each computer has its own.
+- **The same job as here**: a job on a worker gets the environment of Claude's shell (`settings.json` `env`,
+  `DATABASE_URL`, ...; not this Mac's own `PATH`, `HOME` and the like), the project's `.venv`, and the master's
+  tool versions (Python, Swift and Go down to the minor version). What would not do the same there stays on the
+  master: commands that write files the master needs (`-u` snapshot updates, `--fix`, output redirected into a
+  file, builds whose output `[results] paths` does not bring back), that name paths of the master or outside the
+  project, or that run in the background with `&`; and, through the hook, a line with `cd`, since Claude Code
+  follows the folder of what it ran.
 - **Tools**: a tool missing on a worker is installed there the way it is installed on the master (Homebrew,
   mise, rustup, cargo, npm -g, uv, pipx), in the background; meanwhile the job runs elsewhere.
 - **Dev servers** stay on the computer they started on; their ports open on the master's `localhost` (and with
@@ -157,7 +165,8 @@ add = ["make e2e"]          # more commands to send out
 remove = ["npm run dev"]    # keep these here
 
 [results]
-paths = ["coverage", "test-results"]   # brought back after a run
+paths = ["coverage", "test-results"]   # brought back after a run (cleared on the worker before it);
+                                       # with paths set, builds go out too
 
 [ports]
 needs = [5432, 6379]        # master ports a worker must reach as localhost (your database)
