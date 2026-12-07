@@ -679,7 +679,34 @@ def cmd_reap(_args):
 VERSION_ARGS = {"go": ["version"], "java": ["-version"]}
 
 
+def xcode_version(env):
+    """The version of the Xcode that xcode-select (or DEVELOPER_DIR) picks, from its version.plist; "" with only the
+    Command Line Tools. xcodebuild itself is not run: it is slow, and leaves a result bundle behind.
+    xcode-select (또는 DEVELOPER_DIR) 이 고른 Xcode 의 버전 (version.plist 에서). Command Line Tools 만 있으면 "".
+    xcodebuild 는 돌리지 않는다: 느리고, 결과 묶음을 남긴다."""
+    try:
+        r = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, timeout=10, env=env,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    dev = r.stdout.strip().rstrip("/")
+    if r.returncode != 0 or not dev.endswith("/Contents/Developer"):
+        return ""
+    import plistlib
+    for name in ("version.plist", "Info.plist"):
+        try:
+            with open(os.path.join(os.path.dirname(dev), name), "rb") as f:
+                v = str(plistlib.load(f).get("CFBundleShortVersionString") or "")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if re.match(r"^\d+(\.\d+)*$", v):
+            return v
+    return ""
+
+
 def tool_version(path, name):
+    if name == "xcodebuild":
+        return xcode_version(tool_env())
     try:
         r = subprocess.run([path] + VERSION_ARGS.get(name, ["--version"]), capture_output=True, text=True,
                            timeout=10, env=tool_env(), stdin=subprocess.DEVNULL)
@@ -695,6 +722,8 @@ def cmd_tools(args):
     for name in args:
         path = shutil.which(name, path=env["PATH"])
         out[name] = {"path": path, "version": tool_version(path, name)} if path else None
+        if name == "xcodebuild" and out[name] and not out[name]["version"]:
+            out[name] = None   # the Command Line Tools' stub: no Xcode / Command Line Tools 의 껍데기: Xcode 가 없다
     for helper in ("brew", "mise", "rsync", "git", "docker", "orb"):
         out["_" + helper] = shutil.which(helper, path=env["PATH"])
     out["_home"] = HOME

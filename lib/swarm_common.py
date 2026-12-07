@@ -1471,7 +1471,7 @@ def _no_output(w, project_settings):
     default target and BUILD_TARGETS. 빌드가 (commands.toml 의 outputs) 쓸 것을 남기지 않으면 True. make 는 기본
     대상과 BUILD_TARGETS 말고는 모두."""
     if w[0] == "xcodebuild":
-        return any(x in ("-list", "-showBuildSettings", "-version", "-showsdks", "-showdestinations") for x in w)
+        return xcode_local(w)
     if w[0] == "make":
         targets, i = [], 1
         while i < len(w):
@@ -1500,7 +1500,7 @@ def runs_in_background(cmd):
     """The line leaves something running in the background (& or nohup). / 줄이 뒤에서 도는 것을 남긴다 (& 나 nohup)"""
     bare = _unquoted(cmd.strip())
     first = [(_words(p) or [""])[0].lstrip("({") for p in _simple_parts(bare)]
-    return bool(re.search(r"(?<![&>|])&(?![&>])", bare)) or "nohup" in first
+    return bool(re.search(r"(?<![&>|<])&(?![&>])", bare)) or "nohup" in first
 
 
 # Xcode builds that sign for a device or make an archive: the keys and profiles are in this Mac's keychain
@@ -1520,6 +1520,32 @@ def signs(raw):
         if x == "-destination" and re.search(r"platform=(iOS|tvOS|watchOS|visionOS)(?! Simulator)", nxt):
             return True
     return False
+
+
+# xcodebuild options that report on or change this Mac's Xcode, not build: they stay here, and are not builds
+# 빌드가 아니라 이 Mac 의 Xcode 를 알려 주거나 바꾸는 xcodebuild 옵션: 여기 남고, 빌드가 아니다
+XCODE_LOCAL = {"-list", "-version", "-license", "-checkFirstLaunchStatus", "-runFirstLaunch", "-usage", "-help",
+               "-resolvePackageDependencies", "-exportLocalizations", "-importLocalizations", "-find-executable",
+               "-find-library", "-find"}
+
+
+def xcode_local(w):
+    return any(x in XCODE_LOCAL or x.startswith(("-show", "-download", "-find")) for x in w[1:])
+
+
+def xcode_unsigned(raw):
+    """True when an xcodebuild line cannot sign with this Mac's keys: signing turned off, or every destination a
+    simulator. Signing set in the project file does not show on the command line, so nothing else is sure.
+    xcodebuild 줄이 이 Mac 의 키로 서명할 수 없으면 True: 서명을 껐거나, 대상이 모두 시뮬레이터. 프로젝트 파일에 둔
+    서명은 명령줄에 보이지 않으니 다른 것은 확실하지 않다."""
+    sdks = [raw[i + 1] for i, x in enumerate(raw[:-1]) if x == "-sdk"]
+    dests = [raw[i + 1] for i, x in enumerate(raw[:-1]) if x == "-destination"]
+    if any(re.match(r"^CODE_SIGNING_ALLOWED=(NO|no|0|false)$", x) for x in raw):
+        return True
+    sim = lambda d: re.search(r"(^|,)\s*platform=(iOS|tvOS|watchOS|visionOS|xrOS) Simulator\s*(,|$)", d)  # noqa: E731
+    if sdks and all(re.match(r"^(iphone|appletv|watch|xr)simulator", x) for x in sdks):
+        return all(sim(d) for d in dests)
+    return bool(dests) and all(sim(d) for d in dests)
 
 
 def git_project(root):
@@ -1568,6 +1594,19 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
             return _("it opens a window on this Mac's screen")
         if w[0] in ("xcodebuild", "swift", "xcrun") and signs(raw):
             return _("it signs for a device or makes an archive (keys and profiles are on this Mac)")
+        if w[0] == "xcodebuild":
+            if xcode_local(w):
+                return _("it asks about or changes this Mac's Xcode")
+            if not xcode_unsigned(raw):
+                return _("Xcode may sign it with this Mac's keys (only simulator builds and CODE_SIGNING_ALLOWED=NO "
+                         "go out)")
+        if (w[:2] == ["cargo", "fix"] or (w[:2] == ["cargo", "clippy"] and "--fix" in w)) and \
+                "--allow-no-vcs" not in w:
+            return _("it needs the project's git history, which a copy does not have")
+        if any(x.startswith(("--onlyChanged", "--changedSince", "--lastCommit", "--changed")) for x in w[1:]) or \
+                ("-o" in w[1:] and w[0] in ("jest", "vitest") or w[:2] in (["npx", "jest"], ["npx", "vitest"])
+                 and "-o" in w):
+            return _("it needs the project's git history, which a copy does not have")
         if any(WRITE_ENV.match(x) for x in raw[:len(raw) - len(w)]) or any(
                 (x.split("=")[0] in WRITE_FLAGS and not (x == "-u" and w[0].startswith("python"))) or
                 x.startswith(("--update", "--inline-snapshot=")) for x in w[1:]):

@@ -54,8 +54,9 @@ Claude Code가 돌리는 테스트, 빌드, 개발 서버, Docker를 여러 Mac 
   때 산출물을 쓰지만 여기 남아야 하는 줄(`cd`, 파일로 보내는 출력)은 같은 안내와 함께 거절합니다.
 - **앱:** 일꾼에서 빌드한 `.app`이나 산출물 폴더 안의 프로그램을 `open`하면 그것만 가져와 마스터 화면에서 엽니다.
   일꾼이 macOS이고 CPU 종류가 마스터와 같을 때만입니다. 아니면, 산출물 폴더의 다른 것(페이지는 주변 파일이
-  필요합니다)이나 마스터가 직접 빌드한 앱 위로는 가져오지 않고 여기서 빌드하라고 알립니다. 시뮬레이터나 Mac용 Xcode
-  빌드는 `-derivedDataPath`를 사본 안(`.hivemux/swarm/DerivedData`, 명령에 따로 없을 때)으로 정해 내보내므로,
+  필요합니다)이나 마스터가 직접 빌드한 앱 위로는 가져오지 않고 여기서 빌드하라고 알립니다. 시뮬레이터용 Xcode
+  빌드(또는 `CODE_SIGNING_ALLOWED=NO`)는 `-derivedDataPath`를 사본 안(`.hivemux/swarm/DerivedData`, 명령에 따로
+  없을 때)으로 정해 내보내므로,
   `open`이 앱을 찾습니다.
 - **도구:** 일꾼에 없는 도구는 마스터에서 설치한 방법 그대로(Homebrew, mise, rustup, cargo, npm -g, uv, pipx) 뒤에서
   설치합니다. 그동안 그 작업은 다른 곳에서 돕니다.

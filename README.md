@@ -57,7 +57,7 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
 - **Apps**: `open` of an `.app` or a program in an output folder built on a worker brings only that back and opens it
   on the master's screen, when the worker runs macOS on the master's CPU type; otherwise, for anything else in an
   output folder (a page needs the files around it), and over an app the master built itself, it says to build here.
-  Xcode builds for the simulator or the Mac go out with `-derivedDataPath` inside the copy
+  Xcode builds for the simulator (or with `CODE_SIGNING_ALLOWED=NO`) go out with `-derivedDataPath` inside the copy
   (`.hivemux/swarm/DerivedData`, unless the command names one), so `open` finds the app.
 - **Tools**: a tool missing on a worker is installed there the way it is installed on the master (Homebrew,
   mise, rustup, cargo, npm -g, uv, pipx), in the background; meanwhile the job runs elsewhere.

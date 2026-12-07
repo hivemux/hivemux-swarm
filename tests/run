@@ -636,10 +636,20 @@ cases = {"npm test": 0, "npm test -- -u": 1, "npx jest -u": 1, "cargo clippy --f
          "xcodebuild archive -scheme A": 1, "xcodebuild -exportArchive -archivePath a": 1,
          "xcodebuild -scheme A -destination 'generic/platform=iOS'": 1,
          "xcodebuild -scheme A -destination 'platform=iOS Simulator,name=X'": 0, "xcodebuild CODE_SIGN_IDENTITY=x": 1,
-         "xcodebuild -allowProvisioningUpdates -scheme A": 1, "npm run build && open dist/index.html": 1}
+         "xcodebuild -allowProvisioningUpdates -scheme A": 1, "npm run build && open dist/index.html": 1,
+         "xcodebuild -scheme A -destination 'platform=macOS' build": 1, "xcodebuild -scheme A build": 1,
+         "xcodebuild -scheme A -destination 'id=00008110-001' test": 1, "xcodebuild -showdestinations -scheme A": 1,
+         "xcodebuild -downloadPlatform iOS": 1, "xcodebuild -runFirstLaunch": 1,
+         "xcodebuild -scheme A -sdk iphonesimulator -showBuildSettings": 1,
+         "xcodebuild -scheme A -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build": 0,
+         "xcodebuild test -scheme A -destination 'platform=iOS Simulator,name=X' -destination 'platform=tvOS Simulator,name=Y'": 0,
+         "npx jest -o": 1,
+         "jest --changedSince=main": 1, "npx vitest --changed": 1, "npm test <&-": 0, "npm test 0<&3": 0}
 bad = [c for c, want in cases.items() if bool(C.stays_here(c, {}, R, R)) != bool(want)]
 bad += [] if C.stays_here("cd sub && npm test", {}, R, R, hook=True) else ["hook cd"]
 bad += [] if C.is_build("npm run build") and not C.is_build("tsc --noEmit") and not C.is_build("xcodebuild -list") else ["builds"]
+bad += [] if not C.is_build("xcodebuild -downloadPlatform iOS") and not C.is_build("xcodebuild -runFirstLaunch") and \
+    not C.runs_in_background("npm test <&-") else ["xcode queries, <&"]
 x = C.xcode_derived("xcodebuild -scheme A -sdk macosx build", R + "/sub", R)
 bad += [] if x == ("xcodebuild -derivedDataPath ../.hivemux/swarm/DerivedData -scheme A -sdk macosx build", C.DERIVED) else [x]
 bad += [] if C.xcode_derived("xcodebuild -derivedDataPath d build", R, R)[1] is None and \
@@ -647,7 +657,7 @@ bad += [] if C.xcode_derived("xcodebuild -derivedDataPath d build", R, R)[1] is 
 print(bad or "ok")
 PY
 out=$(py "$(cat $T/sh.py)")
-check "what stays here: writes outside git, signing, open, paths of this Mac, background, cd through the hook; builds go out, Xcode's outputs in the copy" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+check "what stays here: writes outside git, signing (Xcode: only simulator and unsigned builds go out), Xcode queries, VCS-only fixes, open, paths of this Mac, background, cd through the hook; builds go out, Xcode's outputs in the copy" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 # a repository with a tracked build/ (sources), ignored data/ and out/, committed snapshots, and a submodule
 # 추적하는 build/ (소스), 무시하는 data/ 와 out/, 커밋한 스냅숏, 서브모듈이 있는 저장소
 UO="$T/uo"; mkdir -p "$UO/build" "$UO/snap" "$T/uosub" && git -C "$T/uosub" init -q && echo x > "$T/uosub/x.c"
