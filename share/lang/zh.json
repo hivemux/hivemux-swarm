@@ -203,6 +203,7 @@
  "it opens a window on this Mac's screen": "它会在这台 Mac 的屏幕上打开窗口",
  "it runs a script that runs a script": "它运行的脚本又运行脚本",
  "it runs in the background": "它在后台运行",
+ "it serves the files as they are edited here": "它是展示此处所编辑文件的开发服务器",
  "it signs for a device or makes an archive (keys and profiles are on this Mac)": "它为设备签名或生成归档（密钥和描述文件在这台 Mac 上）",
  "it starts %s, which swarm cannot install on a worker": "它会启动 %s，而 swarm 无法在工作机上安装它",
  "it uses more files git ignores than swarm takes along": "它用到的 git 忽略的文件比 swarm 能带走的多",

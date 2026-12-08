@@ -535,6 +535,11 @@ check "hook: a script that names this Mac's paths stays, behind timeout or in a 
 o1=$(ah './src/run.sh'); o2=$(ah 'sh src/pin.sh'); out=$("$S" run -c './src/run.sh' 2>&1)
 check "hook: a shell script is judged by its lines: one that names this Mac's paths stays, another goes and runs there" \
   "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ] && echo \"\$out\" | grep -q \"home=$T/home_1 arg=sh\""
+mkdir -p sub; echo '{"scripts":{"srv":"vite","ship":"vitest run && wrangler deploy","ok":"vitest run","api":"wrangler dev"}}' > sub/package.json
+o1=$(ah 'npm run srv' "$P/sub"); o2=$(ah 'npm run ship' "$P/sub"); o3=$(ah 'npm run ok' "$P/sub"); o4=$(ah 'npx wrangler dev' "$P/sub")
+check "hook: a package script is judged by its body (a deploy stays); a dev server stays, as the copy follows edits only per line" \
+  "[ -z \"\$o1\$o2\$o4\" ] && echo \"\$o3\" | grep -q 'run -c'"
+rm -rf sub
 check "deny rules see through wrappers again (nice -n 5, sudo -u x env A=1)" \
   "[ \"\$(PYTHONPATH=$HERE/../lib python3 -c 'import swarm_common as C; print(C._bare(\"nice -n 5 npm test\") + \"|\" + C._bare(\"sudo -u x env A=1 ls\"))')\" = 'npm test|ls' ]"
 "$S" run -c 'node src/idle.js swarm-assign-idle' >/dev/null 2>&1 & ip=$!

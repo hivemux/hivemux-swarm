@@ -203,6 +203,7 @@
  "it opens a window on this Mac's screen": "elle ouvre une fenêtre sur l'écran de ce Mac",
  "it runs a script that runs a script": "il lance un script qui lance un script",
  "it runs in the background": "elle tourne en arrière-plan",
+ "it serves the files as they are edited here": "c'est un serveur de dev des fichiers modifiés ici",
  "it signs for a device or makes an archive (keys and profiles are on this Mac)": "elle signe pour un appareil ou crée une archive (clés et profils sont sur ce Mac)",
  "it starts %s, which swarm cannot install on a worker": "il lance %s, que swarm ne peut pas installer sur un worker",
  "it uses more files git ignores than swarm takes along": "elle utilise plus de fichiers ignorés par git que swarm n'en emporte",

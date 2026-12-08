@@ -992,7 +992,7 @@ def cmd_run(argv):
             given = on = a["node"]
             # a tool it needs is not there yet (Chrome, ffmpeg): here this time, while it is installed there
             # 필요한 도구가 아직 없다: 거기 설치하는 동안 이번엔 여기서
-            lack = [t for t in C.assigned_needs(cmd, cwd, root, settings, env=os.environ)["tools"]
+            lack = [t for t in C.tools_for(cmd) + C.assigned_needs(cmd, cwd, root, settings, env=os.environ)["tools"]
                     if t in (n.get("missing") or [])]
             if lack:
                 if C.load_config()["install"]["mode"] in ("on-demand", "eager"):

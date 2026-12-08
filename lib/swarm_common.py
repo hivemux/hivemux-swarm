@@ -2766,6 +2766,10 @@ def _named(cmd):
     return out
 
 
+# tools whose "dev", "serve" or "preview" is a dev server / "dev", "serve", "preview" 가 개발 서버인 도구
+DEV_SERVERS = {"vite", "wrangler", "next", "nuxt", "astro", "remix", "svelte-kit", "webpack", "webpack-dev-server",
+               "parcel", "ng", "vue-cli-service", "gatsby", "eleventy", "hugo", "jekyll", "rails", "php", "flask",
+               "uvicorn", "firebase", "netlify", "vercel", "expo", "react-scripts", "docusaurus", "storybook"}
 SHELL_PATH = re.compile(r"""(?:^|[\s='"`:(])((?:~|\$\{?HOME\b|/(?:Users|Volumes|private|tmp|var|opt|Library)/)[^\s'"`;|&)]*)""",
                         re.M)
 
@@ -2774,6 +2778,11 @@ def shell_script_of(words, cwd, root):
     """The shell script a command runs (./run.sh, sh run.sh, bash -e run.sh), as a real path inside root, or None.
     명령이 돌리는 셸 스크립트 (root 안의 실제 경로), 아니면 None."""
     w = unwrapped(words)
+    if w and w[0] in ("source", "."):
+        w = w[1:]
+        if not w:
+            return None
+        w = ["./" + w[0] if "/" not in w[0] else w[0]] + w[1:]
     if w and os.path.basename(w[0]) in ("sh", "bash", "zsh", "dash"):
         w = w[1:]
         while w and w[0].startswith("-") and w[0] not in ("-c",):
@@ -2832,6 +2841,23 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0):
         if w0 in ("npx", "pnpm", "bunx") and len(w) > 2 and (w[1], w[2]) in HERE_SUBS:
             return _("it uses this Mac's own logins, sessions or windows (%s)", "%s %s" % (w[1], w[2]))
     for part in _simple_parts(without_heredocs(s)):
+        # a dev server serves the files as Claude edits them here; the copy follows only when a line starts there
+        # 개발 서버는 Claude 가 여기서 고치는 파일을 보여 준다. 사본은 줄이 거기서 시작할 때만 따라온다
+        w = unwrapped(_words(part))
+        if not w:
+            continue
+        u = w[1:] if w[0] in ("npx", "bunx", "pnpx") or w[:2] == ["pnpm", "exec"] else w
+        u = u[1:] if w[:2] == ["pnpm", "exec"] else u
+        if kind_of(part, project_settings) == "long" or (len(u) > 1 and u[1] in ("dev", "serve", "preview") and
+                                                          os.path.basename(u[0]) in DEV_SERVERS):
+            return _("it serves the files as they are edited here")
+        body = package_script(w, cwd, root)
+        if body:
+            why = here_only(body, cwd, root, project_settings, _depth + 1) if _depth < 3 else \
+                _("it runs a script that runs a script")
+            if why:
+                return why
+    for part in _simple_parts(without_heredocs(s)):
         try:
             raw = shlex.split(part)
         except ValueError:
@@ -2842,6 +2868,12 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0):
             return why
         # a shell script it runs: judged as its lines would be, from the same folder
         # 돌리는 셸 스크립트: 그 줄들을 같은 폴더에서 돌린 것처럼 따진다
+        uw = unwrapped(w)
+        if uw and "/" in uw[0] and uw[0].endswith(SCRIPT_EXT) and not shell_script_of(w, cwd, root):
+            runner = "python3" if uw[0].endswith(".py") else "node"
+            j = judge("%s %s" % (runner, shlex.quote(uw[0])), cwd, root, project_settings, force=True)
+            if j and j.get("stay"):
+                return j["stay"]
         sh = shell_script_of(w, cwd, root) if w else None
         if sh:
             body = _shell_body(sh)
