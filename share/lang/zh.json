@@ -274,7 +274,6 @@
  "rsync here": "本机 rsync",
  "running": "运行中",
  "running here: %s": "在这里运行: %s",
- "running here: %s has no %s yet": "在这里运行：%s 上还没有 %s",
  "running here: %s, which this folder is given to, is not connected": "在这里运行: 负责这个文件夹的 %s 没有连接",
  "running, pid %s, up %ss": "运行中，pid %s，已运行 %s 秒",
  "scheduler not answering": "调度器: 无响应",

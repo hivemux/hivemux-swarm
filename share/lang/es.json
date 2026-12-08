@@ -274,7 +274,6 @@
  "rsync here": "rsync aquí",
  "running": "en ejecución",
  "running here: %s": "se ejecuta aquí: %s",
- "running here: %s has no %s yet": "se ejecuta aquí: %s aún no tiene %s",
  "running here: %s, which this folder is given to, is not connected": "se ejecuta aquí: %s, a quien se dio esta carpeta, no está conectado",
  "running, pid %s, up %ss": "en marcha, pid %s, desde hace %s s",
  "scheduler not answering": "el planificador no responde",

@@ -274,7 +274,6 @@
  "rsync here": "이 Mac 의 rsync",
  "running": "실행 중",
  "running here: %s": "여기서 실행: %s",
- "running here: %s has no %s yet": "여기서 돈다: %s 에 아직 %s 이(가) 없다",
  "running here: %s, which this folder is given to, is not connected": "여기서 돌립니다: 이 폴더를 맡은 %s 이(가) 연결되어 있지 않습니다",
  "running, pid %s, up %ss": "실행 중, pid %s, %s초째",
  "scheduler not answering": "스케줄러 응답 없음",

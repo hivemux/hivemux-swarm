@@ -274,7 +274,6 @@
  "rsync here": "rsync hier",
  "running": "läuft",
  "running here: %s": "läuft hier: %s",
- "running here: %s has no %s yet": "läuft hier: %s hat noch kein %s",
  "running here: %s, which this folder is given to, is not connected": "läuft hier: %s, dem dieser Ordner gegeben ist, ist nicht verbunden",
  "running, pid %s, up %ss": "läuft, pid %s, seit %s s",
  "scheduler not answering": "Scheduler antwortet nicht",

@@ -274,7 +274,6 @@
  "rsync here": "この Mac の rsync",
  "running": "実行中",
  "running here: %s": "ここで実行: %s",
- "running here: %s has no %s yet": "ここで実行: %s にはまだ %s がない",
  "running here: %s, which this folder is given to, is not connected": "ここで実行: このフォルダを任された %s が接続されていない",
  "running, pid %s, up %ss": "実行中、pid %s、起動から %s 秒",
  "scheduler not answering": "スケジューラ: 応答なし",

@@ -990,17 +990,8 @@ def cmd_run(argv):
                 C.set_assigned(root, None)   # swarm picks again in a while / 잠시 뒤 다시 고른다
         else:
             given = on = a["node"]
-            # a tool it needs is not there yet (Chrome, ffmpeg): here this time, while it is installed there
-            # 필요한 도구가 아직 없다: 거기 설치하는 동안 이번엔 여기서
-            lack = [t for t in C.tools_for(cmd) + C.assigned_needs(cmd, cwd, root, settings, env=os.environ)["tools"]
-                    if t in (n.get("missing") or [])]
-            if lack:
-                if C.load_config()["install"]["mode"] in ("on-demand", "eager"):
-                    ask("install", start=False, node=a["node"], tool=lack[0])
-                note(_("running here: %s has no %s yet", a["node"], lack[0]))
-                given = on = None
-        if given and n:
-            if n.get("cpu_cap", 0) - n.get("cpu_used", 0) < 1 or n.get("mem_cap", 0) - n.get("mem_used", 0) < 0.5:
+            if n.get("cpu_cap") and (n["cpu_cap"] - n.get("cpu_used", 0) < 1 or
+                                     n.get("mem_cap", 0) - n.get("mem_used", 0) < 0.5):
                 # its worker is full now: wherever the scheduler finds room, not a wait for it
                 # 맡은 일꾼이 지금 꽉 찼다: 기다리지 않고 배정 담당이 자리를 찾는 곳으로
                 on = None
@@ -1095,6 +1086,14 @@ def cmd_run(argv):
                     break
                 if r.get("op") == "queued":
                     why = r.get("why") or {}
+                    if given and on and why.get(on):
+                        # its worker cannot take it now (a tool being installed there, ...): here, as before it was
+                        # given; leaving takes the request out of the line, while an install goes on there
+                        # 맡은 일꾼이 지금 받을 수 없다 (거기 설치 중인 도구 등): 맡기기 전처럼 여기서. 떠나면 요청은 줄에서
+                        # 빠지고, 설치는 거기서 이어진다
+                        link.close()
+                        note(_("running here: %s", "%s: %s" % (on, why[on])))
+                        return run_local(cmd)
                     if on:
                         note(_("waiting for %s: %s", on, why.get(on) or _("not ready")))
                     else:
@@ -1862,6 +1861,11 @@ def decide(data):
             # a line that runs a program; looks at and small edits of files stay here, where the files are
             # 프로그램을 돌리는 줄. 파일 보기와 작은 고치기는 파일이 있는 여기 남는다
             reason = C.here_only(rest, at, r2, s2)
+            if reason == _("it serves the files as they are edited here"):
+                # not sent out by the rules of folders not given either: it would serve old files
+                # 맡기지 않은 폴더의 규칙으로도 내보내지 않는다: 낡은 파일을 보여 줄 것이다
+                C.hook_log("given to %s, stays here (%s): %s" % (a["node"], reason, rest[:80]))
+                return None
             if reason:
                 C.hook_log("given to %s, stays here (%s): %s" % (a["node"], reason, rest[:80]))
             elif not C.denied_by_rules(cmd, cwd):
