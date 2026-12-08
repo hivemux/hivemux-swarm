@@ -2283,10 +2283,33 @@ SCRIPT_APP = re.compile(r"""['"`]/Applications/([^'"`/]+\.app)\b""")
 LONG_TIMEOUT_MS = 300000        # Claude gave it this long or more / Claude 가 이만큼 이상을 주었다
 
 
+def unwrapped(words):
+    """The words of what wrappers run: timeout 900 node x -> node x (also env A=1, nice -n 5, nohup, time).
+    감싸는 말이 돌리는 것의 낱말: timeout 900 node x -> node x."""
+    w = list(words)
+    if w and w[0][:1] in "({":
+        w = ([w[0].lstrip("({")] if w[0].lstrip("({") else []) + w[1:]   # (node x) / (A=1 node x)
+    while w and re.match(r"^[A-Za-z_]\w*=", w[0]):
+        w = w[1:]
+    while w and w[0] in ("timeout", "env", "nice", "nohup", "time", "command", "exec", "caffeinate"):
+        first, w = w[0], w[1:]
+        while w and w[0].startswith("-") and w[0] != "--":
+            takes = (first, w[0]) in (("timeout", "-s"), ("timeout", "-k"), ("nice", "-n"), ("env", "-u"),
+                                      ("env", "-C"), ("caffeinate", "-t"), ("caffeinate", "-w"))
+            w = w[2:] if takes else w[1:]
+        if w[:1] == ["--"]:
+            w = w[1:]
+        if first == "timeout" and w:
+            w = w[1:]   # the duration / 시간
+        while w and re.match(r"^[A-Za-z_]\w*=", w[0]):
+            w = w[1:]
+    return w
+
+
 def script_of(words, cwd, root):
     """The project file a command runs (node x.mjs, npx tsx x.ts, deno run x.ts, uv run python x.py), as a real path
     inside root, or None. / 명령이 돌리는 프로젝트 파일 (root 안의 실제 경로), 아니면 None."""
-    w = list(words)
+    w = unwrapped(words)
     if w[:1] == ["npx"] and len(w) > 1 and w[1] in ("tsx", "ts-node"):
         w = w[1:]
     if w[:2] == ["uv", "run"]:
@@ -2589,7 +2612,7 @@ LIGHT_TOOLS = {"cat", "grep", "egrep", "fgrep", "rg", "sed", "awk", "head", "tai
 # runners given code inline (-c, -e, -): small edits and looks, not work / 코드를 바로 받는 실행기: 작은 고치기
 INLINE = {"python": ("-c", "-"), "python3": ("-c", "-"), "node": ("-e", "-p", "--eval", "--print"),
           "perl": ("-e", "-pe", "-pi", "-ne", "-i"), "ruby": ("-e",), "osascript": ("-e",)}
-WRAPPERS = {"time", "nice", "nohup", "command", "exec", "builtin"}
+RUN_WRAPPERS = {"time", "nice", "nohup", "command", "exec", "builtin"}
 # words that open a part of a compound command; the command follows them / 복합 명령의 앞말. 명령은 그 뒤에
 SHELL_LEAD = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "time"}
 
@@ -2610,8 +2633,13 @@ def light_line(cmd):
             continue   # its header: words, not a command / 머리: 낱말이지 명령이 아니다
         while w and w[0] in SHELL_LEAD:
             w = w[1:]
+        # (A=1 node x): the subshell's own words, after the variables it sets / (A=1 node x): 정하는 변수 뒤의 말
+        if w and w[0][:1] in "({":
+            w = ([w[0].lstrip("({")] if w[0].lstrip("({") else []) + w[1:]
+        while w and re.match(r"^[A-Za-z_]\w*=", w[0]):
+            w = w[1:]
         fed = False   # xargs adds words to what it runs / xargs 는 돌리는 것에 낱말을 더한다
-        while w and (w[0] in WRAPPERS or w[0] in ("timeout", "env", "xargs")):
+        while w and (w[0] in RUN_WRAPPERS or w[0] in ("timeout", "env", "xargs")):
             fed = fed or w[0] == "xargs"
             # what they run comes after their options (env's VAR=x, xargs' -n 1) / 옵션 뒤의 것을 돌린다
             first, w = w[0], (w[2:] if w[0] == "timeout" and len(w) > 1 else w[1:])
@@ -2738,7 +2766,47 @@ def _named(cmd):
     return out
 
 
-def here_only(cmd, cwd, root, project_settings=None):
+SHELL_PATH = re.compile(r"""(?:^|[\s='"`:(])((?:~|\$\{?HOME\b|/(?:Users|Volumes|private|tmp|var|opt|Library)/)[^\s'"`;|&)]*)""",
+                        re.M)
+
+
+def shell_script_of(words, cwd, root):
+    """The shell script a command runs (./run.sh, sh run.sh, bash -e run.sh), as a real path inside root, or None.
+    명령이 돌리는 셸 스크립트 (root 안의 실제 경로), 아니면 None."""
+    w = unwrapped(words)
+    if w and os.path.basename(w[0]) in ("sh", "bash", "zsh", "dash"):
+        w = w[1:]
+        while w and w[0].startswith("-") and w[0] not in ("-c",):
+            w = w[1:]
+        if not w or w[0] == "-c":
+            return None
+    elif not w or "/" not in w[0]:
+        return None
+    p = os.path.realpath(os.path.join(cwd, os.path.expanduser(w[0])))
+    if not os.path.isfile(p) or not p.startswith(os.path.realpath(root).rstrip("/") + "/"):
+        return None
+    try:
+        with open(p, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return None
+    if b"\0" in head:
+        return None   # a program, not a script / 스크립트가 아니라 프로그램
+    first = head.split(b"\n", 1)[0]
+    if first.startswith(b"#!") and not re.search(rb"\b(?:ba|z|da)?sh\b", first):
+        return None   # another language: script_of reads those it knows / 다른 언어
+    return p
+
+
+def _shell_body(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read(256 * 1024)
+    except OSError:
+        return ""
+
+
+def here_only(cmd, cwd, root, project_settings=None, _depth=0):
     """Why a line in a folder given to a worker has to run on this Mac, or None. Only what a worker cannot do the
     same: background jobs, git and logins, this Mac's own sessions and windows, paths outside the folder or with
     $HOME/$TMPDIR, scripts that name this Mac's paths, more ignored files than a line takes along.
@@ -2772,6 +2840,18 @@ def here_only(cmd, cwd, root, project_settings=None):
         why = copy_cannot(raw, w, root) if w else None
         if why:
             return why
+        # a shell script it runs: judged as its lines would be, from the same folder
+        # 돌리는 셸 스크립트: 그 줄들을 같은 폴더에서 돌린 것처럼 따진다
+        sh = shell_script_of(w, cwd, root) if w else None
+        if sh:
+            body = _shell_body(sh)
+            m = SHELL_PATH.search(body)
+            if m:
+                return _("its script names a path on this Mac (%s)", m.group(1)[:60])
+            why = here_only(body, cwd, root, project_settings, _depth + 1) if _depth < 2 else \
+                _("it runs a script that runs a script")
+            if why:
+                return why
     top = os.path.realpath(root)
     for word, _w in _named(s):
         if not word or "://" in word:
@@ -2866,13 +2946,23 @@ def taken_files(cmd, cwd, root):
     return loose, back, lost, seen
 
 
-def assigned_needs(cmd, cwd, root, project_settings=None, env=None):
+def assigned_needs(cmd, cwd, root, project_settings=None, env=None, _depth=0):
     """What a line in a given folder needs on its worker: {"tools", "files", "back", "ports"}.
     맡긴 폴더의 줄이 일꾼에서 필요한 것."""
     j = judge(cmd, cwd, root, project_settings, env=env, force=True)
     j = j if j and not j.get("stay") else {"tools": [], "files": [], "ports": []}
     files, back, _lost, seen = taken_files(cmd, cwd, root)
     ports = list(j["ports"])
+    # what the shell scripts it runs need (here_only let them go) / 돌리는 셸 스크립트에 필요한 것
+    for part in _simple_parts(without_heredocs(cmd)):
+        w = _words(part)
+        sh = shell_script_of(w, cwd, root) if w else None
+        if sh and _depth < 2:
+            sub = assigned_needs(_shell_body(sh), cwd, root, project_settings, env, _depth + 1)
+            j["tools"] = list(dict.fromkeys(list(j["tools"]) + sub["tools"]))
+            files, seen = files + sub["files"], seen + sub["mirror"]
+            back = sorted(set(back) | set(sub["back"]))
+            ports += [p for p in sub["ports"] if p not in ports]
     for m in LOCAL_PORT.finditer(cmd):
         p = int(m.group(1))
         if p not in ports and 0 < p < 65536 and _listening(p):

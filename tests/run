@@ -526,6 +526,17 @@ check "run: a file deleted here is gone there too; a folder made here is there, 
 o1=$(ah 'npx jest --onlyChanged'); o2=$(ah 'xcodebuild -scheme A archive'); o3=$(ah 'env CI=1 node src/home.js')
 check "hook: what needs git history or this Mac's keys stays; a program behind env goes" \
   "[ -z \"\$o1\$o2\" ] && echo \"\$o3\" | grep -q 'run -c'"
+printf "const L = '/tmp/swarm-pin.lock';\nconsole.log(L);\n" > src/pin.js
+printf 'node src/home.js sh\n' > src/run.sh; printf 'LOCK=/tmp/swarm-pin.lock\nnode src/home.js\n' > src/pin.sh
+chmod +x src/run.sh src/pin.sh; git add -A >/dev/null 2>&1
+o1=$(ah 'timeout 60 node src/pin.js'); o2=$(ah '(A=1 node src/pin.js > /dev/null)'); o3=$(ah 'ls; (A=1 node src/home.js)')
+check "hook: a script that names this Mac's paths stays, behind timeout or in a subshell too; (A=1 node x) is a program" \
+  "[ -z \"\$o1\$o2\" ] && echo \"\$o3\" | grep -q 'run -c'"
+o1=$(ah './src/run.sh'); o2=$(ah 'sh src/pin.sh'); out=$("$S" run -c './src/run.sh' 2>&1)
+check "hook: a shell script is judged by its lines: one that names this Mac's paths stays, another goes and runs there" \
+  "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ] && echo \"\$out\" | grep -q \"home=$T/home_1 arg=sh\""
+check "deny rules see through wrappers again (nice -n 5, sudo -u x env A=1)" \
+  "[ \"\$(PYTHONPATH=$HERE/../lib python3 -c 'import swarm_common as C; print(C._bare(\"nice -n 5 npm test\") + \"|\" + C._bare(\"sudo -u x env A=1 ls\"))')\" = 'npm test|ls' ]"
 "$S" run -c 'node src/idle.js swarm-assign-idle' >/dev/null 2>&1 & ip=$!
 # the program there, not this line's own run (whose words hold the command too) / 거기 프로그램. 이 줄의 run 이 아니라
 idle() { ps -Ao pid=,command= | grep 'src/idle.js swarm-assign-idle' | grep -v -e hivemux-swarm -e grep; }
@@ -559,7 +570,7 @@ check "assign here: nothing of the folder goes out, not even a test" "[ -z \"\$o
 "$S" assign off >/dev/null
 o1=$(ah 'npm test'); o2=$(ah 'node src/home.js')
 check "assign off: as before (a test goes, a plain script stays)" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
-rm -rf .hivemux/work src/home.js src/idle.js; git add -A >/dev/null 2>&1
+rm -rf .hivemux/work src/home.js src/idle.js src/pin.js src/run.sh src/pin.sh; git add -A >/dev/null 2>&1
 
 echo "== a team's worktrees: a copy of their own"
 # a project turned on (listed, so the worktrees have no .hivemux-swarm.toml of their own), a team's worktree in
