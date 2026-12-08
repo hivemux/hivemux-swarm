@@ -474,7 +474,7 @@ TOOL_OF = {
     "pytest": "python3", "python": "python3", "python3": "python3", "uv": "uv", "poetry": "poetry", "tox": "tox",
     "cargo": "cargo", "rustc": "cargo", "go": "go", "make": "make", "cmake": "cmake", "ninja": "ninja",
     "gradle": "gradle", "./gradlew": "java", "mvn": "mvn", "swift": "swift", "xcodebuild": "xcodebuild",
-    "bundle": "bundle", "rake": "rake", "rspec": "bundle", "mix": "mix", "dotnet": "dotnet",
+    "bundle": "bundle", "rake": "rake", "rspec": "bundle", "mix": "mix", "dotnet": "dotnet", "ffmpeg": "ffmpeg",
 }
 # a tool that needs another tool too / 다른 도구도 필요한 도구
 TOOL_NEEDS = {"pnpm": ["node"], "yarn": ["node"]}
@@ -1970,7 +1970,7 @@ def _masked(s):
     return re.sub(r"'[^']*'|\"[^\"]*\"", lambda m: "x" * len(m.group(0)), s)
 
 
-def heavy_segment(cmd, project_settings=None, cwd=None, root=None):
+def heavy_segment(cmd, project_settings=None, cwd=None, root=None, hints=None):
     """For a line that has to stay here as a whole: (before, command, after) when only one of its commands is heavy
     and that command could go out by itself, so `before + run -c command + after` does the same with only that part
     on a worker. The line is plainly simple (plain_pieces); the command is not fed by a pipe or a < and comes after no
@@ -1984,7 +1984,7 @@ def heavy_segment(cmd, project_settings=None, cwd=None, root=None):
     간다. 혼자서는 나갈 수 있고 (훅을 거친 stays_here), 짧은 것이고 (개발 서버나 Docker 가 아님), 빌드라면 줄의 유일한
     빌드이고, 줄의 다른 명령은 빌드 산출물을 쓰지 않는다. 아니면 None: 줄은 그대로 여기 남는다."""
     pieces = plain_pieces(cmd)
-    if not pieces or not heavy(cmd, project_settings) or docker_line(cmd):
+    if not pieces or docker_line(cmd):
         return None
     # each piece by itself, as the shell splits the line (heavy() splits roughly, inside quotes too)
     # 셸이 나누는 대로 조각마다 (heavy() 는 따옴표 안에서도 대충 나눈다)
@@ -1992,12 +1992,39 @@ def heavy_segment(cmd, project_settings=None, cwd=None, root=None):
     if any(matches(r, p) for p, _sep in pieces for r in remove):
         return None
     hits = [k for k, (p, _sep) in enumerate(pieces) if any(matches(x, p) for x in send)]
+    judged = False
+    if not hits:
+        # no pattern names one: a piece judge() finds heavy, in the folder the cds before it lead to (inside an on
+        # project) / 패턴에 없다: judge() 가 무겁다고 보는 조각. 앞의 cd 가 데려가는 폴더에서 (켜진 프로젝트 안)
+        if not cwd:
+            return None
+        at = os.path.realpath(cwd)
+        for k, (p, _sep) in enumerate(pieces):
+            w = _words(p)
+            if w[:1] == ["cd"]:
+                if len(w) != 2 or "$" in p or w[1] == "-":
+                    break
+                at = os.path.realpath(os.path.join(at, os.path.expanduser(w[1])))
+                if not os.path.isdir(at):
+                    break
+                continue
+            if w[:1] in (["pushd"], ["popd"]):
+                break
+            r2, s2 = project_of(at)
+            j = judge(p, at, r2, s2, hints) if r2 else None
+            if j and not j.get("stay"):
+                hits, judged = [k], True
+                cwd, root, project_settings = at, r2, s2
+            if j:
+                break
+        if not hits:
+            return None
     if len(hits) != 1:
         return None
     k = hits[0]
     if k and pieces[k - 1][1] == "|":
         return None   # its input would not reach a worker / 입력이 일꾼에 가지 않는다
-    if any((_words(p) or [""])[0] in ("cd", "pushd", "popd") for p, _sep in pieces[:k]):
+    if not judged and any((_words(p) or [""])[0] in ("cd", "pushd", "popd") for p, _sep in pieces[:k]):
         return None
     raw = pieces[k][0]
     m = REDIRECT_AT.search(_masked(raw))
@@ -2177,10 +2204,302 @@ def cmd_key(cmd):
     실행 기록을 묶는 열쇠: 명령마다 앞 단어들. 옵션과 경로는 뺀다."""
     keys = []
     for part in _simple_parts(cmd):
-        w = [x for x in _words(part) if not x.startswith("-") and "/" not in x][:3]
+        # a script a runner runs keeps its path: node a.mjs and node b.mjs are not one thing
+        # 실행기가 돌리는 스크립트는 경로를 남긴다: node a.mjs 와 node b.mjs 는 같은 것이 아니다
+        w = [x for x in _words(part) if not x.startswith("-") and ("/" not in x or x.endswith(SCRIPT_EXT))][:3]
         if w and w[0] not in SKIP_WORDS:
             keys.append(" ".join(w))
     return " | ".join(keys)[:120] or cmd[:120]
+
+
+# ------------------------------------------------------------------ judging a line before it runs / 돌기 전에 줄 판단
+# A line no pattern of commands.toml names may still be heavy: a script of the project that starts a browser, a
+# package.json script that runs a test, a command Claude gave many minutes, or one that was heavy the last times.
+# judge() looks before it runs, and says what the job needs on a worker (files, tools, this Mac's ports).
+# commands.toml 의 패턴에 없는 줄도 무거울 수 있다: 브라우저를 띄우는 프로젝트의 스크립트, 테스트를 돌리는
+# package.json 스크립트, Claude 가 몇 분을 준 명령, 지난번에 무거웠던 명령. judge() 는 돌기 전에 보고, 작업이 일꾼에서
+# 무엇이 필요한지 (파일, 도구, 이 Mac 의 포트) 말한다.
+
+# apps a job may start, as tools: (the app in /Applications, its Homebrew cask) / 작업이 띄울 수 있는 앱을 도구로
+APP_TOOLS = {"chrome": ("Google Chrome.app", "google-chrome"), "chromium": ("Chromium.app", "chromium"),
+             "firefox": ("Firefox.app", "firefox")}
+SCRIPT_EXT = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".py")
+SCRIPT_RUNNERS = {"node", "bun", "deno", "tsx", "ts-node", "python", "python3"}
+# runner options that take a value / 값을 받는 실행기 옵션
+RUNNER_VALUE = {"-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "-W", "-X",
+                "--conditions", "-C", "--inspect-port", "--title", "--max-old-space-size"}
+SCRIPT_READ_MAX = 24            # files read per line / 줄마다 읽는 파일 수
+SCRIPT_BYTES_MAX = 1 << 20
+# what makes a script heavy: (pattern, why, tool it needs or None, stays: why it cannot go yet)
+# 스크립트를 무겁게 만드는 것: (패턴, 이유, 필요한 도구, 아직 나갈 수 없는 이유)
+SCRIPT_MARKS = [
+    (re.compile(r"/Applications/Google Chrome\.app|chrome-launcher|['\"]--headless(?:=new)?['\"]"),
+     "it starts Chrome", "chrome", None),
+    (re.compile(r"/Applications/Chromium\.app"), "it starts Chromium", "chromium", None),
+    (re.compile(r"/Applications/Firefox\.app"), "it starts Firefox", "firefox", None),
+    (re.compile(r"""['"](?:puppeteer|puppeteer-core)['"]"""), "it drives a browser", None, None),
+    (re.compile(r"""['"](?:playwright|@playwright/test|playwright-core)['"]|^\s*(?:from|import)\s+playwright\b""",
+                re.M), "it drives a browser", None,
+     "Playwright's own browsers are not set up on workers yet"),
+    (re.compile(r"""\bspawn(?:Sync)?\(\s*['"]ffmpeg['"]|['"]ffmpeg['"]\s*,|^\s*import\s+ffmpeg\b""", re.M),
+     "it runs ffmpeg", "ffmpeg", None),
+    (re.compile(r"^\s*(?:import|from)\s+(?:torch|tensorflow|jax)\b|['\"]@tensorflow/tfjs-node", re.M),
+     "it trains or runs a model", None, None),
+    (re.compile(r"['\"](?:node:)?worker_threads['\"]|^\s*(?:import|from)\s+(?:multiprocessing|concurrent\.futures)\b",
+                re.M), "it runs work in parallel", None, None),
+]
+JS_IMPORT = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"](\.{1,2}/[^'"]+)['"]""",
+                       re.M)
+PY_IMPORT = re.compile(r"^\s*(?:from\s+(\.*[A-Za-z_][\w.]*)\s+import|import\s+([A-Za-z_][\w.]*))", re.M)
+LOCAL_PORT = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0):(\d{2,5})\b")
+# a path literal in a script: one of this Mac (on a worker it is not there, or not the same)
+# 스크립트 안의 경로 글자: 이 Mac 의 것 (일꾼에는 없거나 같지 않다)
+SCRIPT_PATH = re.compile(r"""['"`]((?:~|/(?:Users|Volumes|private|tmp|var|opt|Library))/[^'"`\s$]*)""")
+SCRIPT_APP = re.compile(r"""['"`]/Applications/([^'"`/]+\.app)\b""")
+LONG_TIMEOUT_MS = 300000        # Claude gave it this long or more / Claude 가 이만큼 이상을 주었다
+
+
+def script_of(words, cwd, root):
+    """The project file a command runs (node x.mjs, npx tsx x.ts, deno run x.ts, uv run python x.py), as a real path
+    inside root, or None. / 명령이 돌리는 프로젝트 파일 (root 안의 실제 경로), 아니면 None."""
+    w = list(words)
+    if w[:1] == ["npx"] and len(w) > 1 and w[1] in ("tsx", "ts-node"):
+        w = w[1:]
+    if w[:2] == ["uv", "run"]:
+        w = w[2:]
+    if not w or os.path.basename(w[0]) not in SCRIPT_RUNNERS:
+        return None
+    i = 1
+    if w[0] == "deno" and w[1:2] == ["run"]:
+        i = 2
+    while i < len(w):
+        x = w[i]
+        if x in ("-e", "--eval", "-p", "--print", "-c", "-m"):
+            return None   # code on the line, or a module by name / 줄 위의 코드, 또는 이름으로 부른 모듈
+        if x in RUNNER_VALUE:
+            i += 2
+            continue
+        if x.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= len(w) or not w[i].endswith(SCRIPT_EXT):
+        return None
+    p = os.path.realpath(os.path.join(cwd, os.path.expanduser(w[i])))
+    if not os.path.isfile(p) or not p.startswith(os.path.realpath(root).rstrip("/") + "/"):
+        return None
+    return p
+
+
+def _imports(path, text, root):
+    """Local files a script imports (relative imports; a Python module beside it). / 스크립트가 불러오는 로컬 파일"""
+    d, out = os.path.dirname(path), []
+    if path.endswith(".py"):
+        for m in PY_IMPORT.finditer(text):
+            name = (m.group(1) or m.group(2) or "").lstrip(".").split(".")[0]
+            if name:
+                out.append(os.path.join(d, name + ".py"))
+    else:
+        for m in JS_IMPORT.finditer(text):
+            base = os.path.normpath(os.path.join(d, m.group(1)))
+            for cand in (base,) + tuple(base + e for e in (".mjs", ".js", ".ts", ".cjs", "/index.js", "/index.mjs")):
+                if os.path.isfile(cand):
+                    out.append(cand)
+                    break
+    top = os.path.realpath(root).rstrip("/") + "/"
+    return [os.path.realpath(p) for p in out if os.path.isfile(p) and os.path.realpath(p).startswith(top)]
+
+
+def script_texts(path, root):
+    """{real path: text} of a script and what it imports locally, bounded. / 스크립트와 그것이 불러오는 로컬 파일 (한도 안)"""
+    seen, todo = {}, [path]
+    while todo and len(seen) < SCRIPT_READ_MAX:
+        p = todo.pop(0)
+        if p in seen:
+            continue
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                text = f.read(SCRIPT_BYTES_MAX)
+        except OSError:
+            continue
+        seen[p] = text
+        todo += [x for x in _imports(p, text, root) if x not in seen]
+    return seen
+
+
+def package_script(words, cwd, root):
+    """The text of the package.json script a command runs (npm run x, npm test, pnpm x, yarn x, bun run x), or None.
+    명령이 돌리는 package.json 스크립트의 글, 아니면 None."""
+    if not words or words[0] not in ("npm", "pnpm", "yarn", "bun"):
+        return None
+    w = [x for x in words[1:] if not x.startswith("-")]
+    if not w:
+        return None
+    if w[0] in ("run", "run-script"):
+        name = w[1] if len(w) > 1 else None
+    elif w[0] in ("test", "t", "start", "stop", "restart") and words[0] != "bun":
+        name = "test" if w[0] == "t" else w[0]
+    elif words[0] in ("pnpm", "yarn"):
+        name = w[0]
+    else:
+        return None
+    d, top = os.path.realpath(cwd), os.path.realpath(root)
+    while name:
+        pj = os.path.join(d, "package.json")
+        if os.path.isfile(pj):
+            scripts = (read_json(pj, {}) or {}).get("scripts") or {}
+            return scripts.get(name) if isinstance(scripts.get(name), str) else None
+        if d == top or len(d) <= len(top):
+            break
+        d = os.path.dirname(d)
+    return None
+
+
+def _listening(port):
+    """True when something on this Mac answers on localhost:port. / 이 Mac 에서 localhost:port 에 누가 답하면 True"""
+    for fam, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        s.settimeout(0.2)
+        try:
+            if s.connect_ex((addr, port)) == 0:
+                return True
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return False
+
+
+def learned(root, cmd):
+    """'heavy', 'light' or None from the runs swarm saw of this line (its history). / 기록으로 본 무게"""
+    try:
+        import sqlite3
+        db = sqlite3.connect("file:%s?mode=ro" % HISTORY, uri=True, timeout=0.5)
+        rows = db.execute("select secs, cpu from runs where project=? and key=? order by t desc limit 5",
+                          (project_id(root), cmd_key(cmd))).fetchall()
+        db.close()
+    except Exception:
+        return None
+    if len(rows) < 2:
+        return None
+    secs = sorted(r[0] for r in rows)[len(rows) // 2]
+    cpu = sorted(r[1] for r in rows)[len(rows) // 2]
+    if secs >= 20 or cpu >= 1.0:
+        return "heavy"
+    if secs < 3 and cpu < 0.5:
+        return "light"
+    return None
+
+
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+
+def without_heredocs(cmd):
+    """The line with the bodies of its here-documents taken out: what they hold is input, not commands.
+    줄에서 here-document 의 본문을 뺀 것: 그 안은 입력이지 명령이 아니다."""
+    lines, out, end = cmd.split("\n"), [], []
+    for ln in lines:
+        if end:
+            if ln.strip() == end[0] or (ln.lstrip("\t") == end[0]):
+                end.pop(0)
+            continue
+        out.append(ln)
+        end = [m.group(2) for m in HEREDOC.finditer(_unquoted(ln))] or [m.group(2) for m in HEREDOC.finditer(ln)]
+    return "\n".join(out)
+
+
+def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0):
+    """For a line no pattern names: None (light, or nothing tells), {"stay": why} (heavy, but it cannot go yet), or
+    {"why", "tools", "files", "ports"}: heavy, with what a worker needs: tools (chrome, ffmpeg), files swarm does not
+    send by itself (scripts under .hivemux/ or git-ignored, relative to root) and ports of this Mac it talks to.
+    hints: Claude's Bash input (timeout). A pattern the project removes keeps a line here.
+    패턴에 없는 줄: None (가볍거나 알 수 없다), {"stay": 이유} (무겁지만 아직 나갈 수 없다), 또는 {"why", "tools",
+    "files", "ports"}: 무겁고, 일꾼에 필요한 것: 도구, swarm 이 스스로 보내지 않는 파일 (.hivemux/ 아래나 git 이 무시하는
+    스크립트, root 기준), 말을 거는 이 Mac 의 포트. hints: Claude 의 Bash 입력 (timeout)."""
+    if not root:
+        return None
+    send, remove = command_patterns(project_settings)
+    why, tools, files, texts, stay = [], [], [], {}, None
+    cmd = without_heredocs(cmd)
+    for part in _simple_parts(cmd):
+        if any(matches(r, part) for r in remove):
+            return None
+        w = _words(part)
+        if not w:
+            continue
+        body = package_script(w, cwd, root) if depth < 2 else None
+        if body:
+            if any(matches(p, x) for x in _simple_parts(body) for p in send):
+                why.append("`%s` runs `%s`" % (" ".join(w[:3]), body[:60]))
+                continue
+            sub = judge(body, cwd, root, project_settings, None, depth + 1)
+            if sub and sub.get("stay"):
+                return sub
+            if sub:
+                why.append("`%s`: %s" % (" ".join(w[:3]), sub["why"]))
+                tools += sub["tools"]
+                files += sub["files"]
+                texts.update(sub.get("_texts") or {})
+            continue
+        script = script_of(w, cwd, root)
+        if not script:
+            continue
+        got = script_texts(script, root)
+        texts.update(got)
+        for _pat, said, tool, cannot in SCRIPT_MARKS:
+            if any(_pat.search(t) for t in got.values()):
+                if cannot:
+                    stay = _(cannot)
+                why.append("%s %s" % (os.path.basename(script), said))
+                if tool:
+                    tools.append(tool)
+        top = os.path.realpath(root).rstrip("/") + "/"
+        rels = [p[len(top):] for p in got if p.startswith(top)]
+        loose = [r for r in rels if r.startswith(NEVER_SEND_PATHS)]
+        rest = [r for r in rels if r not in loose]
+        if rest:
+            try:
+                r = subprocess.run(["git", "-C", root, "check-ignore", "--stdin", "-z"], input="\0".join(rest).encode(),
+                                   capture_output=True, timeout=5)
+                loose += [x for x in r.stdout.decode().split("\0") if x]
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        files += loose
+    if not why and depth == 0:
+        t = (hints or {}).get("timeout")
+        if isinstance(t, (int, float)) and t >= LONG_TIMEOUT_MS and texts:
+            why.append("Claude gave it %d minutes" % (t // 60000))
+        lw = learned(root, cmd)
+        if lw == "heavy" and (texts or any(package_script(_words(p), cwd, root) for p in _simple_parts(cmd))):
+            why.append("it was heavy the last times")
+    if not why:
+        return None
+    if stay:
+        return {"stay": stay}
+    if depth == 0 and learned(root, cmd) == "light":
+        return None
+    # what a worker would not have / 일꾼에 없을 것
+    ports = []
+    for src in [cmd] + list(texts.values()):
+        for m in LOCAL_PORT.finditer(src):
+            p = int(m.group(1))
+            if p not in ports and 0 < p < 65536 and _listening(p):
+                ports.append(p)
+    for t in texts.values():
+        for m in SCRIPT_APP.finditer(t):
+            tool = next((k for k, v in APP_TOOLS.items() if v[0] == m.group(1)), None)
+            if not tool:
+                return {"stay": _("it starts %s, which swarm cannot install on a worker", m.group(1))}
+            if tool not in tools:
+                tools.append(tool)
+        m = SCRIPT_PATH.search(t)
+        if m:
+            return {"stay": _("its script names a path on this Mac (%s)", m.group(1)[:60])}
+    out = {"why": "; ".join(dict.fromkeys(why)), "tools": list(dict.fromkeys(tools)),
+           "files": sorted(set(files)), "ports": ports}
+    if depth:
+        out["_texts"] = texts
+    return out
 
 
 # ------------------------------------------------------------------ install methods / 설치 방법
@@ -2224,6 +2543,8 @@ def install_spec(tool, info):
     이 컴퓨터가 도구를 어떻게 설치했는지, 에이전트 설치 형식으로. 모르면 None."""
     if not info or not info.get("path"):
         return None
+    if tool in APP_TOOLS:
+        return "cask:" + APP_TOOLS[tool][1]
     path = info["path"]
     real = os.path.realpath(path)
     home = os.path.expanduser("~")

@@ -115,6 +115,18 @@ check "a results file comes back, into a folder not here yet" "[ $rc = 0 ] && [ 
 printf '[results]\npaths = ["coverage"]\n' > .hivemux-swarm.toml; rm -rf out
 out=$(SWARM_T_VAR=fwd "$S" run --on pc2 -c 'echo "v=$SWARM_T_VAR h=$HOME s=$HIVEMUX_SWARM"' 2>&1)
 check "the job gets this shell's environment, not its HOME" "echo \"\$out\" | grep -q \"v=fwd h=$T/home_1 s=0\""
+# a judged job: its script under .hivemux/ goes with it, and what it writes beside it comes back
+# 판단한 작업: .hivemux/ 아래 스크립트가 함께 가고, 그 옆에 쓴 것은 돌아온다
+J="$P/.hivemux/work/j"; mkdir -p "$J"
+printf 'import multiprocessing, os\nfrom h import say\nopen("out.txt", "w").write(say())\nprint("judged in", os.getcwd())\n' > "$J/m.py"
+printf 'def say():\n    return "made there"\n' > "$J/h.py"
+out=$(cd "$J" && "$S" run --on pc2 -c 'python3 m.py' 2>&1); rc=$?
+check "a judged script under .hivemux/ runs on the worker with what it imports" \
+  "[ $rc = 0 ] && echo \"\$out\" | grep -q 'judged in' && [ -f $T/pc2$(pwd -P)/.hivemux/work/j/h.py ]"
+check "  ...and the file it wrote beside itself comes back" "[ \"\$(cat $J/out.txt 2>/dev/null)\" = 'made there' ]"
+out=$(cd "$J" && "$S" run --on pc2 -c 'python3 m.py' 2>&1); rc=$?
+check "  ...again, with the copy already there" "[ $rc = 0 ] && [ -f $T/pc2$(pwd -P)/.hivemux/work/j/m.py ]"
+rm -rf "$P/.hivemux/work"
 mkdir -p "$T/home_1/.local/bin" && printf '#!/bin/sh\necho fake-uname\n' > "$T/home_1/.local/bin/uname" && chmod +x "$T/home_1/.local/bin/uname"
 out=$("$S" run --on pc2 -c 'uname' 2>&1); rm -f "$T/home_1/.local/bin/uname"
 check "the worker's tools stay before /usr/bin after the login profile" "[ \"\$out\" = fake-uname ]"
@@ -362,6 +374,36 @@ hcmd() { python3 -c 'import json, sys; d = sys.stdin.read().strip(); print(json.
 # onlyheavy LINE BEFORE AFTER: the hook made LINE into BEFORE, a run -c of the heavy command alone, AFTER
 # onlyheavy 줄 앞 뒤: 훅이 줄을 앞 + 무거운 명령만의 run -c + 뒤 로 바꿨다
 onlyheavy() { python3 -c 'import re, sys; l, b, a = sys.argv[1:4]; sys.exit(not re.fullmatch(re.escape(b) + r"[^;&|<>]+ run -c " + re.escape(a), l))' "$@"; }
+# judged lines: no pattern names them, what they run makes them heavy / 판단한 줄: 패턴에 없고, 돌리는 것이 무겁다
+hjt() { python3 -c 'import json, sys; print(json.dumps({"tool_name": "Bash", "tool_input": {"command": sys.argv[1], "timeout": int(sys.argv[3])}, "cwd": sys.argv[2], "permission_mode": "default"}))' "$1" "${2:-$P}" "${3:-0}" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" "$S" hook; }
+mkdir -p "$P/tools" "$P/.hivemux/work/q"
+printf "import { go } from './lib.mjs';\nawait go(process.env.APP);\n" > "$P/tools/shot.mjs"
+printf "import { spawn } from 'node:child_process';\nexport const go = (u) => spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--headless=new', u]);\n" > "$P/tools/lib.mjs"
+printf "console.log(1)\n" > "$P/tools/plain.mjs"
+printf "const L = '/Users/someone/x.lock';\nimport('./lib.mjs');\n" > "$P/tools/pinned.mjs"
+printf "import { chromium } from 'playwright';\n" > "$P/tools/pw.mjs"
+cp "$P/tools/shot.mjs" "$P/tools/lib.mjs" "$P/.hivemux/work/q/"
+o1=$(hjt 'node tools/shot.mjs'); o2=$(hjt 'node tools/plain.mjs'); o3=$(hjt 'node tools/pinned.mjs'); o4=$(hjt 'node tools/pw.mjs')
+check "hook sends a script that starts Chrome (through what it imports); leaves a plain one, one naming this Mac's paths, a Playwright one" \
+  "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\$o3\$o4\" ]"
+o1=$(hjt 'node tools/plain.mjs' "$P" 600000); o2=$(hjt 'node tools/plain.mjs' "$P" 120000)
+check "hook sends a project script Claude gave 10 minutes, not one it gave 2" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
+o1=$(hj 'cd .hivemux/work/q && APP=http://x node --no-warnings shot.mjs d 2>&1 | tail -3' | hcmd)
+check "hook keeps a leading cd here and sends the judged script after it" \
+  "onlyheavy \"\$o1\" 'cd .hivemux/work/q && ' \"'APP=http://x node --no-warnings shot.mjs d' 2>&1 | tail -3\""
+python3 - "$P" "$HERE/../lib" <<'EOF' > "$T/judge.out"
+import socket, sys
+sys.path.insert(0, sys.argv[2])
+import swarm_common as C
+P = sys.argv[1]
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1); port = s.getsockname()[1]
+j = C.judge("APP=http://localhost:%d node shot.mjs" % port, P + "/.hivemux/work/q", P, {})
+print(j["tools"], j["files"], j["ports"] == [port])
+print(C.judge("APP=http://localhost:1 node shot.mjs", P + "/.hivemux/work/q", P, {})["ports"])
+EOF
+check "judge: Chrome as a tool, the .hivemux/ scripts as files, a listening port of this Mac (not a closed one)" \
+  "grep -qx \"\\['chrome'\\] \\['.hivemux/work/q/lib.mjs', '.hivemux/work/q/shot.mjs'\\] True\" $T/judge.out && grep -qx '\\[\\]' $T/judge.out"
+rm -rf "$P/tools" "$P/.hivemux/work"
 o2=$(hj 'npm test | tee log' | hcmd); o3=$(hj 'npm test > /tmp/t.txt' | hcmd)
 check "hook sends out the test of a line with tee or a redirect into a file; tee and the file stay here" \
   "onlyheavy \"\$o2\" '' \"'npm test' | tee log\" && onlyheavy \"\$o3\" '' \"'npm test' > /tmp/t.txt\""

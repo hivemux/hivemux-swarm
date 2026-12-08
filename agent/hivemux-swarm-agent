@@ -503,6 +503,10 @@ def changes(root, before, t0, track):
             d = os.path.dirname(d)
     skip = set(track.get("skip") or [])
     paths = tuple(str(x) for x in track.get("paths") or [])
+    # folders under paths that hold a judged job's scripts: what it writes beside them comes back
+    # paths 아래에서 판단한 작업의 스크립트가 있는 폴더: 그 옆에 쓴 것은 돌아간다
+    extra = tuple(str(x).strip("/") + "/" for x in track.get("extra") or [] if str(x).strip("/"))
+    walled = lambda r: r.startswith(paths) and not (r.startswith(extra) or any(e.startswith(r) for e in extra))  # noqa: E731
     res = [str(x).strip("/") for x in track.get("results") or [] if str(x).strip("/")]
     held = lambda r: any(r == x or r.startswith(x + "/") for x in res)  # noqa: E731
     new, more = [], len(changed) > CHANGES_MAX
@@ -513,7 +517,7 @@ def changes(root, before, t0, track):
         # 소스 먼저: 한도를 넘으면 빠지는 것이 가장 덜 중요한 것이게
         # nor in another copy inside (a worktree's): what is new there is that project's
         # 안에 든 다른 사본 (워크트리의 것) 도 아니다: 거기 새것은 그 프로젝트의 것
-        dirnames[:] = sorted((d for d in dirnames if not held(rel + d) and not (rel + d + "/").startswith(paths) and
+        dirnames[:] = sorted((d for d in dirnames if not held(rel + d) and not walled(rel + d + "/") and
                               (rel + d in dirs or (d not in skip and d != ".git")) and
                               not os.path.isfile(os.path.join(dirpath, d, COPY_MARK))),
                              key=lambda d: rel + d not in dirs)
@@ -723,10 +727,30 @@ def tool_version(path, name):
     return m.group(1) if m else ""
 
 
+# apps swarm knows as tools (swarm_common.APP_TOOLS) / swarm 이 도구로 아는 앱
+APPS = {"chrome": "Google Chrome.app", "chromium": "Chromium.app", "firefox": "Firefox.app"}
+
+
+def app_version(app):
+    try:
+        import plistlib
+        with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
+            return str(plistlib.load(f).get("CFBundleShortVersionString") or "")
+    except Exception:
+        return ""
+
+
 def cmd_tools(args):
     env = tool_env()
     out = {"_os": platform.system().lower(), "_arch": platform.machine()}
     for name in args:
+        if name in APPS:
+            # an app a job starts (Chrome for a browser test): /Applications or ~/Applications
+            # 작업이 띄우는 앱 (브라우저 시험의 Chrome): /Applications 나 ~/Applications
+            app = next((d for d in ("/Applications/" + APPS[name], os.path.join(HOME, "Applications", APPS[name]))
+                        if os.path.isdir(d)), None)
+            out[name] = {"path": app, "version": app_version(app)} if app else None
+            continue
         path = shutil.which(name, path=env["PATH"])
         out[name] = {"path": path, "version": tool_version(path, name)} if path else None
         if name == "xcodebuild" and out[name] and not out[name]["version"]:

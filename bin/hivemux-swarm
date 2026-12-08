@@ -473,7 +473,8 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
         if placed.get("track"):
             # what the job changes in a git project comes back after it / git 프로젝트에서 작업이 바꾼 것은 뒤에 돌아온다
             args += ["--track", json.dumps({"skip": C.walk_skip(), "paths": list(C.NEVER_SEND_PATHS),
-                                            "results": placed.get("results") or []})]
+                                            "results": placed.get("results") or [],
+                                            "extra": sorted({os.path.dirname(f) for f in placed.get("extra") or []})})]
     if kind == "long" and not old:
         args += ["--ports", "1"]
     # the worker speaks this Mac's language, as for the scheduler's calls / 일꾼도 이 Mac 의 언어로
@@ -769,7 +770,11 @@ def bring_back(placed, root, ch):
             ign, inside = res
             if inside:
                 notes.append(_("%d new files inside submodules stay on %s (%s)", len(inside), node, inside[0]))
-            new = [(rel, post) for rel, post in new if rel not in ign and rel not in inside]
+            # beside a judged job's scripts (under .hivemux/, often ignored) its outputs come back all the same
+            # 판단한 작업의 스크립트 옆 (.hivemux/ 아래, 흔히 무시됨) 에 쓴 것은 그래도 돌아온다
+            beside = tuple(os.path.dirname(f) + "/" for f in placed.get("extra") or [])
+            new = [(rel, post) for rel, post in new if (rel not in ign or (beside and rel.startswith(beside)))
+                   and rel not in inside]
         for rel, post in new:
             cur = _stat(os.path.join(root, rel))
             if cur != post:
@@ -931,6 +936,16 @@ def cmd_run(argv):
            "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd) if kind != "docker" else [],
            "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": [], "binds": bool(binds),
            "follow": follow, "outer": outer}
+    if root and kind == "short" and on != C.MASTER_NAME and not C.heavy(cmd, settings):
+        # judged heavy (the hook sent it, or it was asked for): what a worker needs besides the copy
+        # 판단으로 무겁다 (훅이 보냈거나 시켰다): 사본 말고 일꾼에 필요한 것
+        j = C.judge(cmd, cwd, root, settings)
+        if j and j.get("stay") and not on:
+            note(_("running here: %s", j["stay"]))
+            req["on"] = on = C.MASTER_NAME
+        elif j and not j.get("stay"):
+            req["tools"] = list(dict.fromkeys(req["tools"] + j["tools"]))
+            req["extra"], req["ports"] = j["files"], j["ports"]
     tries = 0
     while True:
         placed, renewing = None, False
@@ -1586,6 +1601,18 @@ def decide(data):
                 # the line stays here, but its one heavy command may go out by itself, its redirects done here
                 # 줄은 여기 남지만, 그 하나뿐인 무거운 명령은 혼자 나갈 수 있다. 출력 보내기는 여기서
                 part = C.heavy_segment(cmd, settings, cwd, root)
+        elif kind == "short":
+            # no pattern names it: judged by what it runs (a script that starts a browser, a package.json script,
+            # Claude's timeout, its history) / 패턴에 없다: 무엇을 돌리는지로 판단한다
+            j = C.judge(cmd, cwd, root, settings, ti)
+            if j and j.get("stay"):
+                C.hook_log("judged heavy, stays here (%s): %s" % (j["stay"], cmd[:80]))
+            elif j:
+                wrap = not C.stays_here(cmd, settings, cwd, root, kind, hook=True)
+            if not wrap and not (j and j.get("stay")):
+                part = C.heavy_segment(cmd, settings, cwd, root, ti)
+            if wrap or part:
+                C.hook_log("judged heavy, sent (%s): %s" % ((j or {}).get("why") or "a part of it", cmd[:80]))
     if not wrap and not part and not (build and away):
         return None
     if C.denied_by_rules(cmd, cwd):

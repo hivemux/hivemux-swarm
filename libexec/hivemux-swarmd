@@ -24,7 +24,7 @@ import swarm_common as C  # noqa: E402
 import swarm_i18n  # noqa: E402
 from swarm_i18n import _  # noqa: E402
 
-ALL_TOOLS = sorted(set(C.TOOL_OF.values()))
+ALL_TOOLS = sorted(set(C.TOOL_OF.values()) | set(C.APP_TOOLS))
 
 
 def copy_word(st, said=None):
@@ -249,6 +249,7 @@ class Worker(Node):
         self.deps_bad = {}           # project root -> {lock: [hash, why (English), why as people read it, time]}
         self.deps_busy = set()       # (root, lock) being installed / 설치 중
         self.syncing = {}            # project root -> (start time, future) / 진행 중인 sync
+        self.extra = {}              # project root -> {file: last asked} (judge) / 판단한 작업의 파일
         self.installing = {}         # spec -> "queued" | "installing" | "failed: why" | "done" (English)
         self.install_said = {}       # spec -> a failure as people read it / 사람이 읽는 실패 이유
         self.install_q = asyncio.Queue()
@@ -718,6 +719,8 @@ class Worker(Node):
             return _("needs %s", spec)
         if not theirs:
             return _("no %s", tool)
+        if tool in C.APP_TOOLS:
+            return ""   # an app: any version drives the same way / 앱: 어느 버전이든 같게 쓴다
         loose = tool == "python3" and root and C.own_python(self.d.deps_list(root) or [])
         a = C.version_key(tool, mine and mine.get("version"), loose)
         b = C.version_key(tool, theirs.get("version"), loose)
@@ -834,14 +837,22 @@ class Worker(Node):
     def expand(self, p):
         return (self.home or "~") + p[1:] if p.startswith("~") else p
 
-    async def sync(self, root, settings):
+    async def sync(self, root, settings, extra=()):
         """Make the worker's copy match: the file list from git (or a walk), rsync over the pooled connection,
         then the agent deletes what the last list had and this one does not. Concurrent calls share one run.
         일꾼 사본을 맞춘다: git 의 파일 목록 (또는 폴더 훑기), 풀 연결로 rsync, 그다음 에이전트가 지난 목록에만 있던
         파일을 지운다. 동시에 부르면 하나를 함께 쓴다."""
+        # files a judged job needs besides the project's (its scripts under .hivemux/): kept in the copy's list
+        # for an hour, so another job's sync does not take them away from under it
+        # 판단한 작업이 프로젝트 것 말고 필요한 파일 (.hivemux/ 아래 스크립트): 한 시간 동안 사본 목록에 남긴다.
+        # 다른 작업의 맞추기가 도는 중에 그것을 지우지 않게
+        keep = self.extra.setdefault(root, {})
+        new = [f for f in extra if f not in keep]
+        for f in extra:
+            keep[f] = time.time()
         asked = time.time()
         cur = self.syncing.get(root)
-        if cur and cur[0] >= asked - 0.05:
+        if cur and cur[0] >= asked - 0.05 and not new:
             return await asyncio.shield(cur[1])
         if cur:
             try:
@@ -855,6 +866,12 @@ class Worker(Node):
         self.syncing[root] = (time.time(), fut)
         return await asyncio.shield(fut)
 
+    def extra_files(self, root):
+        keep = self.extra.get(root) or {}
+        for f in [f for f, t in keep.items() if time.time() - t > 3600]:
+            keep.pop(f)
+        return [f for f in sorted(keep) if os.path.isfile(os.path.join(root, f))]
+
     async def _sync(self, root, settings):
         t0 = time.time()
         send_env = (settings.get("files", {}) or {}).get("env", True)
@@ -862,6 +879,11 @@ class Worker(Node):
         # 결과는 작업이 만든다. 작업마다 일꾼에서 지우므로 보내지 않는다 (git 이 추적하면 보낸다)
         res = await asyncio.get_event_loop().run_in_executor(None, C.results_paths, root, settings)
         files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env, res)
+        more = self.extra_files(root)
+        if files is not None and more:
+            have = set(files)
+            files = [f for f in files if not f.endswith("/")] + [f for f in more if f not in have] + \
+                [f for f in files if f.endswith("/")]
         dest = self.rpath(root)
         base = ["rsync", "-a", "--delete" if files is None else "-a", "-e", C.rsh(self.w, self.conns[0].path)]
         if files is None:
@@ -1836,11 +1858,17 @@ class Daemon:
         # a worker: sync, ports, then hand over the ssh command / 일꾼: 맞추고, 포트 잇고, ssh 명령을 넘긴다
         try:
             if root:
-                reply["track"] = bool(await node.sync(root, settings))
+                reply["track"] = bool(await node.sync(root, settings, msg.get("extra") or []))
+                reply["extra"] = msg.get("extra") or []
             for port in (settings.get("ports", {}) or {}).get("needs", []):
                 if not await node.forward(("R", int(port))):
                     reply.setdefault("notes", []).append(_("port %s: %s has its own; the job uses that",
                                                            port, node.name))
+            for port in msg.get("ports") or []:
+                # a port of this Mac the job talks to (judge): without it there, the job would talk to another
+                # 작업이 말을 거는 이 Mac 의 포트 (judge): 거기 없으면 다른 것에 말을 건다
+                if not await node.forward(("R", int(port))):
+                    raise RuntimeError(_("port %s of this Mac cannot reach %s (it has its own)", port, node.name))
             if msg["kind"] == "docker":
                 sock = await node.docker()
                 if not sock:
