@@ -126,6 +126,11 @@ check "a judged script under .hivemux/ runs on the worker with what it imports" 
 check "  ...and the file it wrote beside itself comes back" "[ \"\$(cat $J/out.txt 2>/dev/null)\" = 'made there' ]"
 out=$(cd "$J" && "$S" run --on pc2 -c 'python3 m.py' 2>&1); rc=$?
 check "  ...again, with the copy already there" "[ $rc = 0 ] && [ -f $T/pc2$(pwd -P)/.hivemux/work/j/m.py ]"
+printf 'import os\nfrom h2 import say\nopen("out2.txt", "w").write(say())\n' > "$J/plain.py"
+printf 'def say():\n    return "plain there"\n' > "$J/h2.py"
+out=$(cd "$J" && "$S" run --on pc2 -c 'python3 plain.py' 2>&1); rc=$?
+check "  ...a script with no mark (sent for Claude's timeout): run still sends what it imports, and its file comes back" \
+  "[ $rc = 0 ] && [ \"\$(cat $J/out2.txt 2>/dev/null)\" = 'plain there' ]"
 rm -rf "$P/.hivemux/work"
 mkdir -p "$T/home_1/.local/bin" && printf '#!/bin/sh\necho fake-uname\n' > "$T/home_1/.local/bin/uname" && chmod +x "$T/home_1/.local/bin/uname"
 out=$("$S" run --on pc2 -c 'uname' 2>&1); rm -f "$T/home_1/.local/bin/uname"
@@ -403,7 +408,17 @@ print(C.judge("APP=http://localhost:1 node shot.mjs", P + "/.hivemux/work/q", P,
 EOF
 check "judge: Chrome as a tool, the .hivemux/ scripts as files, a listening port of this Mac (not a closed one)" \
   "grep -qx \"\\['chrome'\\] \\['.hivemux/work/q/lib.mjs', '.hivemux/work/q/shot.mjs'\\] True\" $T/judge.out && grep -qx '\\[\\]' $T/judge.out"
-rm -rf "$P/tools" "$P/.hivemux/work"
+o1=$(hj "S=/private/tmp/x; ls \$S
+tmux new-window -d -n v \"cd \$S && npx vite --port 5362\"")
+o2=$(hj "npm test
+osascript -e 'beep'")
+check "hook leaves here a line that only sets a path of this Mac first, or works on this Mac's tmux or apps on a later line" \
+  "[ -z \"\$o1\$o2\" ]"
+mkdir -p "$P/sub"; echo '{"scripts":{"chk":"vite build","srv":"vite","ship":"vitest run && wrangler deploy","ok":"vitest run"}}' > "$P/sub/package.json"
+o1=$(hj 'npm run chk' "$P/sub"); o2=$(hj 'npm run srv' "$P/sub"); o3=$(hj 'npm run ship' "$P/sub"); o4=$(hj 'npm run ok' "$P/sub")
+check "hook sends a package.json script that only tests; not one that builds, serves or deploys" \
+  "echo \"\$o4\" | grep -q 'run -c' && [ -z \"\$o1\$o2\$o3\" ]"
+rm -rf "$P/tools" "$P/.hivemux/work" "$P/sub"
 o2=$(hj 'npm test | tee log' | hcmd); o3=$(hj 'npm test > /tmp/t.txt' | hcmd)
 check "hook sends out the test of a line with tee or a redirect into a file; tee and the file stay here" \
   "onlyheavy \"\$o2\" '' \"'npm test' | tee log\" && onlyheavy \"\$o3\" '' \"'npm test' > /tmp/t.txt\""

@@ -939,7 +939,7 @@ def cmd_run(argv):
     if root and kind == "short" and on != C.MASTER_NAME and not C.heavy(cmd, settings):
         # judged heavy (the hook sent it, or it was asked for): what a worker needs besides the copy
         # 판단으로 무겁다 (훅이 보냈거나 시켰다): 사본 말고 일꾼에 필요한 것
-        j = C.judge(cmd, cwd, root, settings)
+        j = C.judge(cmd, cwd, root, settings, env=os.environ, force=True)
         if j and j.get("stay") and not on:
             note(_("running here: %s", j["stay"]))
             req["on"] = on = C.MASTER_NAME

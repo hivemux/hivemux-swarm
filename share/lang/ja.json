@@ -195,6 +195,7 @@
  "it runs in the background": "バックグラウンドで動くため",
  "it signs for a device or makes an archive (keys and profiles are on this Mac)": "デバイス向けに署名するかアーカイブを作ります (鍵とプロファイルはこの Mac にあります)",
  "it starts %s, which swarm cannot install on a worker": "%s を起動するが、swarm はこれをワーカーにインストールできない",
+ "it works on this Mac's own sessions or processes (%s)": "この Mac 自身のセッションやプロセスを扱う (%s)",
  "it writes files that would stay on the worker": "ワーカーに残るファイルを書くため",
  "its copy on %s was removed": "%s のコピーは削除されました",
  "its host key is not the one on file: another machine at %s? (if it was reinstalled: hivemux swarm remove %s, then add it again)": "ホスト鍵が記録と違います。%s に別のマシンがありますか? (再インストールした場合: hivemux swarm remove %s のあと、もう一度追加してください)",

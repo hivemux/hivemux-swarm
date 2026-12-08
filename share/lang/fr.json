@@ -195,6 +195,7 @@
  "it runs in the background": "elle tourne en arrière-plan",
  "it signs for a device or makes an archive (keys and profiles are on this Mac)": "elle signe pour un appareil ou crée une archive (clés et profils sont sur ce Mac)",
  "it starts %s, which swarm cannot install on a worker": "il lance %s, que swarm ne peut pas installer sur un worker",
+ "it works on this Mac's own sessions or processes (%s)": "il agit sur les sessions ou processus de ce Mac (%s)",
  "it writes files that would stay on the worker": "elle écrit des fichiers qui resteraient sur le worker",
  "its copy on %s was removed": "sa copie sur %s a été supprimée",
  "its host key is not the one on file: another machine at %s? (if it was reinstalled: hivemux swarm remove %s, then add it again)": "sa clé d'hôte n'est pas celle enregistrée : une autre machine à %s ? (s'il a été réinstallé : hivemux swarm remove %s, puis ajoutez-le à nouveau)",

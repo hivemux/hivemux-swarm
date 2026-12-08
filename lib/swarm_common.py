@@ -418,13 +418,13 @@ def command_patterns(project_settings=None):
     return [p for p in pats if p not in remove], list(ps.get("remove", []))
 
 
-SHELL_SEP = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+SHELL_SEP = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 
 
 def _simple_parts(cmd):
-    """The commands of a line, split at && || ; | (rough: enough to spot a test or a build).
-    줄의 명령들을 && || ; | 에서 나눈다 (대충: 테스트나 빌드를 알아볼 만큼)."""
-    return [p for p in SHELL_SEP.split(cmd.strip()) if p]
+    """The commands of a line, split at && || ; | and line ends (rough: enough to spot a test or a build).
+    줄의 명령들을 && || ; | 와 줄 끝에서 나눈다 (대충: 테스트나 빌드를 알아볼 만큼)."""
+    return [p for p in SHELL_SEP.split(cmd.strip().replace("\\\n", " ")) if p.strip()]
 
 
 def _words(part):
@@ -1921,7 +1921,15 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
             raw = part.split()
         w = _words(part)
         if not w:
+            # only variables set (S=/private/tmp/x; ...): what they name is used by the rest of the line
+            # 변수만 정한다 (S=/private/tmp/x; ...): 그 값은 줄의 나머지가 쓴다
+            for x in raw:
+                c = x.partition("=")[2]
+                if c.startswith("~") or (c.startswith("/") and not c.startswith(SAME_PATHS)):
+                    return _("it names a path on this Mac")
             continue
+        if w[0] in THIS_MAC:
+            return _("it works on this Mac's own sessions or processes (%s)", w[0])
         if w[0] == "tee":
             return _("it writes files that would stay on the worker")
         if w[0] == "open":
@@ -1957,6 +1965,12 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
                     if full != root and not full.startswith(root.rstrip("/") + "/"):
                         return _("it names files outside the project")
     return None
+
+
+# commands about this Mac itself: its terminal sessions, windows, processes, clipboard and settings
+# 이 Mac 자신에 대한 명령: 터미널 세션, 창, 프로세스, 클립보드, 설정
+THIS_MAC = {"tmux", "screen", "osascript", "pbcopy", "pbpaste", "launchctl", "pkill", "kill", "killall", "lsof",
+            "say", "defaults", "caffeinate", "hivemux"}
 
 
 # a command's own redirects at its end: what stays on this Mac when only the command goes out (heavy_segment)
@@ -2408,7 +2422,11 @@ def without_heredocs(cmd):
     return "\n".join(out)
 
 
-def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0):
+ENV_NAMES = re.compile(r"""process\.env\.([A-Za-z_]\w*)|process\.env\[['"](\w+)['"]\]|"""
+                       r"""os\.environ(?:\.get\(|\[)\s*['"](\w+)['"]|os\.getenv\(\s*['"](\w+)['"]""")
+
+
+def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0, env=None, force=False):
     """For a line no pattern names: None (light, or nothing tells), {"stay": why} (heavy, but it cannot go yet), or
     {"why", "tools", "files", "ports"}: heavy, with what a worker needs: tools (chrome, ffmpeg), files swarm does not
     send by itself (scripts under .hivemux/ or git-ignored, relative to root) and ports of this Mac it talks to.
@@ -2429,13 +2447,23 @@ def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0):
             continue
         body = package_script(w, cwd, root) if depth < 2 else None
         if body:
-            if any(matches(p, x) for x in _simple_parts(body) for p in send):
+            # only a body of short tests and checks, or of scripts judged heavy: a build there would leave its
+            # outputs on a worker unknown as the build home, a dev server would get no ports, a deploy would go
+            # 짧은 테스트·검사나 무겁다고 판단한 스크립트로만 된 본문: 빌드는 빌드 집으로 알려지지 않은 채 산출물을
+            # 일꾼에 두고, 개발 서버는 포트를 받지 못하고, 배포가 나간다
+            pats = [x for x in _simple_parts(body) if (_words(x) or [""])[0] not in SKIP_WORDS]
+            named = [x for x in pats if any(matches(p, x) for p in send)]
+            if named and len(named) == len(pats) and all(
+                    kind_of(x, project_settings) == "short" and not is_build(x, project_settings)
+                    and not docker_line(x) for x in named):
                 why.append("`%s` runs `%s`" % (" ".join(w[:3]), body[:60]))
                 continue
+            if named:
+                return None
             sub = judge(body, cwd, root, project_settings, None, depth + 1)
             if sub and sub.get("stay"):
                 return sub
-            if sub:
+            if sub and all(script_of(_words(x), cwd, root) for x in pats):
                 why.append("`%s`: %s" % (" ".join(w[:3]), sub["why"]))
                 tools += sub["tools"]
                 files += sub["files"]
@@ -2472,15 +2500,21 @@ def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0):
         lw = learned(root, cmd)
         if lw == "heavy" and (texts or any(package_script(_words(p), cwd, root) for p in _simple_parts(cmd))):
             why.append("it was heavy the last times")
+    if not why and force and texts:
+        why.append("sent")   # run: what a line sent out needs / run: 내보낸 줄에 필요한 것
     if not why:
         return None
     if stay:
         return {"stay": stay}
-    if depth == 0 and learned(root, cmd) == "light":
+    if depth == 0 and not force and learned(root, cmd) == "light":
         return None
     # what a worker would not have / 일꾼에 없을 것
     ports = []
-    for src in [cmd] + list(texts.values()):
+    # and the variables the scripts read, set earlier on the line or in the shell (API=http://localhost:8982)
+    # 그리고 스크립트가 읽는 변수. 줄 앞이나 셸에서 정한 것 (API=http://localhost:8982)
+    names = {n for t in texts.values() for m in ENV_NAMES.finditer(t) for n in m.groups() if n}
+    vals = [str((env or {}).get(n) or "") for n in sorted(names)]
+    for src in [cmd] + list(texts.values()) + vals:
         for m in LOCAL_PORT.finditer(src):
             p = int(m.group(1))
             if p not in ports and 0 < p < 65536 and _listening(p):

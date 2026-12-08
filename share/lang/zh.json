@@ -195,6 +195,7 @@
  "it runs in the background": "它在后台运行",
  "it signs for a device or makes an archive (keys and profiles are on this Mac)": "它为设备签名或生成归档（密钥和描述文件在这台 Mac 上）",
  "it starts %s, which swarm cannot install on a worker": "它会启动 %s，而 swarm 无法在工作机上安装它",
+ "it works on this Mac's own sessions or processes (%s)": "它操作这台 Mac 自己的会话或进程 (%s)",
  "it writes files that would stay on the worker": "它写的文件会留在工作机上",
  "its copy on %s was removed": "%s 上的副本已被删除",
  "its host key is not the one on file: another machine at %s? (if it was reinstalled: hivemux swarm remove %s, then add it again)": "主机密钥与记录不符: %s 上是另一台机器? (如果重装过: 先 hivemux swarm remove %s，再重新添加)",
