@@ -50,7 +50,7 @@ echo "== setup ($T)"
 # beacon files under $T instead of ~/.config and no login item; its own beacon port
 # 알림 파일은 ~/.config 대신 $T 아래, 로그인 항목 없음, 알림 포트도 따로
 export HIVEMUX_SWARM_TEST_BEACON_DIR="$T/beacon"
-mkdir -p "$T/home/config" && printf '[master]\nbeacon_port = 47399\n' > "$T/home/config/config.toml"
+mkdir -p "$T/home/config" && printf '[master]\nbeacon_port = 47399\n\n[assign]\nauto = false\n' > "$T/home/config/config.toml"
 # an upload cut short earlier left half an agent on pc2 / 앞서 끊긴 전송이 pc2 에 에이전트 반쪽을 남겼다
 AR=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(C.agent_remote({}), len(C.agent_body()))' "$HERE/../lib")
 mkdir -p "$(dirname "$T/home_1/${AR% *}")" && head -c 1000 "$HERE/../agent/hivemux-swarm-agent" > "$T/home_1/${AR% *}"
@@ -538,6 +538,21 @@ python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); [v.update
 out=$("$S" run -c 'node src/home.js' 2>&1)
 check "run: the worker the folder is given to is not there: it runs here, saying so" \
   "echo \"\$out\" | grep -q \"home=$HOME\" && echo \"\$out\" | grep -q 'not connected'"
+# by itself: no assign command; the folder's first program line gives it a worker, in the background
+# 스스로: assign 명령 없이. 폴더의 첫 프로그램 줄이 뒤에서 일꾼을 맡긴다
+"$S" assign off >/dev/null; sed -i '' 's/^auto = false/auto = true/' "$T/home/config/config.toml"
+grep -q '^auto = true' "$T/home/config/config.toml" || echo "(auto not on: config is $(grep -c . $T/home/config/config.toml) lines)"
+o1=$(ah 'node src/home.js')
+chosen() { "$S" assign | awk -F'\t' -v d="$(pwd -P)" '$1 == d && $3 == "ready" && $4 != ""' | grep -q .; }
+for i in $(seq 1 120); do chosen && break; sleep 0.5; done
+o2=$(ah 'node src/home.js')
+check "by itself: the first program line runs as before and gives the folder a worker; the next goes there" \
+  "[ -z \"\$o1\" ] && chosen && echo \"\$o2\" | grep -q 'run -c'"
+python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); [v.update(node="gone") for v in d.values()]; json.dump(d, open(p, "w"))' "$T/home/data/assign.json"
+out=$("$S" run -c 'node src/home.js' 2>&1)
+check "  ...its worker gone, the line runs here and swarm will pick again" \
+  "echo \"\$out\" | grep -q \"home=$HOME\" && ! \"$S\" assign | grep -q \"$(pwd -P)\""
+sed -i '' 's/^auto = true/auto = false/' "$T/home/config/config.toml"
 "$S" assign here >/dev/null
 o1=$(ah 'npm test')
 check "assign here: nothing of the folder goes out, not even a test" "[ -z \"\$o1\" ]"

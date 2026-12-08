@@ -195,6 +195,8 @@ DEFAULTS = {
     "limits": {"min_disk_gb": 10, "sessions_per_conn": 8, "max_conns": 6, "start_conns": 2, "queue_wait_s": 10,
                "copy_keep_days": 14, "stale_s": 10, "answer_s": 1.0},
     "install": {"mode": "on-demand"},
+    # a project folder is given to a worker by itself at its first program line / 첫 프로그램 줄에 폴더를 스스로 맡긴다
+    "assign": {"auto": True, "retry_s": 120},
     "worker": [],
 }
 
@@ -261,7 +263,7 @@ def write_config(c):
     ensure_dirs()
     lines = ["# hivemux swarm settings. hivemux swarm add/remove edit the [[worker]] list.",
              "# hivemux swarm 설정. hivemux swarm add/remove 가 [[worker]] 목록을 고친다.", ""]
-    for sect in ("master", "limits", "install"):
+    for sect in ("master", "limits", "install", "assign"):
         lines.append("[%s]" % sect)
         for k, v in c.get(sect, {}).items():
             if DEFAULTS.get(sect, {}).get(k) != v:
@@ -2632,6 +2634,23 @@ def light_line(cmd):
     return True
 
 
+class lock_file:
+    """with lock_file(path): one process at a time / 한 번에 한 프로세스"""
+
+    def __init__(self, path):
+        self.path, self.f = path, None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f = open(self.path, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
 def assignments():
     a = read_json(ASSIGN, {})
     return a if isinstance(a, dict) else {}
@@ -2644,14 +2663,32 @@ def assigned(root):
     return a if isinstance(a, dict) and a.get("node") else None
 
 
-def set_assigned(root, node, ready=False):
-    a = assignments()
-    root = os.path.realpath(root)
-    if node:
-        a[root] = {"node": node, "ready": bool(ready), "t": time.time()}
-    else:
-        a.pop(root, None)
-    write_json(ASSIGN, a)
+def set_assigned(root, node, ready=False, auto=False):
+    with lock_file(ASSIGN + ".lock"):
+        a = assignments()
+        root = os.path.realpath(root)
+        if node:
+            a[root] = {"node": node, "ready": bool(ready), "t": time.time(), "auto": bool(auto)}
+        else:
+            a.pop(root, None)
+        write_json(ASSIGN, a)
+
+
+def want_auto(root):
+    """True when root has no worker yet and swarm should pick one by itself now (not tried in the last retry_s).
+    Marks the try. / root 에 아직 일꾼이 없고 지금 스스로 고를 때 True (retry_s 안에 해 보지 않았으면). 시도를 적는다."""
+    conf = load_config()
+    if not conf["assign"].get("auto") or not conf["worker"] or assigned(root):
+        return False
+    path = os.path.join(DATA, "assign-tried.json")
+    with lock_file(path + ".lock"):
+        tried = read_json(path, {}) or {}
+        root = os.path.realpath(root)
+        if time.time() - float(tried.get(root) or 0) < float(conf["assign"].get("retry_s") or 120):
+            return False
+        tried[root] = time.time()
+        write_json(path, tried)
+    return True
 
 
 def lead_cds(cmd, cwd):
