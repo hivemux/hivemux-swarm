@@ -21,7 +21,7 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
                                   the scheduler (started on demand; install = launchd at login)
 Off for one command: HIVEMUX_SWARM=0.
 """
-import contextlib, fcntl, filecmp, json, os, platform, plistlib, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import contextlib, errno, fcntl, filecmp, json, os, platform, plistlib, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
@@ -443,6 +443,63 @@ def parse_mark(text):
     return out
 
 
+def listen_here(port, sock):
+    """Listen on this Mac's localhost:port (127.0.0.1 and ::1) in this run, carrying each connection to sock, which
+    the scheduler's ssh forwards to the worker's server. The run holds the port: what stops it (lsof -ti :port | xargs
+    kill) stops the job. False when the port is taken.
+    이 run 에서 이 Mac 의 localhost:port (127.0.0.1 과 ::1) 를 듣고, 연결마다 sock 으로 나른다 (배정 담당의 ssh 가 일꾼
+    서버로 잇는다). run 이 포트를 쥐므로 그것을 멈추면 (lsof -ti :port | xargs kill) 작업이 멈춘다. 포트를 못 잡으면 False."""
+    servers = []
+    for fam, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        srv = socket.socket(fam, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind((host, port))
+            srv.listen(64)
+            servers.append(srv)
+        except OSError as e:
+            srv.close()
+            if fam == socket.AF_INET6 and e.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                continue   # no IPv6 here / 여기엔 IPv6 가 없다
+            for x in servers:
+                x.close()
+            return False
+
+    def pump(a, b):
+        try:
+            while True:
+                data = a.recv(65536)
+                if not data:
+                    break
+                b.sendall(data)
+            b.shutdown(socket.SHUT_WR)   # one side done: the other keeps answering / 한쪽 끝: 다른 쪽은 계속 답한다
+        except OSError:
+            for x in (a, b):
+                try:
+                    x.close()
+                except OSError:
+                    pass
+
+    def serve(srv):
+        while True:
+            try:
+                c, _a = srv.accept()
+            except OSError:
+                return
+            u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                u.connect(sock)
+            except OSError:
+                c.close()
+                u.close()
+                continue
+            threading.Thread(target=pump, args=(c, u), daemon=True).start()
+            threading.Thread(target=pump, args=(u, c), daemon=True).start()
+    for srv in servers:
+        threading.Thread(target=serve, args=(srv,), daemon=True).start()
+    return True
+
+
 def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
     """Run on a worker over the pooled connection; ('exit', code, stats) or ('lost', None, None). quiet_nodir: the
     worker's "no folder" line is not shown (the job runs here instead).
@@ -519,7 +576,7 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
         elif "ports" in m:
             ports = [int(x) for x in m["ports"].split(",") if x]
             if ports:
-                send_quiet(link, {"op": "ports", "listen": ports})
+                send_quiet(link, {"op": "ports", "listen": ports, "here": True})
 
     def replies():
         while True:
@@ -531,6 +588,9 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
                 return
             if r.get("op") == "ports":
                 for port, st in r.get("result", {}).items():
+                    sock = (r.get("socks") or {}).get(port)
+                    if st == "ok" and sock and not listen_here(int(port), sock):
+                        st = "in-use"
                     if st == "ok":
                         note(_("localhost:%s on this computer now reaches the dev server on %s", port, placed["node"]))
                     else:
@@ -733,6 +793,26 @@ def pull(src, rsh, rels, dest):
     return vanished + left, err[-200:]
 
 
+def unmade(placed, root, dirs):
+    """Before a job of a given folder: in the ignored folders it writes into, the copy drops what was deleted here
+    since. / 맡긴 폴더의 작업 전에: 쓰는 무시된 폴더에서, 그 뒤 여기서 지운 것을 사본도 지운다."""
+    keep = []
+    for d in dirs:
+        for dp, dn, fn in os.walk(os.path.join(root, d)):
+            keep += [os.path.relpath(os.path.join(dp, f), root) for f in fn]
+            if len(keep) > 20000:
+                return   # too many to tell: leave it / 너무 많다: 두기
+    if not dirs or not placed.get("remote_root"):
+        return
+    argv = placed["ssh"] + [C.agent_line(placed["agent"], ["unmade", "--root", placed["remote_root"]])]
+    try:
+        made = [d for d in dirs if os.path.isdir(os.path.join(root, d))]
+        subprocess.run(argv, input=json.dumps({"dirs": dirs, "keep": keep, "make": made}).encode(), capture_output=True,
+                       timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def bring_back(placed, root, ch):
     """Bring back what a job on a worker changed in the project: synced files it changed, renamed or deleted, and
     new files git does not ignore here (generated sources, snapshots); ignored build output stays there, and so do
@@ -887,14 +967,15 @@ def cmd_run(argv):
         return 2
     # a folder given to a worker: the line goes there unless it can only run here; no judging of weight
     # 일꾼에 맡긴 폴더: 여기서만 돌 수 있는 줄이 아니면 그리로 간다. 무게는 따지지 않는다
-    given = None
+    given, mirror = None, []
     a = C.assigned(root) if root and not on and kind != "docker" else None
     if a and a.get("ready") and a["node"] != C.MASTER_NAME:
         reason = C.here_only(cmd, cwd, root, settings)
         n = None
         # a scheduler just started is still connecting: a few seconds, not a run here
         # 막 뜬 배정 담당은 아직 연결 중: 여기서 돌리지 말고 몇 초 기다린다
-        for _i in range(0 if reason else 16):
+        known = a["node"] in [w.get("name") for w in C.load_config()["worker"]]
+        for _i in range(0 if reason or not known else 16):
             st = ask("status")
             n = next((x for x in (st or {}).get("nodes") or [] if x["name"] == a["node"]), None)
             if not st or (n and (n.get("connected") or n.get("problem") not in ("", None, "connecting"))):
@@ -972,6 +1053,7 @@ def cmd_run(argv):
         nd = C.assigned_needs(cmd, cwd, root, settings, env=os.environ)
         req["tools"] = list(dict.fromkeys(req["tools"] + nd["tools"]))
         req["extra"], req["ports"], req["back"] = nd["files"], nd["ports"], nd["back"]
+        mirror = nd["mirror"]
     elif root and kind == "short" and on != C.MASTER_NAME and not C.heavy(cmd, settings):
         # judged heavy (the hook sent it, or it was asked for): what a worker needs besides the copy
         # 판단으로 무겁다 (훅이 보냈거나 시켰다): 사본 말고 일꾼에 필요한 것
@@ -1041,6 +1123,7 @@ def cmd_run(argv):
             run_cmd, built["derived"] = C.xcode_derived(cmd, cwd, root)
         if given and not placed["master"]:
             placed["given"], placed["back"] = given, req.get("back") or []
+            unmade(placed, root, mirror)
             far = placed.get("remote_root")
             if far and far != root:
                 # this folder's paths written in the line are the copy's there / 줄에 적힌 이 폴더의 경로는 거기 사본의 것

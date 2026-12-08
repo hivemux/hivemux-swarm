@@ -1913,7 +1913,6 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
         return _("it names a path on this Mac")
     # in a git project the files a job changes come back (bring_back): fix and update flags may go out
     # git 프로젝트에서는 작업이 바꾼 파일이 돌아온다: 고치기·갱신 옵션도 나가도 된다
-    comes_back = None
     for part in _simple_parts(s):
         try:
             raw = shlex.split(part)
@@ -1934,28 +1933,9 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
             return _("it writes files that would stay on the worker")
         if w[0] == "open":
             return _("it opens a window on this Mac's screen")
-        if w[0] in ("xcodebuild", "swift", "xcrun") and signs(raw):
-            return _("it signs for a device or makes an archive (keys and profiles are on this Mac)")
-        if w[0] == "xcodebuild":
-            if xcode_local(w):
-                return _("it asks about or changes this Mac's Xcode")
-            if not xcode_unsigned(raw):
-                return _("Xcode may sign it with this Mac's keys (only simulator builds and CODE_SIGNING_ALLOWED=NO "
-                         "go out)")
-        if (w[:2] == ["cargo", "fix"] or (w[:2] == ["cargo", "clippy"] and "--fix" in w)) and \
-                "--allow-no-vcs" not in w:
-            return _("it needs the project's git history, which a copy does not have")
-        if any(x.startswith(("--onlyChanged", "--changedSince", "--lastCommit", "--changed")) for x in w[1:]) or \
-                ("-o" in w[1:] and w[0] in ("jest", "vitest") or w[:2] in (["npx", "jest"], ["npx", "vitest"])
-                 and "-o" in w):
-            return _("it needs the project's git history, which a copy does not have")
-        if any(WRITE_ENV.match(x) for x in raw[:len(raw) - len(w)]) or any(
-                (x.split("=")[0] in WRITE_FLAGS and not (x == "-u" and w[0].startswith("python"))) or
-                x.startswith(("--update", "--inline-snapshot=")) for x in w[1:]):
-            if comes_back is None:
-                comes_back = git_project(root)
-            if not comes_back:
-                return _("it writes files that would stay on the worker")
+        why = copy_cannot(raw, w, root)
+        if why:
+            return why
         for x in raw:
             for c in (x, x.partition("=")[2]):
                 if c.startswith("~") or (c.startswith("/") and not c.startswith(SAME_PATHS)):
@@ -1964,6 +1944,34 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
                     full = os.path.normpath(os.path.join(os.path.realpath(cwd), c))
                     if full != root and not full.startswith(root.rstrip("/") + "/"):
                         return _("it names files outside the project")
+    return None
+
+
+def copy_cannot(raw, w, root):
+    """Why one command cannot run in a copy on a worker, or None: it signs with this Mac's keys or changes its Xcode, it
+    needs the git history, or it updates files outside a git project (they would not come back).
+    명령 하나가 일꾼의 사본에서 돌 수 없는 이유, 아니면 None: 이 Mac 의 키로 서명하거나 Xcode 를 바꾸거나, git 기록이
+    필요하거나, git 프로젝트가 아닌데 파일을 고친다 (돌아오지 않는다)."""
+    if w[0] in ("xcodebuild", "swift", "xcrun") and signs(raw):
+        return _("it signs for a device or makes an archive (keys and profiles are on this Mac)")
+    if w[0] == "xcodebuild":
+        if xcode_local(w):
+            return _("it asks about or changes this Mac's Xcode")
+        if not xcode_unsigned(raw):
+            return _("Xcode may sign it with this Mac's keys (only simulator builds and CODE_SIGNING_ALLOWED=NO "
+                     "go out)")
+    if (w[:2] == ["cargo", "fix"] or (w[:2] == ["cargo", "clippy"] and "--fix" in w)) and \
+            "--allow-no-vcs" not in w:
+        return _("it needs the project's git history, which a copy does not have")
+    if any(x.startswith(("--onlyChanged", "--changedSince", "--lastCommit", "--changed")) for x in w[1:]) or \
+            ("-o" in w[1:] and w[0] in ("jest", "vitest") or w[:2] in (["npx", "jest"], ["npx", "vitest"])
+             and "-o" in w):
+        return _("it needs the project's git history, which a copy does not have")
+    if any(WRITE_ENV.match(x) for x in raw[:len(raw) - len(w)]) or any(
+            (x.split("=")[0] in WRITE_FLAGS and not (x == "-u" and w[0].startswith("python"))) or
+            x.startswith(("--update", "--inline-snapshot=")) for x in w[1:]):
+        if not git_project(root):
+            return _("it writes files that would stay on the worker")
     return None
 
 
@@ -2568,12 +2576,12 @@ _REDIR_TO = re.compile(r"(?:&>>?|\d*>>?)(?!&)\|?\s*([^\s;&|<>()]+)")
 LIGHT_TOOLS = {"cat", "grep", "egrep", "fgrep", "rg", "sed", "awk", "head", "tail", "ls", "wc", "echo", "printf",
                "cut", "sort", "uniq", "tr", "find", "fd", "date", "sleep", "test", "[", "[[", "true", "false", "mkdir",
                "cp", "mv", "rm", "rmdir", "ln", "touch", "diff", "cmp", "stat", "file", "du", "df", "which", "command",
-               "type", "jq", "yq", "tee", "basename", "dirname", "realpath", "readlink", "pwd", "env", "export", "set",
+               "type", "jq", "yq", "tee", "basename", "dirname", "realpath", "readlink", "pwd", "export", "set",
                "unset", "uptime", "pgrep", "ps", "column", "nl", "rev", "od", "xxd", "hexdump", "base64", "shasum",
                "md5", "sha256sum", "md5sum", "less", "more", "tree", "chmod", "paste", "join", "comm", "fold", "fmt",
                "expand", "seq", "yes", "read", "local", "return", "exit", "shift", "break", "continue", ":", "done", "fi",
                "esac", "}", "wait", "trap", "source", ".", "printenv", "hostname", "whoami", "id", "uname", "sw_vers", "sysctl", "vm_stat",
-               "top", "iostat", "nproc", "getconf", "tput", "clear", "history", "alias", "xargs", "split", "csplit",
+               "top", "iostat", "nproc", "getconf", "tput", "clear", "history", "alias", "split", "csplit",
                "iconv", "strings", "zip", "unzip", "tar", "gzip", "gunzip", "zcat", "bzip2", "xz", "sips", "mdls",
                "plutil", "xattr", "curl", "wget", "nc", "ping", "dig", "host", "nslookup"}
 # runners given code inline (-c, -e, -): small edits and looks, not work / 코드를 바로 받는 실행기: 작은 고치기
@@ -2600,17 +2608,25 @@ def light_line(cmd):
             continue   # its header: words, not a command / 머리: 낱말이지 명령이 아니다
         while w and w[0] in SHELL_LEAD:
             w = w[1:]
-        while w and (w[0] in WRAPPERS or w[0] == "timeout"):
-            w = w[2:] if w[0] == "timeout" and len(w) > 1 else w[1:]
-            while w and w[0].startswith("-"):
-                w = w[1:]
+        fed = False   # xargs adds words to what it runs / xargs 는 돌리는 것에 낱말을 더한다
+        while w and (w[0] in WRAPPERS or w[0] in ("timeout", "env", "xargs")):
+            fed = fed or w[0] == "xargs"
+            # what they run comes after their options (env's VAR=x, xargs' -n 1) / 옵션 뒤의 것을 돌린다
+            first, w = w[0], (w[2:] if w[0] == "timeout" and len(w) > 1 else w[1:])
+            while w and (w[0].startswith("-") or (first == "env" and "=" in w[0])):
+                w = w[2:] if first == "xargs" and w[0] in ("-n", "-I", "-P", "-L", "-s", "-E", "-J") else w[1:]
         if not w:
+            continue
+        if w[0] == "find" and any(x in ("-exec", "-execdir", "-ok") for x in w):
+            k = next(i for i, x in enumerate(w) if x in ("-exec", "-execdir", "-ok"))
+            if not light_line(" ".join(shlex.quote(x) for x in w[k + 1:] if x not in (";", "{}", "+", "\\;"))):
+                return False
             continue
         w0 = w[0].lstrip("({!").rstrip(")}")
         if not w0 or w0 in LIGHT_TOOLS or re.match(r"^[A-Za-z_]\w*=", w0) or w0.startswith(("$((", "((")):
             continue
         base = os.path.basename(w0)
-        if base in INLINE and (len(w) == 1 or w[1] in INLINE[base]):
+        if base in INLINE and ((len(w) == 1 and not fed) or (len(w) > 1 and w[1] in INLINE[base])):
             continue
         return False
     return True
@@ -2669,6 +2685,7 @@ def _named(cmd):
         except ValueError:
             raw = part.split()
         lead = True
+        makes = bool(raw) and raw[0] in ("mkdir", "rmdir", "rm", "touch")
         for x in raw:
             if lead and re.match(r"^[A-Za-z_]\w*=", x):
                 k, _e, v = x.partition("=")
@@ -2677,7 +2694,8 @@ def _named(cmd):
                 continue
             lead = False
             x = put(x)
-            out.append((x.partition("=")[2] if re.match(r"^-{1,2}[\w-]+=", x) else x, False))
+            if not makes:
+                out.append((x.partition("=")[2] if re.match(r"^-{1,2}[\w-]+=", x) else x, False))
         if raw and raw[0] in ("mkdir", "touch", "tee", "cp", "mv"):
             out += [(put(x), True) for x in raw[1:] if not x.startswith("-")]
     return out
@@ -2708,6 +2726,15 @@ def here_only(cmd, cwd, root, project_settings=None):
             return _("it uses this Mac's own logins, sessions or windows (%s)", "%s %s" % (w0, w[1]))
         if w0 in ("npx", "pnpm", "bunx") and len(w) > 2 and (w[1], w[2]) in HERE_SUBS:
             return _("it uses this Mac's own logins, sessions or windows (%s)", "%s %s" % (w[1], w[2]))
+    for part in _simple_parts(without_heredocs(s)):
+        try:
+            raw = shlex.split(part)
+        except ValueError:
+            raw = part.split()
+        w = _words(part)
+        why = copy_cannot(raw, w, root) if w else None
+        if why:
+            return why
     top = os.path.realpath(root)
     for word, _w in _named(s):
         if not word or "://" in word:
@@ -2727,7 +2754,7 @@ def here_only(cmd, cwd, root, project_settings=None):
     j = judge(s, cwd, root, project_settings, force=True)
     if j and j.get("stay"):
         return j["stay"]
-    files, _back, lost = taken_files(s, cwd, root)
+    files, _back, lost, _seen = taken_files(s, cwd, root)
     if len(files) > ASSIGN_FILES_MAX:
         return _("it uses more files git ignores than swarm takes along")
     if lost:
@@ -2752,13 +2779,20 @@ def _not_sent(root, rels):
 
 def taken_files(cmd, cwd, root):
     """What a line in a given folder takes along and brings back besides the copy: (ignored files it names, sent with
-    it; folders under which what it writes comes back even when ignored), relative to root.
+    it; folders under which what it writes comes back even when ignored; new files it writes where nothing comes back;
+    ignored folders it reads), relative to root.
     맡긴 폴더의 줄이 사본 말고 들고 가고 가져오는 것: (적은 무시된 파일: 함께 보낸다, 거기 쓴 것은 무시돼도 돌아오는
     폴더), root 기준."""
     import glob as _glob
     top = os.path.realpath(root)
-    files, back, lost = [], [], []
+    files, back, lost, seen = [], [], [], []
     for word, writes in _named(cmd):
+        if "$" in word and writes:
+            # out/w$i.log: what comes before the variable / 변수 앞까지
+            word = os.path.dirname(word[:word.index("$")])
+            if not word:
+                continue
+            word += "/"
         if not word or "://" in word or word.startswith(("-", "~")) or "$" in word:
             continue
         p = os.path.realpath(os.path.join(cwd, word))
@@ -2777,6 +2811,7 @@ def taken_files(cmd, cwd, root):
             if os.path.isfile(h) and not os.path.islink(h):
                 files.append(os.path.relpath(h, top))
             elif os.path.isdir(h) and not writes:
+                seen.append(os.path.relpath(h, top))
                 n = 0
                 for dp, dn, fn in os.walk(h):
                     dn[:] = [d for d in dn if d not in NEVER_SEND and d != ".git"]
@@ -2790,7 +2825,8 @@ def taken_files(cmd, cwd, root):
     loose = [f for f in loose if os.path.isfile(os.path.join(top, f)) and
              os.path.getsize(os.path.join(top, f)) <= ASSIGN_FILE_BYTES]
     back = sorted({b for b in back if b and _not_sent(root, [b + "/x"])})
-    return loose, back, lost
+    seen = sorted({d for d in seen if d and d != "." and _not_sent(root, [d + "/x"])})
+    return loose, back, lost, seen
 
 
 def assigned_needs(cmd, cwd, root, project_settings=None, env=None):
@@ -2798,13 +2834,16 @@ def assigned_needs(cmd, cwd, root, project_settings=None, env=None):
     맡긴 폴더의 줄이 일꾼에서 필요한 것."""
     j = judge(cmd, cwd, root, project_settings, env=env, force=True)
     j = j if j and not j.get("stay") else {"tools": [], "files": [], "ports": []}
-    files, back, _lost = taken_files(cmd, cwd, root)
+    files, back, _lost, seen = taken_files(cmd, cwd, root)
     ports = list(j["ports"])
     for m in LOCAL_PORT.finditer(cmd):
         p = int(m.group(1))
         if p not in ports and 0 < p < 65536 and _listening(p):
             ports.append(p)
-    return {"tools": j["tools"], "files": sorted(set(j["files"]) | set(files)), "back": back, "ports": ports}
+    # the ignored folders it uses: what was deleted here goes there too / 쓰는 무시된 폴더: 여기서 지운 것은 거기서도
+    mirror = sorted(set(back) | set(seen))
+    return {"tools": j["tools"], "files": sorted(set(j["files"]) | set(files)), "back": back, "ports": ports,
+            "mirror": mirror}
 
 
 # ------------------------------------------------------------------ install methods / 설치 방법

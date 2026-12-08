@@ -1818,13 +1818,43 @@ def own_hash():
         return hashlib.sha256(f.read()).hexdigest()[:16]
 
 
+def cmd_unmade(args):
+    """unmade --root R, stdin {"dirs": [...], "keep": [...]}: in those folders of the copy (ignored ones a job writes
+    into, whose files come back to the master), take away the files the master no longer has, so the next job does not
+    find what was deleted there. / 그 사본 폴더들 (작업이 쓰는 무시된 폴더. 파일이 마스터로 돌아간다) 에서 마스터에
+    더는 없는 파일을 지운다: 다음 작업이 거기서 지운 것을 보지 않게."""
+    o, _rest = parse_opts(args, {"root"})
+    root = os.path.realpath(os.path.expanduser(o.get("root") or ""))
+    req = json.loads(sys.stdin.read() or "{}")
+    keep = set(req.get("keep") or [])
+    gone = 0
+    for d in req.get("dirs") or []:
+        top = os.path.realpath(os.path.join(root, d))
+        if root and top.startswith(root + "/") and d in (req.get("make") or []):
+            os.makedirs(top, exist_ok=True)   # made on the master: the job may write into it / 마스터에 있다
+        if not root or not top.startswith(root + "/") or not os.path.isdir(top):
+            continue
+        for dp, dn, fn in os.walk(top):
+            dn[:] = [x for x in dn if not os.path.islink(os.path.join(dp, x))]
+            for f in fn:
+                full = os.path.join(dp, f)
+                if os.path.relpath(full, root) not in keep:
+                    try:
+                        os.unlink(full)
+                        gone += 1
+                    except OSError:
+                        pass
+    print(json.dumps({"gone": gone}))
+    return 0
+
+
 def main(argv):
     if not argv:
         print(__doc__)
         return 2
     cmds = {"watch": cmd_watch, "exec": cmd_exec, "tools": cmd_tools, "install": cmd_install, "deps": cmd_deps,
             "prune": cmd_prune, "reap": cmd_reap, "prep": cmd_prep, "ports": cmd_ports,
-            "docker-sock": cmd_docker_sock, "rmcopy": cmd_rmcopy,
+            "docker-sock": cmd_docker_sock, "rmcopy": cmd_rmcopy, "unmade": cmd_unmade,
             "addrs": cmd_addrs, "beacon-setup": cmd_beacon_setup, "beacon": cmd_beacon, "beacon-remove": cmd_beacon_remove,
             "top": cmd_top, "same": cmd_same, "version": lambda a: print(own_hash()) or 0}
     if argv[0] not in cmds:

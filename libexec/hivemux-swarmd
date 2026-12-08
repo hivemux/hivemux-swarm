@@ -100,6 +100,9 @@ def port_free(port):
         s = None
         try:
             s = socket.socket(fam, socket.SOCK_STREAM)
+            # as servers bind: a connection of a server just stopped (TIME_WAIT) does not make the port taken
+            # 서버들처럼 묶는다: 막 멈춘 서버의 연결 (TIME_WAIT) 이 포트를 쓰는 것으로 치지 않게
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind((host, port))
         except OSError as e:
             if fam == socket.AF_INET6 and e.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
@@ -1118,6 +1121,15 @@ class Worker(Node):
         log(self.name, "forward", spec, "failed:", err.decode(errors="replace").strip() or "no socket")
         return False
 
+    async def unforward(self, spec):
+        """Take back a forward made with forward() / forward() 로 만든 포워딩을 거둔다"""
+        if spec not in self.forwards or not self.conns or spec[0] != "R":
+            return
+        self.forwards.discard(spec)
+        ctl = C.ssh_base(self.w) + ["-S", self.conns[0].path]
+        await run(ctl + ["-O", "cancel", "-R", "localhost:%d:localhost:%d" % (spec[1], spec[1]), self.w["host"]],
+                  timeout=15)
+
     async def docker(self, start=True):
         """The worker's engine socket, forwarded to a socket on the master. start: start an engine that is installed
         but not running. / 일꾼 엔진 소켓을 마스터로. start: 설치됐지만 꺼진 엔진을 켠다."""
@@ -1165,8 +1177,8 @@ class Relay:
     듣든. Vite, Node 17+ 는 ::1) 로 이어 주는 유닉스 소켓으로 나른다. ssh 가 아니라 이 프로세스가 들으므로 hivemux 포트
     찾기가 개발 서버로 보고 노트북까지 잇는다."""
 
-    def __init__(self, worker, port, owner):
-        self.worker, self.port, self.owner = worker, port, owner
+    def __init__(self, worker, port, owner, here=False):
+        self.worker, self.port, self.owner, self.here = worker, port, owner, here
         self.server = None
         self.sock = os.path.join(C.DATA, "relay", "%s-%d.sock" % (worker.name, port))
 
@@ -1176,6 +1188,11 @@ class Relay:
         os.makedirs(os.path.dirname(self.sock), exist_ok=True)
         if not await self.worker.forward(("L", self.sock, "localhost:%d" % self.port)):
             return "failed"
+        if self.here:
+            # the job's own run listens (so stopping what holds the port stops the job), carrying to self.sock
+            # 작업의 run 이 듣는다 (포트를 쥔 것을 멈추면 작업이 멈춘다). self.sock 으로 나른다
+            log("relay", self.port, "->", self.worker.name, "for", self.owner, "(its run listens)")
+            return "ok"
         try:
             try:
                 self.server = await asyncio.start_server(self.handle, ["127.0.0.1", "::1"], self.port)
@@ -1697,8 +1714,9 @@ class Daemon:
                 elif op == "place":
                     job = await self.place(msg, w, r)
                 elif op == "ports" and job:
-                    res = await self.job_ports(job, msg.get("listen", []))
-                    await send(w, {"op": "ports", "result": res})
+                    socks = {}
+                    res = await self.job_ports(job, msg.get("listen", []), bool(msg.get("here")), socks)
+                    await send(w, {"op": "ports", "result": res, "socks": socks})
                 elif op == "lost" and job:
                     self.release(job)
                     n = self.workers.get(job["node"])
@@ -1860,6 +1878,7 @@ class Daemon:
             if root:
                 reply["track"] = bool(await node.sync(root, settings, msg.get("extra") or []))
                 reply["extra"] = msg.get("extra") or []
+            job["kept"] = [int(p) for p in (settings.get("ports", {}) or {}).get("needs", [])]
             for port in (settings.get("ports", {}) or {}).get("needs", []):
                 if not await node.forward(("R", int(port))):
                     reply.setdefault("notes", []).append(_("port %s: %s has its own; the job uses that",
@@ -1869,6 +1888,7 @@ class Daemon:
                 # 작업이 말을 거는 이 Mac 의 포트 (judge): 거기 없으면 다른 것에 말을 건다
                 if not await node.forward(("R", int(port))):
                     raise RuntimeError(_("port %s of this Mac cannot reach %s (it has its own)", port, node.name))
+                job.setdefault("needs", []).append(int(port))
             if msg["kind"] == "docker":
                 sock = await node.docker()
                 if not sock:
@@ -1933,6 +1953,14 @@ class Daemon:
             ent = self.ports.pop(port, None)
             if ent and ent[2]:
                 ent[2].close()
+        # this Mac's ports the job borrowed there: free on the worker again, unless another job there still uses one
+        # (a server of its own may want the number) / 작업이 빌린 이 Mac 의 포트: 거기서 다시 비운다. 다른 작업이 아직
+        # 쓰면 두기 (그 일꾼의 서버가 그 번호를 쓰고 싶을 수 있다)
+        n = self.workers.get(job.get("node"))
+        if n and job.get("needs"):
+            still = {p for j in self.jobs.values() if j.get("node") == n.name for p in j.get("needs") or []}
+            for port in set(job["needs"]) - still - set(job.get("kept") or ()):
+                asyncio.ensure_future(n.unforward(("R", port)))
         self.kick()
 
     def done(self, job, msg):
@@ -1958,7 +1986,7 @@ class Daemon:
                 asyncio.ensure_future(n.check_copy(job["root"]))
         self.release(job)
 
-    async def job_ports(self, job, listen):
+    async def job_ports(self, job, listen, here=False, socks=None):
         """A long-running job listens on ports: open them on the master's localhost. / 포트를 마스터에 연다"""
         out = {}
         n = self.workers.get(job["node"])
@@ -1976,9 +2004,11 @@ class Daemon:
             if port in self.ports:
                 out[str(port)] = "in-use"
                 continue
-            relay = Relay(n, port, job["id"])
+            relay = Relay(n, port, job["id"], here)
             st = await relay.open()
             out[str(port)] = st
+            if st == "ok" and here and socks is not None:
+                socks[str(port)] = relay.sock
             if st == "ok":
                 self.ports[port] = (n.name, job["id"], relay)
                 n.relays[port] = relay

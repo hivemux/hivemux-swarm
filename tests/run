@@ -519,6 +519,13 @@ mkdir -p .hivemux/work/a && echo given-in > .hivemux/work/a/in.txt
 out=$("$S" run -c 'cat .hivemux/work/a/in.txt; node src/home.js > .hivemux/work/a/log.txt 2>&1; echo made > .hivemux/work/a/new.txt' 2>&1)
 check "run: an ignored file the line names goes with it; what it writes in an ignored folder comes back" \
   "echo \"\$out\" | grep -q given-in && grep -q \"home=$T/home_1\" .hivemux/work/a/log.txt && [ \"\$(cat .hivemux/work/a/new.txt 2>/dev/null)\" = made ]"
+rm .hivemux/work/a/new.txt; mkdir -p .hivemux/work/b
+out=$("$S" run -c 'ls .hivemux/work/a; for i in 1 2; do node src/home.js $i > .hivemux/work/b/r$i.txt; done' 2>&1)
+check "run: a file deleted here is gone there too; a folder made here is there, and files named by a variable come back" \
+  "[ ! -e $T/pc2$(pwd -P)/.hivemux/work/a/new.txt ] && grep -q 'arg=2' .hivemux/work/b/r2.txt"
+o1=$(ah 'npx jest --onlyChanged'); o2=$(ah 'xcodebuild -scheme A archive'); o3=$(ah 'env CI=1 node src/home.js')
+check "hook: what needs git history or this Mac's keys stays; a program behind env goes" \
+  "[ -z \"\$o1\$o2\" ] && echo \"\$o3\" | grep -q 'run -c'"
 "$S" run -c 'node src/idle.js swarm-assign-idle' >/dev/null 2>&1 & ip=$!
 # the program there, not this line's own run (whose words hold the command too) / 거기 프로그램. 이 줄의 run 이 아니라
 idle() { ps -Ao pid=,command= | grep 'src/idle.js swarm-assign-idle' | grep -v -e hivemux-swarm -e grep; }
