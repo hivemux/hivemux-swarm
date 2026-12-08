@@ -971,7 +971,7 @@ def cmd_run(argv):
     given, mirror = None, []
     a = C.assigned(root) if root and not on and kind != "docker" else None
     if a and a.get("ready") and a["node"] != C.MASTER_NAME:
-        reason = C.here_only(cmd, cwd, root, settings)
+        reason = C.here_only(cmd, cwd, root, settings, node=a["node"])
         n = None
         # a scheduler just started is still connecting: a few seconds, not a run here
         # 막 뜬 배정 담당은 아직 연결 중: 여기서 돌리지 말고 몇 초 기다린다
@@ -1058,7 +1058,7 @@ def cmd_run(argv):
     if given:
         # what it needs there: tools, the ignored files it names, where what it writes comes back, this Mac's ports
         # 거기서 필요한 것: 도구, 적은 무시된 파일, 쓴 것이 돌아올 곳, 이 Mac 의 포트
-        nd = C.assigned_needs(cmd, cwd, root, settings, env=os.environ)
+        nd = C.assigned_needs(cmd, cwd, root, settings, env=os.environ, node=given)
         req["tools"] = list(dict.fromkeys(req["tools"] + nd["tools"]))
         req["extra"], req["ports"], req["back"] = nd["files"], nd["ports"], nd["back"]
         mirror = nd["mirror"]
@@ -1860,7 +1860,7 @@ def decide(data):
         if a and a.get("ready") and C.kind_of(rest, s2) != "docker" and not C.light_line(rest):
             # a line that runs a program; looks at and small edits of files stay here, where the files are
             # 프로그램을 돌리는 줄. 파일 보기와 작은 고치기는 파일이 있는 여기 남는다
-            reason = C.here_only(rest, at, r2, s2)
+            reason = C.here_only(rest, at, r2, s2, node=a["node"])
             if reason == _("it serves the files as they are edited here"):
                 # not sent out by the rules of folders not given either: it would serve old files
                 # 맡기지 않은 폴더의 규칙으로도 내보내지 않는다: 낡은 파일을 보여 줄 것이다

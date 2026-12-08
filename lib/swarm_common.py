@@ -2459,7 +2459,7 @@ ENV_NAMES = re.compile(r"""process\.env\.([A-Za-z_]\w*)|process\.env\[['"](\w+)[
                        r"""os\.environ(?:\.get\(|\[)\s*['"](\w+)['"]|os\.getenv\(\s*['"](\w+)['"]""")
 
 
-def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0, env=None, force=False):
+def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0, env=None, force=False, same=None):
     """For a line no pattern names: None (light, or nothing tells), {"stay": why} (heavy, but it cannot go yet), or
     {"why", "tools", "files", "ports"}: heavy, with what a worker needs: tools (chrome, ffmpeg), files swarm does not
     send by itself (scripts under .hivemux/ or git-ignored, relative to root) and ports of this Mac it talks to.
@@ -2493,7 +2493,7 @@ def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0, env=None, 
                 continue
             if named:
                 return None
-            sub = judge(body, cwd, root, project_settings, None, depth + 1)
+            sub = judge(body, cwd, root, project_settings, None, depth + 1, same=same)
             if sub and sub.get("stay"):
                 return sub
             if sub and all(script_of(_words(x), cwd, root) for x in pats):
@@ -2559,7 +2559,7 @@ def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0, env=None, 
                 return {"stay": _("it starts %s, which swarm cannot install on a worker", m.group(1))}
             if tool not in tools:
                 tools.append(tool)
-        m = SCRIPT_PATH.search(t)
+        m = next((x for x in SCRIPT_PATH.finditer(t) if _outside(x.group(1), same)), None)
         if m:
             return {"stay": _("its script names a path on this Mac (%s)", m.group(1)[:60])}
     out = {"why": "; ".join(dict.fromkeys(why)), "tools": list(dict.fromkeys(tools)),
@@ -2720,11 +2720,11 @@ def want_auto(root):
 
 
 def lead_cds(cmd, cwd):
-    """A line that starts with `cd DIR &&` (one or more): (the cds with their &&, the rest, the folder they lead to),
+    """A line that starts with `cd DIR &&` (or `;`, or a new line; one or more): (the cds, the rest, the folder they lead to),
     when the rest is plain to hand on; else ("", cmd, cwd). / `cd 폴더 &&` 로 시작하는 줄: (cd 들, 나머지, 그 폴더)."""
     s, pre, at = cmd.strip(), "", os.path.realpath(cwd)
     while True:
-        m = re.match(r"cd\s+('[^']*'|\"[^\"$`\\]*\"|[^\s;&|<>()$`'\"\\]+)\s*&&\s*", s)
+        m = re.match(r"cd\s+('[^']*'|\"[^\"$`\\]*\"|[^\s;&|<>()$`'\"\\]+)[ \t]*(?:&&|;|\n)\s*", s)
         if not m:
             break
         d = shlex.split(m.group(1))[0]
@@ -2815,7 +2815,24 @@ def _shell_body(path):
         return ""
 
 
-def here_only(cmd, cwd, root, project_settings=None, _depth=0):
+def same_path_on(node, root):
+    """True when node's copy of root has a link at root's own path: scripts that name it run there unchanged.
+    node 의 root 사본이 root 와 같은 경로에 링크를 가졌으면 True: 그 경로를 적은 스크립트가 거기서 그대로 돈다."""
+    st = read_json(os.path.join(WORKERS, "%s.json" % node), {}) if node else {}
+    return os.path.realpath(root) in ((st or {}).get("same_path") or [])
+
+
+def _outside(m_path, same):
+    """A path a script names that a worker lacks: any of this Mac's, except inside the folder when its copy is there
+    at the same path. / 일꾼에 없는, 스크립트가 적은 경로: 사본이 같은 경로에 있으면 폴더 안은 빼고."""
+    if not same:
+        return True
+    top = os.path.realpath(same)
+    p = os.path.normpath(m_path)
+    return not (p == top or p.startswith(top + "/") or p == same or p.startswith(same.rstrip("/") + "/"))
+
+
+def here_only(cmd, cwd, root, project_settings=None, _depth=0, node=None):
     """Why a line in a folder given to a worker has to run on this Mac, or None. Only what a worker cannot do the
     same: background jobs, git and logins, this Mac's own sessions and windows, paths outside the folder or with
     $HOME/$TMPDIR, scripts that name this Mac's paths, more ignored files than a line takes along.
@@ -2823,6 +2840,7 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0):
     git 과 로그인, 이 Mac 의 세션과 창, 폴더 밖이나 $HOME/$TMPDIR 경로, 이 Mac 경로를 적은 스크립트, 들고 갈 수 있는 것보다
     많은 무시된 파일."""
     s = cmd.strip()
+    same = root if node and same_path_on(node, root) else None
     if runs_in_background(s):
         return _("it runs in the background")
     if re.search(r"\$\{?(HOME|TMPDIR)\b", s):
@@ -2853,7 +2871,7 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0):
             return _("it serves the files as they are edited here")
         body = package_script(w, cwd, root)
         if body:
-            why = here_only(body, cwd, root, project_settings, _depth + 1) if _depth < 3 else \
+            why = here_only(body, cwd, root, project_settings, _depth + 1, node) if _depth < 3 else \
                 _("it runs a script that runs a script")
             if why:
                 return why
@@ -2871,16 +2889,16 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0):
         uw = unwrapped(w)
         if uw and "/" in uw[0] and uw[0].endswith(SCRIPT_EXT) and not shell_script_of(w, cwd, root):
             runner = "python3" if uw[0].endswith(".py") else "node"
-            j = judge("%s %s" % (runner, shlex.quote(uw[0])), cwd, root, project_settings, force=True)
+            j = judge("%s %s" % (runner, shlex.quote(uw[0])), cwd, root, project_settings, force=True, same=same)
             if j and j.get("stay"):
                 return j["stay"]
         sh = shell_script_of(w, cwd, root) if w else None
         if sh:
             body = _shell_body(sh)
-            m = SHELL_PATH.search(body)
+            m = next((x for x in SHELL_PATH.finditer(body) if _outside(x.group(1), same)), None)
             if m:
                 return _("its script names a path on this Mac (%s)", m.group(1)[:60])
-            why = here_only(body, cwd, root, project_settings, _depth + 1) if _depth < 2 else \
+            why = here_only(body, cwd, root, project_settings, _depth + 1, node) if _depth < 2 else \
                 _("it runs a script that runs a script")
             if why:
                 return why
@@ -2900,7 +2918,7 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0):
             p = os.path.realpath(os.path.join(cwd, word))
             if p != top and not p.startswith(top + "/"):
                 return _("it names a path outside this folder (%s)", word[:60])
-    j = judge(s, cwd, root, project_settings, force=True)
+    j = judge(s, cwd, root, project_settings, force=True, same=same)
     if j and j.get("stay"):
         return j["stay"]
     files, _back, lost, _seen = taken_files(s, cwd, root)
@@ -2978,10 +2996,11 @@ def taken_files(cmd, cwd, root):
     return loose, back, lost, seen
 
 
-def assigned_needs(cmd, cwd, root, project_settings=None, env=None, _depth=0):
+def assigned_needs(cmd, cwd, root, project_settings=None, env=None, _depth=0, node=None):
     """What a line in a given folder needs on its worker: {"tools", "files", "back", "ports"}.
     맡긴 폴더의 줄이 일꾼에서 필요한 것."""
-    j = judge(cmd, cwd, root, project_settings, env=env, force=True)
+    same = root if node and same_path_on(node, root) else None
+    j = judge(cmd, cwd, root, project_settings, env=env, force=True, same=same)
     j = j if j and not j.get("stay") else {"tools": [], "files": [], "ports": []}
     files, back, _lost, seen = taken_files(cmd, cwd, root)
     ports = list(j["ports"])
@@ -2990,7 +3009,7 @@ def assigned_needs(cmd, cwd, root, project_settings=None, env=None, _depth=0):
         w = _words(part)
         sh = shell_script_of(w, cwd, root) if w else None
         if sh and _depth < 2:
-            sub = assigned_needs(_shell_body(sh), cwd, root, project_settings, env, _depth + 1)
+            sub = assigned_needs(_shell_body(sh), cwd, root, project_settings, env, _depth + 1, node)
             j["tools"] = list(dict.fromkeys(list(j["tools"]) + sub["tools"]))
             files, seen = files + sub["files"], seen + sub["mirror"]
             back = sorted(set(back) | set(sub["back"]))
@@ -2999,6 +3018,12 @@ def assigned_needs(cmd, cwd, root, project_settings=None, env=None, _depth=0):
         p = int(m.group(1))
         if p not in ports and 0 < p < 65536 and _listening(p):
             ports.append(p)
+    # the folder of an ignored script it runs: what the script writes beside itself (by its full path too) comes back
+    # 돌리는 무시된 스크립트의 폴더: 스크립트가 제 곁에 쓰는 것 (전체 경로로도) 이 돌아온다
+    for f in j["files"]:
+        d = os.path.dirname(f)
+        if d and f.endswith(SCRIPT_EXT + (".sh",)) and (d + "/") not in NEVER_SEND_PATHS and d not in NEVER_SEND_PATHS:
+            back = sorted(set(back) | {d})
     # the ignored folders it uses: what was deleted here goes there too / 쓰는 무시된 폴더: 여기서 지운 것은 거기서도
     mirror = sorted(set(back) | set(seen))
     return {"tools": j["tools"], "files": sorted(set(j["files"]) | set(files)), "back": back, "ports": ports,

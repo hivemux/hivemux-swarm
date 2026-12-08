@@ -1104,9 +1104,53 @@ def cmd_docker_sock(args):
     return 4
 
 
+def _ours(link, d):
+    """True when link is the link swarm put at the master's path to the copy d. / link 가 swarm 이 둔 사본 d 의 링크"""
+    try:
+        return os.path.islink(link) and os.path.realpath(link) == os.path.realpath(d)
+    except OSError:
+        return False
+
+
+def cmd_samepath(args):
+    """--link PATH --dir DIR: at the master's own path PATH, a link to the copy DIR, so a script that names its
+    project's full path finds it here too. Only inside this account's home and only where nothing is: the worker's
+    own files are never touched. The copy itself stays where Spotlight skips it.
+    마스터의 경로 PATH 에 사본 DIR 로 가는 링크: 프로젝트의 전체 경로를 적은 스크립트도 여기서 찾는다. 이 계정의
+    홈 안에서만, 아무것도 없는 곳에만: 일꾼 자신의 파일은 건드리지 않는다. 사본 자체는 Spotlight 가 건너뛰는 곳에."""
+    o, _x = parse_opts(args, {"link", "dir"})
+    link, d = os.path.expanduser(o["link"]).rstrip("/"), os.path.expanduser(o["dir"])
+    home = os.path.realpath(os.path.expanduser("~"))
+    if _ours(link, d) and os.path.exists(os.path.join(d, COPY_MARK)):
+        print(json.dumps({"samepath": "ok"}))
+        return 0
+    if not os.path.exists(os.path.join(d, COPY_MARK)) or os.path.realpath(d) == os.path.realpath(link):
+        print(json.dumps({"samepath": "no"}))   # no copy, or the copy is at that path itself / 사본이 없거나 바로 그 경로
+        return 0
+    up = os.path.dirname(link)
+    while up and not os.path.lexists(up):
+        up = os.path.dirname(up)
+    if not (os.path.realpath(up) + "/").startswith(home + "/") or os.path.lexists(link):
+        print(json.dumps({"samepath": "taken" if os.path.lexists(link) else "outside"}))
+        return 0
+    try:
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(d, link)
+    except OSError as e:
+        print(json.dumps({"samepath": "failed", "why": str(e)}))
+        return 0
+    print(json.dumps({"samepath": "ok"}))
+    return 0
+
+
 def cmd_rmcopy(args):
-    o, _x = parse_opts(args, {"dir"})
+    o, _x = parse_opts(args, {"dir", "link"})
     d = os.path.expanduser(o["dir"])
+    if o.get("link") and _ours(os.path.expanduser(o["link"]).rstrip("/"), d):
+        try:
+            os.unlink(os.path.expanduser(o["link"]).rstrip("/"))   # only the link swarm put there / swarm 이 둔 링크만
+        except OSError:
+            pass
     if not os.path.exists(os.path.join(d, COPY_MARK)):
         print(json.dumps({"rmcopy": "not-a-copy"}))
         return 3
@@ -1853,7 +1897,7 @@ def main(argv):
         print(__doc__)
         return 2
     cmds = {"watch": cmd_watch, "exec": cmd_exec, "tools": cmd_tools, "install": cmd_install, "deps": cmd_deps,
-            "prune": cmd_prune, "reap": cmd_reap, "prep": cmd_prep, "ports": cmd_ports,
+            "prune": cmd_prune, "reap": cmd_reap, "prep": cmd_prep, "samepath": cmd_samepath, "ports": cmd_ports,
             "docker-sock": cmd_docker_sock, "rmcopy": cmd_rmcopy, "unmade": cmd_unmade,
             "addrs": cmd_addrs, "beacon-setup": cmd_beacon_setup, "beacon": cmd_beacon, "beacon-remove": cmd_beacon_remove,
             "top": cmd_top, "same": cmd_same, "version": lambda a: print(own_hash()) or 0}

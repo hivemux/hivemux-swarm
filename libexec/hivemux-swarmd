@@ -277,6 +277,10 @@ class Worker(Node):
         # ~/hivemux-swarm.noindex instead (when root is set) / 일꾼의 같은 경로에 일꾼 자신의 파일이 있는 프로젝트:
         # 사본은 ~/hivemux-swarm.noindex 아래로 (root 를 정했을 때)
         self.moved = st.get("moved", {})
+        self.linked = set()   # copies whose link was seen to while the scheduler runs / 이번에 링크를 살핀 사본
+        # copies with a link at the master's path: scripts naming the project's full path run there
+        # 마스터 경로에 링크가 있는 사본: 프로젝트 전체 경로를 적은 스크립트가 거기서 돈다
+        self.same = set(st.get("same_path") or [])
         self.layout = st.get("layout", 1)   # 2: copies under .noindex / 2: 사본은 .noindex 아래
         self.limit = st.get("sessions_per_conn")
         self.token = st.get("token") or secrets.token_urlsafe(16)  # the worker's beacon proves itself with it
@@ -295,7 +299,7 @@ class Worker(Node):
                                        "deps": self.deps, "home": self.home, "sessions_per_conn": self.limit,
                                        "token": self.token, "addrs": self.addrs,
                                        "docker_owned": sorted(self.docker_owned),
-                                       "compose_projects": self.compose_projects})
+                                       "compose_projects": self.compose_projects, "same_path": sorted(self.same)})
 
     # ---------------------------------------------------------- connections / 연결
     def ctl(self, n):
@@ -990,6 +994,7 @@ class Worker(Node):
                 raise RuntimeError(err.strip()[-300:] or _("prep failed"))
             await self.sync(root, settings)
             await self.install_deps(root)
+            await self.same_path(root)
             self.ready[root] = "ready"
             log(self.name, "ready for", root)
         except Exception as e:
@@ -997,6 +1002,25 @@ class Worker(Node):
             log(self.name, "prepare", root, "failed:", e)
         self.ready_t[root] = time.time()
         self.d.kick()
+
+    async def same_path(self, root):
+        """A link at the master's own path to the copy, where that path is free in the worker's home: scripts that
+        name their project's full path run there unchanged. Once per copy while the scheduler runs.
+        마스터와 같은 경로에 사본으로 가는 링크 (일꾼 홈 안에서 그 경로가 비었을 때): 프로젝트의 전체 경로를 적은
+        스크립트가 거기서도 그대로 돈다. 배정 담당이 도는 동안 사본마다 한 번."""
+        if root in self.linked:
+            return
+        self.linked.add(root)
+        try:
+            _rc, data, _e = await self.agent("samepath", "--link", root, "--dir", self.rpath(root), timeout=30)
+            ok = (data or {}).get("samepath") == "ok"
+            if ok != (root in self.same):
+                (self.same.add if ok else self.same.discard)(root)
+                self.save()
+            if (data or {}).get("samepath") not in ("ok", "no"):
+                log(self.name, "no link at", root, (data or {}).get("samepath"), (data or {}).get("why") or "")
+        except Exception as e:
+            log(self.name, "samepath", root, "failed:", e)
 
     def copy_failed(self, root, e):
         self.ready[root], self.ready_said[root] = failed(e)
@@ -1878,6 +1902,7 @@ class Daemon:
             if root:
                 reply["track"] = bool(await node.sync(root, settings, msg.get("extra") or []))
                 reply["extra"] = msg.get("extra") or []
+                await node.same_path(root)   # a copy made before links were / 링크 전에 만든 사본
             job["kept"] = [int(p) for p in (settings.get("ports", {}) or {}).get("needs", [])]
             for port in (settings.get("ports", {}) or {}).get("needs", []):
                 if not await node.forward(("R", int(port))):
@@ -2109,11 +2134,13 @@ class Daemon:
         n = await self.connected(name)
         if not n:
             return {"op": "rmcopy", "ok": False, "why": _("not connected")}
-        rc, data, err = await n.agent("rmcopy", "--dir", n.rpath(root), timeout=300)
+        rc, data, err = await n.agent("rmcopy", "--dir", n.rpath(root), "--link", root, timeout=300)
         C.mark_builds_gone(n.name, root)
         n.used_roots.pop(root, None)
         n.worktrees.discard(root)
         n.moved.pop(root, None)
+        n.same.discard(root)
+        n.linked.discard(root)
         n.ready.pop(root, None)
         n.deps.pop(root, None)
         n.deps_bad.pop(root, None)

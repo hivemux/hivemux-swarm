@@ -578,6 +578,29 @@ o1=$(ah 'npm test'); o2=$(ah 'node src/home.js')
 check "assign off: as before (a test goes, a plain script stays)" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
 rm -rf .hivemux/work src/home.js src/idle.js src/pin.js src/run.sh src/pin.sh; git add -A >/dev/null 2>&1
 
+echo "== a copy at the master's own path"
+# the copy stays under the folder Spotlight skips; a link at the master's path finds it, where that path is free
+# 사본은 Spotlight 가 건너뛰는 폴더에. 마스터 경로가 비어 있으면 거기 링크가 사본을 가리킨다
+SH="$T/sp"; mkdir -p "$SH/h/c/p" "$SH/h/own" && touch "$SH/h/c/p/.hivemux-swarm-copy"; AG="$HERE/../agent/hivemux-swarm-agent"
+sp() { HOME="$SH/h" python3 "$AG" "$@" | python3 -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1]))' "$1"; }
+a1=$(sp samepath --link "$SH/h/w/proj" --dir "$SH/h/c/p"); a2=$(sp samepath --link "$SH/h/w/proj" --dir "$SH/h/c/p")
+a3=$(sp samepath --link "$SH/h/own" --dir "$SH/h/c/p"); a4=$(sp samepath --link "$SH/out/proj" --dir "$SH/h/c/p")
+check "the link is made where the path is free in the worker's home, and kept; never over the worker's own, never outside its home" \
+  "[ \"\$a1 \$a2 \$a3 \$a4\" = 'ok ok taken outside' ] && [ \"\$(readlink $SH/h/w/proj)\" = $SH/h/c/p ] && [ -d $SH/h/own ] && [ ! -e $SH/out ]"
+a1=$(sp rmcopy --dir "$SH/h/c/p" --link "$SH/h/w/proj")
+check "  ...and goes with the copy" "[ \"\$a1\" = ok ] && [ ! -L $SH/h/w/proj ] && [ ! -e $SH/h/c/p ]"
+cd "$P"; mkdir -p .hivemux/work/m && printf "import { writeFileSync } from 'node:fs';\nwriteFileSync('%s/.hivemux/work/m/out.txt', 'made');\n" "$(pwd -P)" > .hivemux/work/m/t.mjs
+o1=$(PYTHONPATH=$HERE/../lib python3 -c '
+import sys, swarm_common as C
+r = sys.argv[1]; st = C.project_of(r)[1]
+C.same_path_on = lambda node, root: node == "linked"
+line = "node .hivemux/work/m/t.mjs"
+n = C.assigned_needs(line, r, r, st, node="linked")
+print(bool(C.here_only(line, r, r, st, node="pc2")), C.here_only(line, r, r, st, node="linked"), ".hivemux/work/m" in n["back"])' "$(pwd -P)")
+check "a script naming its folder's full path stays, unless the worker has the copy at that path; what it writes beside itself comes back" \
+  "[ \"\$o1\" = 'True None True' ]"
+rm -rf .hivemux/work/m
+
 echo "== a team's worktrees: a copy of their own"
 # a project turned on (listed, so the worktrees have no .hivemux-swarm.toml of their own), a team's worktree in
 # .hivemux/worktrees and another at the top / 켠 프로젝트 (등록: 워크트리에는 자기 .hivemux-swarm.toml 이 없다),
