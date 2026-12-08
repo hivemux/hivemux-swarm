@@ -518,7 +518,8 @@ def changes(root, before, t0, track):
         # nor in another copy inside (a worktree's): what is new there is that project's
         # 안에 든 다른 사본 (워크트리의 것) 도 아니다: 거기 새것은 그 프로젝트의 것
         dirnames[:] = sorted((d for d in dirnames if not held(rel + d) and not walled(rel + d + "/") and
-                              (rel + d in dirs or (d not in skip and d != ".git")) and
+                              (rel + d in dirs or (d not in skip and d != ".git") or
+                               (rel + d + "/").startswith(extra) or any(e.startswith(rel + d + "/") for e in extra)) and
                               not os.path.isfile(os.path.join(dirpath, d, COPY_MARK))),
                              key=lambda d: rel + d not in dirs)
         for fn in filenames:

@@ -175,6 +175,7 @@ CPU, 메모리, 명령), 진행 중인 설치, 사본과 마지막으로 맞춘 
 | `hivemux swarm add HOST [--name N] [--root DIR] [--docker auto\|orbstack\|docker]` | ssh로 Mac을 점검(로그인, Python, 잠자기, 디스크, 도구, 세션 한도)하고 더함 |
 | `hivemux swarm remove NAME` | 일꾼과 그 안의 사본을 정리 |
 | `hivemux swarm on [DIR]` / `off [DIR]` | 훅이 그 프로젝트의 명령을 내보내게 하거나 멈춤 |
+| `hivemux swarm assign [DIR] NAME\|here\|off` | 그 프로젝트 폴더를 일꾼 하나에 맡김: 프로그램을 돌리는 줄(시험, 빌드, 스크립트, 서버, 반복문)은 무거운지 따지지 않고 모두 그리로 가고, 파일 보기·작은 고치기·git·로그인이 필요한 일은 여기서 돎. 줄이 쓴 파일은 무시 목록에 있어도 돌아옴. `here`는 이 Mac 에 고정, 인자 없이는 목록 |
 | `hivemux swarm run -c 'CMD'` | 명령 하나를 여유 있는 곳에서 실행(`--on NAME`으로 컴퓨터 지정) |
 | `hivemux swarm status` | 컴퓨터마다 CPU, 메모리, 디스크, 작업, 줄, 사본, 설치, 포트를 실시간 화면으로 (`--once`는 한 번만, `--json`은 스크립트용) |
 | `hivemux swarm doctor` | 연결, 도구, 사본, 훅, 배정 담당 점검 |

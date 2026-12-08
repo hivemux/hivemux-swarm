@@ -490,6 +490,55 @@ out=$(printf "%s" "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm tes
   env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" PATH=/usr/bin:/bin "$S" hook)
 check "hook: the command comes back word for word without hivemux installed" "echo \"\$out\" | grep -q 'hivemux swarm status'"
 
+echo "== a folder given to a worker"
+# every line that runs a program goes to the worker; looks at files stay here; what a line writes comes back
+# 프로그램을 돌리는 줄은 모두 일꾼으로, 파일 보기는 여기, 줄이 쓴 것은 돌아온다
+cd "$P"
+printf 'console.log("home=" + process.env.HOME + " arg=" + (process.argv[2] || ""));\n' > src/home.js
+printf 'setTimeout(() => {}, 60000);\n' > src/idle.js
+git add -A >/dev/null 2>&1
+out=$("$S" assign pc2 2>&1); rc=$?
+check "assign: makes the copy, then the folder is given" \
+  "[ $rc = 0 ] && \"$S\" assign | grep -q \"$(pwd -P).*pc2.*ready\""
+ah() { python3 -c 'import json, sys; print(json.dumps({"tool_name": "Bash", "tool_input": {"command": sys.argv[1]}, "cwd": sys.argv[2], "permission_mode": "default"}))' "$1" "${2:-$P}" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" "$S" hook | hcmd; }
+o1=$(ah 'node src/home.js'); o2=$(ah 'grep -n x src/home.js | head -3; ls'); o3=$(ah 'git status')
+o4=$(ah 'cd src && node home.js 2>&1 | tail -1'); o5=$(ah 'python3 - <<EOF
+print(1)
+EOF'); o6=$(ah 'node src/home.js > ~/x.txt')
+check "hook: a program goes to the worker (no guessing its weight); looks, git, inline code, a path outside stay" \
+  "echo \"\$o1\" | grep -q \"run -c 'node src/home.js'\" && [ -z \"\$o2\$o3\$o5\$o6\" ]"
+check "hook: a leading cd stays here, the rest goes" "onlyheavy \"\$o4\" 'cd src && ' \"'node home.js 2>&1 | tail -1'\""
+o1=$(ah 'for s in a b; do node src/home.js $s > /dev/null; done'); o2=$(ah 'for i in $(seq 1 3); do [ -e f ] && break; sleep 1; done; tail -1 f')
+check "hook: a loop that runs a program goes whole; one that waits for a file stays" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
+out=$("$S" run -c 'node src/home.js' 2>&1)
+check "run: a line of the given folder runs on its worker" "echo \"\$out\" | grep -q \"home=$T/home_1\""
+out=$("$S" run -c "node $(pwd -P)/src/home.js $(pwd -P)/src" 2>&1)
+check "run: this folder's paths in the line are the copy's there, and shown as this Mac's" \
+  "echo \"\$out\" | grep -q \"home=$T/home_1 arg=$(pwd -P)/src\""
+mkdir -p .hivemux/work/a && echo given-in > .hivemux/work/a/in.txt
+out=$("$S" run -c 'cat .hivemux/work/a/in.txt; node src/home.js > .hivemux/work/a/log.txt 2>&1; echo made > .hivemux/work/a/new.txt' 2>&1)
+check "run: an ignored file the line names goes with it; what it writes in an ignored folder comes back" \
+  "echo \"\$out\" | grep -q given-in && grep -q \"home=$T/home_1\" .hivemux/work/a/log.txt && [ \"\$(cat .hivemux/work/a/new.txt 2>/dev/null)\" = made ]"
+"$S" run -c 'node src/idle.js swarm-assign-idle' >/dev/null 2>&1 & ip=$!
+# the program there, not this line's own run (whose words hold the command too) / 거기 프로그램. 이 줄의 run 이 아니라
+idle() { ps -Ao pid=,command= | grep 'src/idle.js swarm-assign-idle' | grep -v -e hivemux-swarm -e grep; }
+for i in $(seq 1 60); do idle >/dev/null && break; sleep 0.25; done
+was=$(idle | head -1)
+kill -TERM $ip 2>/dev/null; upto 20 $ip
+for i in $(seq 1 40); do idle >/dev/null || break; sleep 0.25; done
+check "run: ending the line here ends its program on the worker" "[ -n \"\$was\" ] && ! idle >/dev/null"
+python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); [v.update(node="gone") for v in d.values()]; json.dump(d, open(p, "w"))' "$T/home/data/assign.json"
+out=$("$S" run -c 'node src/home.js' 2>&1)
+check "run: the worker the folder is given to is not there: it runs here, saying so" \
+  "echo \"\$out\" | grep -q \"home=$HOME\" && echo \"\$out\" | grep -q 'not connected'"
+"$S" assign here >/dev/null
+o1=$(ah 'npm test')
+check "assign here: nothing of the folder goes out, not even a test" "[ -z \"\$o1\" ]"
+"$S" assign off >/dev/null
+o1=$(ah 'npm test'); o2=$(ah 'node src/home.js')
+check "assign off: as before (a test goes, a plain script stays)" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
+rm -rf .hivemux/work src/home.js src/idle.js; git add -A >/dev/null 2>&1
+
 echo "== a team's worktrees: a copy of their own"
 # a project turned on (listed, so the worktrees have no .hivemux-swarm.toml of their own), a team's worktree in
 # .hivemux/worktrees and another at the top / 켠 프로젝트 (등록: 워크트리에는 자기 .hivemux-swarm.toml 이 없다),

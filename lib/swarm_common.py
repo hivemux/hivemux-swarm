@@ -2536,6 +2536,277 @@ def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0, env=None, 
     return out
 
 
+# ------------------------------------------------------------------ folders given to a worker / 일꾼에 맡긴 폴더
+# `hivemux swarm assign` gives a project folder to one worker: every line run there goes to it, unless it can only
+# run on this Mac (git, logins, this Mac's own sessions, paths outside the folder). Nothing is guessed about weight:
+# the copy matches before each run and what a line writes comes back, so where it runs does not change what it does.
+# `hivemux swarm assign` 은 프로젝트 폴더를 일꾼 하나에 맡긴다: 거기서 도는 줄은 모두 그리로 간다. 이 Mac 에서만 돌 수
+# 있는 줄 (git, 로그인, 이 Mac 의 세션, 폴더 밖 경로) 만 남는다. 무게는 짐작하지 않는다: 실행마다 사본을 맞추고 줄이
+# 쓴 것은 돌아오므로, 어디서 돌든 하는 일은 같다.
+ASSIGN = os.path.join(DATA, "assign.json")
+# commands that use this Mac's logins, keys or tools / 이 Mac 의 로그인, 열쇠, 도구를 쓰는 명령
+HERE_TOOLS = {"git", "gh", "glab", "ssh", "scp", "sftp", "rsync", "sudo", "brew", "claude", "vercel", "netlify",
+              "firebase", "fly", "flyctl", "heroku", "aws", "gcloud", "gsutil", "az", "eas", "fastlane", "terraform",
+              "pulumi", "kubectl", "helm", "op", "security", "mise", "asdf", "nvm", "code", "cursor", "zed", "subl"}
+# subcommands that log in or publish / 로그인하거나 내보내는 하위 명령
+HERE_SUBS = {("npm", "publish"), ("npm", "login"), ("npm", "adduser"), ("npm", "whoami"), ("npm", "token"),
+             ("npm", "deprecate"), ("npm", "owner"), ("npm", "dist-tag"), ("pnpm", "publish"), ("pnpm", "login"),
+             ("yarn", "publish"), ("yarn", "npm"), ("bun", "publish"), ("cargo", "publish"), ("cargo", "login"),
+             ("gem", "push"), ("twine", "upload"), ("poetry", "publish"), ("uv", "publish"),
+             ("wrangler", "deploy"), ("wrangler", "publish"), ("wrangler", "login"), ("wrangler", "logout"),
+             ("wrangler", "whoami"), ("wrangler", "secret"), ("wrangler", "versions"), ("wrangler", "deployments"),
+             ("wrangler", "rollback"), ("wrangler", "tail"), ("wrangler", "pages")}
+ASSIGN_FILES_MAX = 48             # ignored files a line may take along / 줄이 들고 갈 수 있는 무시된 파일 수
+ASSIGN_FILE_BYTES = 4 << 20
+_VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+_REDIR_TO = re.compile(r"(?:&>>?|\d*>>?)(?!&)\|?\s*([^\s;&|<>()]+)")
+
+
+# shell tools that look at or move files: a line of only these runs here, where the files are, at once; any other
+# program goes to the folder's worker / 파일을 보거나 옮기는 셸 도구: 이것만으로 된 줄은 파일이 있는 여기서 바로 돈다.
+# 그 밖의 프로그램은 폴더의 일꾼으로
+LIGHT_TOOLS = {"cat", "grep", "egrep", "fgrep", "rg", "sed", "awk", "head", "tail", "ls", "wc", "echo", "printf",
+               "cut", "sort", "uniq", "tr", "find", "fd", "date", "sleep", "test", "[", "[[", "true", "false", "mkdir",
+               "cp", "mv", "rm", "rmdir", "ln", "touch", "diff", "cmp", "stat", "file", "du", "df", "which", "command",
+               "type", "jq", "yq", "tee", "basename", "dirname", "realpath", "readlink", "pwd", "env", "export", "set",
+               "unset", "uptime", "pgrep", "ps", "column", "nl", "rev", "od", "xxd", "hexdump", "base64", "shasum",
+               "md5", "sha256sum", "md5sum", "less", "more", "tree", "chmod", "paste", "join", "comm", "fold", "fmt",
+               "expand", "seq", "yes", "read", "local", "return", "exit", "shift", "break", "continue", ":", "done", "fi",
+               "esac", "}", "wait", "trap", "source", ".", "printenv", "hostname", "whoami", "id", "uname", "sw_vers", "sysctl", "vm_stat",
+               "top", "iostat", "nproc", "getconf", "tput", "clear", "history", "alias", "xargs", "split", "csplit",
+               "iconv", "strings", "zip", "unzip", "tar", "gzip", "gunzip", "zcat", "bzip2", "xz", "sips", "mdls",
+               "plutil", "xattr", "curl", "wget", "nc", "ping", "dig", "host", "nslookup"}
+# runners given code inline (-c, -e, -): small edits and looks, not work / 코드를 바로 받는 실행기: 작은 고치기
+INLINE = {"python": ("-c", "-"), "python3": ("-c", "-"), "node": ("-e", "-p", "--eval", "--print"),
+          "perl": ("-e", "-pe", "-pi", "-ne", "-i"), "ruby": ("-e",), "osascript": ("-e",)}
+WRAPPERS = {"time", "nice", "nohup", "command", "exec", "builtin"}
+# words that open a part of a compound command; the command follows them / 복합 명령의 앞말. 명령은 그 뒤에
+SHELL_LEAD = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "time"}
+
+
+def light_line(cmd):
+    """A line of only shell tools that look at or move files, and inline snippets (python3 - <<EOF, node -e):
+    it runs here. / 파일을 보거나 옮기는 셸 도구와 바로 준 코드만으로 된 줄: 여기서 돈다."""
+    body = without_heredocs(cmd)
+    # sh -c '...': what it is given / sh -c '...': 받은 것
+    for m in re.finditer(r"\b(?:ba|z)?sh\s+-c\s+('[^']*'|\"[^\"]*\")", body):
+        if not light_line(shlex.split(m.group(1))[0]):
+            return False
+    body = re.sub(r"\b(?:ba|z)?sh\s+-c\s+('[^']*'|\"[^\"]*\")", "true", body)
+    # commands inside $( ) and backquotes count as commands of the line / $( ) 와 ` ` 안도 줄의 명령
+    for part in _simple_parts(_unquoted(body).replace("$(", "; ").replace("`", "; ")):
+        w = _words(part)
+        if w and w[0] in ("for", "case", "select"):
+            continue   # its header: words, not a command / 머리: 낱말이지 명령이 아니다
+        while w and w[0] in SHELL_LEAD:
+            w = w[1:]
+        while w and (w[0] in WRAPPERS or w[0] == "timeout"):
+            w = w[2:] if w[0] == "timeout" and len(w) > 1 else w[1:]
+            while w and w[0].startswith("-"):
+                w = w[1:]
+        if not w:
+            continue
+        w0 = w[0].lstrip("({!").rstrip(")}")
+        if not w0 or w0 in LIGHT_TOOLS or re.match(r"^[A-Za-z_]\w*=", w0) or w0.startswith(("$((", "((")):
+            continue
+        base = os.path.basename(w0)
+        if base in INLINE and (len(w) == 1 or w[1] in INLINE[base]):
+            continue
+        return False
+    return True
+
+
+def assignments():
+    a = read_json(ASSIGN, {})
+    return a if isinstance(a, dict) else {}
+
+
+def assigned(root):
+    """{"node", "ready"} when root is given to a worker (or to "master": kept here), else None.
+    root 이 일꾼에 맡겨졌으면 (또는 "master": 여기 고정) {"node", "ready"}, 아니면 None."""
+    a = assignments().get(os.path.realpath(root)) if root else None
+    return a if isinstance(a, dict) and a.get("node") else None
+
+
+def set_assigned(root, node, ready=False):
+    a = assignments()
+    root = os.path.realpath(root)
+    if node:
+        a[root] = {"node": node, "ready": bool(ready), "t": time.time()}
+    else:
+        a.pop(root, None)
+    write_json(ASSIGN, a)
+
+
+def lead_cds(cmd, cwd):
+    """A line that starts with `cd DIR &&` (one or more): (the cds with their &&, the rest, the folder they lead to),
+    when the rest is plain to hand on; else ("", cmd, cwd). / `cd 폴더 &&` 로 시작하는 줄: (cd 들, 나머지, 그 폴더)."""
+    s, pre, at = cmd.strip(), "", os.path.realpath(cwd)
+    while True:
+        m = re.match(r"cd\s+('[^']*'|\"[^\"$`\\]*\"|[^\s;&|<>()$`'\"\\]+)\s*&&\s*", s)
+        if not m:
+            break
+        d = shlex.split(m.group(1))[0]
+        nxt = os.path.realpath(os.path.join(at, os.path.expanduser(d)))
+        if not os.path.isdir(nxt):
+            break
+        pre, s, at = pre + m.group(0), s[m.end():], nxt
+    return (pre, s, at) if pre and s else ("", cmd, os.path.realpath(cwd))
+
+
+def _named(cmd):
+    """The words of a line that may be paths, with variables set earlier on the line put in: [(word, written to)].
+    줄에서 경로일 수 있는 낱말. 줄 앞에서 정한 변수를 넣는다: [(낱말, 쓰는 곳인지)]."""
+    out, vars_ = [], {}
+    put = lambda x: _VAR.sub(lambda m: vars_.get(m.group(1) or m.group(2), m.group(0)), x)  # noqa: E731
+    body = without_heredocs(cmd)
+    for part in _simple_parts(body):
+        for m in _REDIR_TO.finditer(_unquoted(part)):
+            out.append((put(m.group(1)), True))
+        part = re.sub(r"(?:&>>?|\d*>>?|<)(?!&)\|?\s*[^\s;&|<>()]+", " ", part)
+        try:
+            raw = shlex.split(part)
+        except ValueError:
+            raw = part.split()
+        lead = True
+        for x in raw:
+            if lead and re.match(r"^[A-Za-z_]\w*=", x):
+                k, _e, v = x.partition("=")
+                vars_[k] = put(v)
+                out.append((vars_[k], False))
+                continue
+            lead = False
+            x = put(x)
+            out.append((x.partition("=")[2] if re.match(r"^-{1,2}[\w-]+=", x) else x, False))
+        if raw and raw[0] in ("mkdir", "touch", "tee", "cp", "mv"):
+            out += [(put(x), True) for x in raw[1:] if not x.startswith("-")]
+    return out
+
+
+def here_only(cmd, cwd, root, project_settings=None):
+    """Why a line in a folder given to a worker has to run on this Mac, or None. Only what a worker cannot do the
+    same: background jobs, git and logins, this Mac's own sessions and windows, paths outside the folder or with
+    $HOME/$TMPDIR, scripts that name this Mac's paths, more ignored files than a line takes along.
+    일꾼에 맡긴 폴더의 줄이 이 Mac 에서 돌아야 하는 이유, 아니면 None. 일꾼이 같게 할 수 없는 것만: 뒤에서 도는 작업,
+    git 과 로그인, 이 Mac 의 세션과 창, 폴더 밖이나 $HOME/$TMPDIR 경로, 이 Mac 경로를 적은 스크립트, 들고 갈 수 있는 것보다
+    많은 무시된 파일."""
+    s = cmd.strip()
+    if runs_in_background(s):
+        return _("it runs in the background")
+    if re.search(r"\$\{?(HOME|TMPDIR)\b", s):
+        return _("it names a path on this Mac")
+    for part in _simple_parts(_unquoted(without_heredocs(s))):
+        w = _words(part)
+        if not w:
+            continue
+        w0 = w[0].lstrip("({")
+        if w0 in ("cd", "pushd", "popd"):
+            return _("it changes folder")
+        if w0 in THIS_MAC or w0 in HERE_TOOLS or w0 == "open":
+            return _("it uses this Mac's own logins, sessions or windows (%s)", w0)
+        if len(w) > 1 and ((w0, w[1]) in HERE_SUBS or (w0 == "wrangler" and "--remote" in w)):
+            return _("it uses this Mac's own logins, sessions or windows (%s)", "%s %s" % (w0, w[1]))
+        if w0 in ("npx", "pnpm", "bunx") and len(w) > 2 and (w[1], w[2]) in HERE_SUBS:
+            return _("it uses this Mac's own logins, sessions or windows (%s)", "%s %s" % (w[1], w[2]))
+    top = os.path.realpath(root)
+    for word, _w in _named(s):
+        if not word or "://" in word:
+            continue
+        if word.startswith("~"):
+            return _("it names a path on this Mac")
+        if word.startswith("/"):
+            if word.startswith(SAME_PATHS) or word in QUIET_PATHS:
+                continue
+            p = os.path.realpath(word)
+            if p != top and not p.startswith(top + "/"):
+                return _("it names a path outside this folder (%s)", word[:60])
+        elif ".." in word.split("/"):
+            p = os.path.realpath(os.path.join(cwd, word))
+            if p != top and not p.startswith(top + "/"):
+                return _("it names a path outside this folder (%s)", word[:60])
+    j = judge(s, cwd, root, project_settings, force=True)
+    if j and j.get("stay"):
+        return j["stay"]
+    files, _back, lost = taken_files(s, cwd, root)
+    if len(files) > ASSIGN_FILES_MAX:
+        return _("it uses more files git ignores than swarm takes along")
+    if lost:
+        return _("it writes a new file swarm would not bring back (%s)", lost[0][:60])
+    return None
+
+
+def _not_sent(root, rels):
+    """Of rels (relative to root), those the copy does not get by itself: under .hivemux/ or .claude/worktrees/, or
+    ignored by git. / rels 중 사본이 스스로 받지 않는 것: .hivemux/ 등 아래, 또는 git 이 무시하는 것."""
+    out = [r for r in rels if r.startswith(NEVER_SEND_PATHS)]
+    rest = [r for r in rels if r not in out]
+    if rest:
+        try:
+            r = subprocess.run(["git", "-C", root, "check-ignore", "--stdin", "-z"], input="\0".join(rest).encode(),
+                               capture_output=True, timeout=5)
+            out += [x for x in r.stdout.decode().split("\0") if x]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return out
+
+
+def taken_files(cmd, cwd, root):
+    """What a line in a given folder takes along and brings back besides the copy: (ignored files it names, sent with
+    it; folders under which what it writes comes back even when ignored), relative to root.
+    맡긴 폴더의 줄이 사본 말고 들고 가고 가져오는 것: (적은 무시된 파일: 함께 보낸다, 거기 쓴 것은 무시돼도 돌아오는
+    폴더), root 기준."""
+    import glob as _glob
+    top = os.path.realpath(root)
+    files, back, lost = [], [], []
+    for word, writes in _named(cmd):
+        if not word or "://" in word or word.startswith(("-", "~")) or "$" in word:
+            continue
+        p = os.path.realpath(os.path.join(cwd, word))
+        if not p.startswith(top + "/"):
+            continue
+        rel = p[len(top) + 1:]
+        if writes:
+            d = rel if os.path.isdir(p) or (not os.path.exists(p) and not re.search(r"\.\w{1,5}$", rel)) else \
+                os.path.dirname(rel)
+            if d and (d + "/") not in NEVER_SEND_PATHS and d not in (".hivemux", ".claude"):
+                back.append(d)
+            elif not os.path.exists(p):
+                lost.append(rel)   # a new file there would not come back / 거기 새 파일은 돌아오지 않는다
+        hits = _glob.glob(p) if any(c in word for c in "*?[") else [p]
+        for h in hits:
+            if os.path.isfile(h) and not os.path.islink(h):
+                files.append(os.path.relpath(h, top))
+            elif os.path.isdir(h) and not writes:
+                n = 0
+                for dp, dn, fn in os.walk(h):
+                    dn[:] = [d for d in dn if d not in NEVER_SEND and d != ".git"]
+                    for f in fn:
+                        files.append(os.path.relpath(os.path.join(dp, f), top))
+                        n += 1
+                    if n > ASSIGN_FILES_MAX:
+                        break
+    files = sorted(set(files))
+    loose = sorted(set(_not_sent(root, files)))
+    loose = [f for f in loose if os.path.isfile(os.path.join(top, f)) and
+             os.path.getsize(os.path.join(top, f)) <= ASSIGN_FILE_BYTES]
+    back = sorted({b for b in back if b and _not_sent(root, [b + "/x"])})
+    return loose, back, lost
+
+
+def assigned_needs(cmd, cwd, root, project_settings=None, env=None):
+    """What a line in a given folder needs on its worker: {"tools", "files", "back", "ports"}.
+    맡긴 폴더의 줄이 일꾼에서 필요한 것."""
+    j = judge(cmd, cwd, root, project_settings, env=env, force=True)
+    j = j if j and not j.get("stay") else {"tools": [], "files": [], "ports": []}
+    files, back, _lost = taken_files(cmd, cwd, root)
+    ports = list(j["ports"])
+    for m in LOCAL_PORT.finditer(cmd):
+        p = int(m.group(1))
+        if p not in ports and 0 < p < 65536 and _listening(p):
+            ports.append(p)
+    return {"tools": j["tools"], "files": sorted(set(j["files"]) | set(files)), "back": back, "ports": ports}
+
+
 # ------------------------------------------------------------------ install methods / 설치 방법
 MISE_PLUGIN = {"node": "node", "python3": "python", "go": "go", "cargo": "rust", "pnpm": "pnpm", "bun": "bun",
                "uv": "uv", "deno": "deno", "java": "java", "yarn": "yarn"}

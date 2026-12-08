@@ -13,6 +13,8 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
   status [--once|--json]          live: every computer's CPU, memory, disk and jobs, the queue and the ports
   doctor                          check connections, tools, copies, the hook and the scheduler
   on [DIR] / off [DIR]            let the hook send this project's commands out (or stop)
+  assign [DIR] WORKER|here|off    give this project folder to one worker: every line that runs a program
+                                  goes there, looks at files stay here (here: keep it on this Mac)
   install NODE TOOL               install a tool on a worker the way it is installed here
   hook install|uninstall|status   the Claude Code PreToolUse hook in ~/.claude/settings.json
   daemon start|stop|restart|install|uninstall|log
@@ -474,8 +476,9 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
             # what the job changes in a git project comes back after it / git 프로젝트에서 작업이 바꾼 것은 뒤에 돌아온다
             args += ["--track", json.dumps({"skip": C.walk_skip(), "paths": list(C.NEVER_SEND_PATHS),
                                             "results": placed.get("results") or [],
-                                            "extra": sorted({os.path.dirname(f) for f in placed.get("extra") or []})})]
-    if kind == "long" and not old:
+                                            "extra": sorted({os.path.dirname(f) for f in placed.get("extra") or []} |
+                                                           set(placed.get("back") or []))})]
+    if (kind == "long" or placed.get("given")) and not old:
         args += ["--ports", "1"]
     # the worker speaks this Mac's language, as for the scheduler's calls / 일꾼도 이 Mac 의 언어로
     argv = placed["ssh"] + [C.agent_line(placed["agent"], args, {"HIVEMUX_SWARM_LANG": swarm_i18n.code()})]
@@ -542,7 +545,7 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
     out = Filter(p.stdout, sys.stdout.buffer, placed.get("map"), marks=False)
     err = Filter(p.stderr, sys.stderr.buffer, placed.get("map"), marks=True)
     err.on_mark = mark
-    if kind == "long":
+    if kind == "long" or placed.get("given"):
         threading.Thread(target=replies, daemon=True).start()
     rc = wait_child(p)
     out.t.join(5)
@@ -772,7 +775,8 @@ def bring_back(placed, root, ch):
                 notes.append(_("%d new files inside submodules stay on %s (%s)", len(inside), node, inside[0]))
             # beside a judged job's scripts (under .hivemux/, often ignored) its outputs come back all the same
             # 판단한 작업의 스크립트 옆 (.hivemux/ 아래, 흔히 무시됨) 에 쓴 것은 그래도 돌아온다
-            beside = tuple(os.path.dirname(f) + "/" for f in placed.get("extra") or [])
+            beside = tuple(os.path.dirname(f) + "/" for f in placed.get("extra") or []) + \
+                tuple(b + "/" for b in placed.get("back") or [])
             new = [(rel, post) for rel, post in new if (rel not in ign or (beside and rel.startswith(beside)))
                    and rel not in inside]
         for rel, post in new:
@@ -881,6 +885,32 @@ def cmd_run(argv):
         print(_("swarm: this folder is not in a project swarm sends out, so %s has no copy of it; "
                 "run `hivemux swarm on` in the project first", on), file=sys.stderr)
         return 2
+    # a folder given to a worker: the line goes there unless it can only run here; no judging of weight
+    # 일꾼에 맡긴 폴더: 여기서만 돌 수 있는 줄이 아니면 그리로 간다. 무게는 따지지 않는다
+    given = None
+    a = C.assigned(root) if root and not on and kind != "docker" else None
+    if a and a.get("ready") and a["node"] != C.MASTER_NAME:
+        reason = C.here_only(cmd, cwd, root, settings)
+        n = None
+        # a scheduler just started is still connecting: a few seconds, not a run here
+        # 막 뜬 배정 담당은 아직 연결 중: 여기서 돌리지 말고 몇 초 기다린다
+        for _i in range(0 if reason else 16):
+            st = ask("status")
+            n = next((x for x in (st or {}).get("nodes") or [] if x["name"] == a["node"]), None)
+            if not st or (n and (n.get("connected") or n.get("problem") not in ("", None, "connecting"))):
+                break
+            time.sleep(0.5)
+        if reason:
+            note(_("running here: %s", reason))
+        elif not n or not n.get("connected"):
+            note(_("running here: %s, which this folder is given to, is not connected", a["node"]))
+        else:
+            given = on = a["node"]
+        if not given:
+            rc = run_local(cmd)
+            if rc == 0 and not STOP["sig"]:
+                built_here(cmd, cwd)
+            return rc
     binds = kind == "docker" and C.docker_binds_here(cmd, cwd)
     if on and binds and on != "master":
         print(_("swarm: this Docker command mounts folders of this Mac, which %s does not have at those paths; "
@@ -936,7 +966,13 @@ def cmd_run(argv):
            "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd) if kind != "docker" else [],
            "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": [], "binds": bool(binds),
            "follow": follow, "outer": outer}
-    if root and kind == "short" and on != C.MASTER_NAME and not C.heavy(cmd, settings):
+    if given:
+        # what it needs there: tools, the ignored files it names, where what it writes comes back, this Mac's ports
+        # 거기서 필요한 것: 도구, 적은 무시된 파일, 쓴 것이 돌아올 곳, 이 Mac 의 포트
+        nd = C.assigned_needs(cmd, cwd, root, settings, env=os.environ)
+        req["tools"] = list(dict.fromkeys(req["tools"] + nd["tools"]))
+        req["extra"], req["ports"], req["back"] = nd["files"], nd["ports"], nd["back"]
+    elif root and kind == "short" and on != C.MASTER_NAME and not C.heavy(cmd, settings):
         # judged heavy (the hook sent it, or it was asked for): what a worker needs besides the copy
         # 판단으로 무겁다 (훅이 보냈거나 시켰다): 사본 말고 일꾼에 필요한 것
         j = C.judge(cmd, cwd, root, settings, env=os.environ, force=True)
@@ -1003,6 +1039,12 @@ def cmd_run(argv):
         if build and not placed["master"]:
             # Xcode's outputs in the copy, where open finds them / Xcode 산출물을 사본 안에: open 이 찾는다
             run_cmd, built["derived"] = C.xcode_derived(cmd, cwd, root)
+        if given and not placed["master"]:
+            placed["given"], placed["back"] = given, req.get("back") or []
+            far = placed.get("remote_root")
+            if far and far != root:
+                # this folder's paths written in the line are the copy's there / 줄에 적힌 이 폴더의 경로는 거기 사본의 것
+                run_cmd = re.sub(re.escape(root) + r"(?![\w.-])", lambda _m: far, run_cmd)
         if placed["master"]:
             env = dict(placed.get("env") or {})
             p = subprocess.Popen([login_shell(), "-c", run_cmd], env=dict(os.environ, HIVEMUX_SWARM="0",
@@ -1026,13 +1068,13 @@ def cmd_run(argv):
             send_quiet(link, {"op": "done", "exit": rc, "record": False})
             link.close()
             return rc
-        state, code, stats = run_remote(link, placed, run_cmd, kind, root, quiet_nodir=not on)
+        state, code, stats = run_remote(link, placed, run_cmd, kind, root, quiet_nodir=not on or bool(given))
         if state == "nodir":
             # the worker has no such folder (not in its copy, e.g. a folder git does not track): run it here
             # 일꾼에 그 폴더가 없다 (git 이 모르는 폴더 등): 여기서 돌린다
             send_quiet(link, {"op": "done", "exit": code, "record": False, "nodir": True})
             link.close()
-            if on:
+            if on and not given:
                 return code
             return run_here(cmd, cwd, away, _("%s has no copy of this folder", placed["node"]),
                             _("%s has no copy of this folder; running here", placed["node"]))
@@ -1464,6 +1506,57 @@ def cmd_on(argv, on=True):
     return 0
 
 
+def cmd_assign(argv):
+    """assign: the folders given to a worker. assign [FOLDER] WORKER: every line run in that project folder goes to
+    WORKER, once its copy is ready (made now). assign [FOLDER] here: kept on this Mac. assign [FOLDER] off: as before.
+    assign: 일꾼에 맡긴 폴더 목록. assign [폴더] 일꾼: 그 프로젝트 폴더에서 도는 줄은 모두 일꾼으로 (사본을 지금 만든 뒤).
+    assign [폴더] here: 이 Mac 에 고정. assign [폴더] off: 전처럼."""
+    names = [w.get("name") for w in C.load_config()["worker"]]
+    if not argv:
+        a = C.assignments()
+        if not a:
+            print(_("no folder is given to a worker (hivemux swarm assign [FOLDER] WORKER)"))
+        for d, v in sorted(a.items()):
+            node = v.get("node")
+            print("%s\t%s\t%s" % (d, _("this Mac") if node == C.MASTER_NAME else node,
+                                   _("ready") if v.get("ready") else _("copy not ready")))
+        return 0
+    folder, target = (argv[0], argv[1]) if len(argv) > 1 else (os.getcwd(), argv[0])
+    root = C.project_of(folder)[0]
+    if not root:
+        print(_("%s is not in a project swarm sends out; run `hivemux swarm on` there first", folder), file=sys.stderr)
+        return 2
+    if target == "off":
+        C.set_assigned(root, None)
+        print(_("%s: lines go where swarm decides, as before", root))
+        return 0
+    if target in ("here", C.MASTER_NAME):
+        C.set_assigned(root, C.MASTER_NAME, ready=True)
+        print(_("%s: every line runs on this Mac", root))
+        return 0
+    if target not in names:
+        print(_("no worker named %s (hivemux swarm status)", target), file=sys.stderr)
+        return 2
+    C.ensure_dirs()
+    C.set_assigned(root, target, ready=False)
+    print(_("%s: making its copy on %s...", root, target))
+    # the copy is made by a run of nothing there, before any line is sent: Claude never waits for it
+    # 사본은 거기서 아무것도 안 하는 실행으로 만든다. 줄을 보내기 전에: Claude 는 그것을 기다리지 않는다
+    rc = subprocess.call([sys.executable, os.path.realpath(__file__), "run", "--on", target, "-c", "true"], cwd=root)
+    st = ask("status", start=False) or {}
+    n = next((x for x in st.get("nodes") or [] if x["name"] == target), None)
+    if rc == 0 and not (n and (n.get("ready") or {}).get(root) == "ready"):
+        rc = 1   # it ran here instead (no scheduler, the worker away) / 대신 여기서 돌았다
+    if rc != 0:
+        print(_("%s: could not make the copy on %s; lines stay where swarm decides until it can", root, target),
+              file=sys.stderr)
+        return 1
+    if (C.assigned(root) or {}).get("node") == target:
+        C.set_assigned(root, target, ready=True)
+    print(_("%s: every line run here now goes to %s, except those that can only run on this Mac", root, target))
+    return 0
+
+
 def cmd_menu(argv):
     """Items for hivemux's project menu (right click on a project in its sidebar), one per line:
     label<TAB>on|off|-<TAB>shell command; "window:" before the command opens it in a tmux window of its own. Read from
@@ -1575,6 +1668,22 @@ def decide(data):
     root, settings = C.project_of(cwd)
     if not root:
         return None
+    if "HIVEMUX_SWARM=0" not in cmd:
+        # a folder given to a worker (or kept here): every line goes there unless it can only run here, a leading cd
+        # kept here / 일꾼에 맡긴 (또는 여기 고정한) 폴더: 여기서만 돌 수 있는 줄이 아니면 모두 그리로. 앞의 cd 는 여기서
+        pre, rest, at = C.lead_cds(cmd, cwd)
+        r2, s2 = C.project_of(at) if pre else (root, settings)
+        a = C.assigned(r2) if r2 else None
+        if a and a["node"] == C.MASTER_NAME:
+            return None
+        if a and a.get("ready") and C.kind_of(rest, s2) != "docker" and not C.light_line(rest):
+            # a line that runs a program; looks at and small edits of files stay here, where the files are
+            # 프로그램을 돌리는 줄. 파일 보기와 작은 고치기는 파일이 있는 여기 남는다
+            reason = C.here_only(rest, at, r2, s2)
+            if reason:
+                C.hook_log("given to %s, stays here (%s): %s" % (a["node"], reason, rest[:80]))
+            elif not C.denied_by_rules(cmd, cwd):
+                return answer(ti, cmd, cwd, data, "%s%s run -c %s" % (pre, self_command(), shlex.quote(rest)))
     home = C.build_home(root)
     away = home if home and home["node"] != C.MASTER_NAME else None
     build = C.is_build(cmd, settings)
@@ -1750,7 +1859,8 @@ def main(argv):
     cmd, rest = argv[0], argv[1:]
     table = {"run": cmd_run, "add": cmd_add, "remove": cmd_remove, "status": cmd_status, "doctor": cmd_doctor,
              "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook,
-             "daemon": cmd_daemon, "join": swarm_pair.join, "built": cmd_built, "menu": cmd_menu}
+             "daemon": cmd_daemon, "join": swarm_pair.join, "built": cmd_built, "menu": cmd_menu,
+             "assign": cmd_assign}
     if cmd not in table:
         print(_("unknown command %s (hivemux swarm help)", cmd), file=sys.stderr)
         return 2
