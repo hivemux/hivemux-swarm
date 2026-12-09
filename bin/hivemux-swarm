@@ -22,13 +22,12 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
                                   the scheduler (started on demand; install = launchd at login)
 Off for one command: HIVEMUX_SWARM=0.
 """
-import contextlib, errno, fcntl, filecmp, json, os, platform, plistlib, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import contextlib, errno, fcntl, filecmp, json, os, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import swarm_common as C  # noqa: E402
 import swarm_tui as T  # noqa: E402
-import swarm_pair  # noqa: E402
 from swarm_i18n import _  # noqa: E402
 import swarm_i18n  # noqa: E402
 
@@ -45,6 +44,7 @@ def print(*args, **kw):  # noqa: A001
 DAEMON = os.path.join(os.path.dirname(HERE), "libexec", "hivemux-swarmd")
 MARK = b"\x1eswarm"
 BEAT = 30   # seconds a worker waits without a sign of the master before it ends the job / 마스터 소식 없이 기다리는 초
+MACHINE = os.uname().machine   # what platform.machine() says, without loading it / platform 을 읽지 않고 같은 값
 
 
 def note(text):
@@ -197,6 +197,7 @@ def renew_old(link, pong, attempt, timeout):
 
 def launchd_runs_mine():
     """True when launchd's login item starts this copy's scheduler. / launchd 의 로그인 항목이 이 사본의 배정 담당을 띄우면 True"""
+    import plistlib
     try:
         with open(PLIST, "rb") as f:
             args = plistlib.load(f).get("ProgramArguments") or []
@@ -909,7 +910,7 @@ def bring_back(placed, root, ch):
     if ch.get("more"):
         note(_("%s made more files than swarm brings back; the rest stay there", node))
     wos, warch = placed.get("os"), placed.get("arch")
-    foreign = (wos, warch) != ("darwin", platform.machine())
+    foreign = (wos, warch) != ("darwin", MACHINE)
     safe = lambda rel: not rel.startswith("/") and ".." not in rel.split("/")  # noqa: E731
     with brought_state(root) as brought:
         # a file an earlier bring-back wrote is not this Mac's own change / 앞선 가져오기가 쓴 파일은 이 Mac 의 변경이 아니다
@@ -1311,7 +1312,7 @@ def built_here(cmd, cwd):
     if not root or not C.is_build(cmd, settings):
         return
     try:
-        C.set_build_home(root, C.MASTER_NAME, cmd=cmd, cwd=cwd, os="darwin", arch=platform.machine())
+        C.set_build_home(root, C.MASTER_NAME, cmd=cmd, cwd=cwd, os="darwin", arch=MACHINE)
     except OSError:
         pass
 
@@ -1337,7 +1338,7 @@ def open_output(cmd, root, home, arts):
     (macOS, 같은 CPU), 그리고 그 경로를 이 Mac 이 직접 빌드하지 않았을 때만. 아니면 여기서 빌드하라고 한다. 스스로
     빌드하지는 않는다."""
     node, bcmd = home["node"], home.get("cmd") or "?"
-    mine = ("darwin", platform.machine())
+    mine = ("darwin", MACHINE)
     later = _("build it here, then open it")
     for a in arts:
         if not C.fetchable(a):
@@ -1415,6 +1416,7 @@ def cmd_add(argv):
     argv = [a for a in argv if a != "--airdrop"]
     paired = None
     if not argv or argv[0].startswith("-"):
+        import swarm_pair
         paired = swarm_pair.pair(me=ME, use_airdrop=use_airdrop)
         if not paired:
             return 1
@@ -1724,7 +1726,7 @@ def pick_worker(st, root, names):
             continue   # its copy could not be made there lately / 최근 거기서 사본을 만들지 못했다
         tools = (C.read_json(os.path.join(C.WORKERS, n["name"] + ".json"), {}) or {}).get("tools") or {}
         # a Mac like this one first: what is built there runs here / 이 Mac 과 같은 종류 먼저: 거기서 만든 것이 여기서 돈다
-        same = (tools.get("_os"), tools.get("_arch")) == ("darwin", platform.machine())
+        same = (tools.get("_os"), tools.get("_arch")) == ("darwin", MACHINE)
         key = (same, (n.get("ready") or {}).get(root) == "ready", room[0], room[1])
         if best is None or key > best[0]:
             best = (key, n["name"])
@@ -2183,6 +2185,11 @@ def cmd_daemon(argv):
     return 0
 
 
+def join(argv):
+    import swarm_pair   # only here: pairing brings a web server, which no other command needs / 짝짓기만 웹 서버를 쓴다
+    return swarm_pair.join(argv)
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(_(__doc__))
@@ -2190,7 +2197,7 @@ def main(argv):
     cmd, rest = argv[0], argv[1:]
     table = {"run": cmd_run, "add": cmd_add, "remove": cmd_remove, "status": cmd_status, "doctor": cmd_doctor,
              "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook,
-             "daemon": cmd_daemon, "join": swarm_pair.join, "built": cmd_built, "menu": cmd_menu,
+             "daemon": cmd_daemon, "join": join, "built": cmd_built, "menu": cmd_menu,
              "assign": cmd_assign}
     if cmd not in table:
         print(_("unknown command %s (hivemux swarm help)", cmd), file=sys.stderr)
