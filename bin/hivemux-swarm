@@ -281,6 +281,11 @@ def login_shell():
     return sh if os.path.exists(sh) else "/bin/sh"
 
 
+# run --where FILE: the folder the line ends in goes in FILE, for the hook's line to follow
+# run --where FILE: 줄이 끝난 폴더를 FILE 에 적는다. 훅의 줄이 따라간다
+WHERE = {"file": None}
+
+
 def run_local(cmd, env=None, why=None):
     if why:
         note(why)
@@ -288,6 +293,9 @@ def run_local(cmd, env=None, why=None):
     if env:
         e.update(env)
     e["HIVEMUX_SWARM"] = "0"
+    if WHERE["file"]:
+        e["HIVEMUX_SWARM_WHERE"] = WHERE["file"]
+        cmd = "trap 'pwd -P > \"$HIVEMUX_SWARM_WHERE\"' EXIT\n" + cmd
     p = subprocess.Popen([login_shell(), "-c", cmd], env=e)
     return wait_child(p)
 
@@ -538,6 +546,8 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
                                                            set(placed.get("back") or []))})]
     if (kind == "long" or placed.get("given")) and not old:
         args += ["--ports", "1"]
+    if WHERE["file"] and remote:
+        args += ["--where", "1"]
     # the worker speaks this Mac's language, as for the scheduler's calls / 일꾼도 이 Mac 의 언어로
     argv = placed["ssh"] + [C.agent_line(placed["agent"], args, {"HIVEMUX_SWARM_LANG": swarm_i18n.code()})]
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -568,6 +578,9 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
     def mark(text):
         if text.startswith("changes "):
             placed["changes"] = json.loads(text[8:])
+            return
+        if text.startswith("where "):
+            placed["where"] = json.loads(text[6:])
             return
         m = parse_mark(text)
         if "exit" in m:
@@ -608,7 +621,18 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
     err.on_mark = mark
     if kind == "long" or placed.get("given"):
         threading.Thread(target=replies, daemon=True).start()
-    rc = wait_child(p)
+    done, live = threading.Event(), None
+    if root and remote:
+        rels = C.written_files(cmd, os.path.realpath(os.getcwd()), root)
+        if rels:
+            live = threading.Thread(target=live_pull, args=(placed, root, rels, done), daemon=True)
+            live.start()
+    try:
+        rc = wait_child(p)
+    finally:
+        done.set()
+        if live:
+            live.join(30)
     out.t.join(5)
     err.t.join(5)
     if result.get("nodir") == "1":
@@ -794,6 +818,65 @@ def pull(src, rsh, rels, dest):
     return vanished + left, err[-200:]
 
 
+LIVE_EVERY = 3          # seconds between pulls of the files a running job writes / 도는 작업이 쓰는 파일을 가져오는 간격
+LIVE_MAX = "20m"        # larger ones come only at the end / 이보다 큰 것은 끝날 때만
+
+
+def live_pull(placed, root, rels, done):
+    """While a job runs on a worker, the files its line writes by name (a log it is sent to) come here every few
+    seconds, as they would grow here; only the ones the end of the job would bring back, and only while this Mac
+    leaves them alone. The end of the job brings the final ones as always.
+    일꾼에서 작업이 도는 동안, 줄이 이름으로 쓰는 파일 (출력을 보내는 로그) 을 몇 초마다 가져온다. 여기서처럼 자라 보이게.
+    작업 끝에 가져올 것만, 그리고 이 Mac 이 건드리지 않는 동안만. 끝의 것은 늘 하듯 작업 끝에 온다."""
+    res = ignored_here(root, rels)
+    if res is None:
+        return
+    ign, inside = res
+    beside = tuple(os.path.dirname(f) + "/" for f in placed.get("extra") or []) + \
+        tuple(b + "/" for b in placed.get("back") or [])
+    rels = [r for r in rels if r not in inside and (r not in ign or (beside and r.startswith(beside)))]
+    if not rels:
+        return
+    last = {r: _stat(os.path.join(root, r)) for r in rels}
+    base = os.path.join(root, C.SWARM_DIR)
+    tmp = None
+    try:
+        os.makedirs(base, exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix="live-", dir=base)
+        ssh = placed["ssh"]
+        rsh = " ".join(shlex.quote(x) for x in ssh[:-1])
+        src = C.rsync_remote(ssh[-1], placed["remote_root"] + "/")
+        lst = os.path.join(tmp, "list")
+        while not done.wait(LIVE_EVERY) and rels:
+            with open(lst, "wb") as f:
+                f.write("\0".join(rels).encode("utf-8", "surrogateescape"))
+            # kept in tmp between pulls: rsync sends only what grew / 가져온 것을 tmp 에 둔다: rsync 는 자란 것만 보낸다
+            subprocess.run(["rsync", "-a", "-0", "--max-size=" + LIVE_MAX, "--files-from=" + lst, "-e", rsh,
+                            src, os.path.join(tmp, "got") + "/"], capture_output=True)
+            for r in list(rels):
+                got, dest = os.path.join(tmp, "got", r), os.path.join(root, r)
+                cur, now = _stat(dest), _stat(got)
+                if now is None or now == cur or not os.path.isfile(got):
+                    continue
+                if cur != last[r]:
+                    rels.remove(r)   # this Mac changed it: the end of the job says so / 이 Mac 이 바꿨다: 작업 끝이 알린다
+                    continue
+                with brought_state(root) as brought:
+                    if _stat(dest) != cur:
+                        continue
+                    part = os.path.join(tmp, "put")
+                    shutil.copy2(got, part)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    os.replace(part, dest)
+                    last[r] = _stat(dest)
+                    brought[r] = (last[r] or [0, 0]) + [time.time()]
+    except OSError:
+        pass
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def unmade(placed, root, dirs):
     """Before a job of a given folder: in the ignored folders it writes into, the copy drops what was deleted here
     since. / 맡긴 폴더의 작업 전에: 쓰는 무시된 폴더에서, 그 뒤 여기서 지운 것을 사본도 지운다."""
@@ -942,6 +1025,8 @@ def cmd_run(argv):
             kind, i = argv[i + 1], i + 2
         elif a == "-c":
             cmd, i = argv[i + 1], i + 2
+        elif a == "--where":
+            WHERE["file"], i = argv[i + 1], i + 2
         elif a == "--":
             cmd = " ".join(shlex.quote(x) for x in argv[i + 1:]) if len(argv[i + 1:]) != 1 else argv[i + 1]
             break
@@ -953,7 +1038,8 @@ def cmd_run(argv):
         return 2
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGHUP, on_signal)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, on_signal)   # nohup run: it keeps going / nohup run: 계속 돈다
     if os.environ.get("HIVEMUX_SWARM") == "0":
         rc = run_local(cmd)
         if rc == 0 and not STOP["sig"]:
@@ -971,7 +1057,9 @@ def cmd_run(argv):
     given, mirror = None, []
     a = C.assigned(root) if root and not on and kind != "docker" else None
     if a and a.get("ready") and a["node"] != C.MASTER_NAME:
-        reason = C.here_only(cmd, cwd, root, settings, node=a["node"])
+        # a folder the line moves to changes only run's own shell; --where takes it back to the hook's line
+        # 줄이 옮겨 가는 폴더는 run 의 셸만 바꾼다. --where 가 훅의 줄로 가져간다
+        reason = C.here_only(cmd, cwd, root, settings, node=a["node"], follow=True)
         n = None
         # a scheduler just started is still connecting: a few seconds, not a run here
         # 막 뜬 배정 담당은 아직 연결 중: 여기서 돌리지 말고 몇 초 기다린다
@@ -1189,6 +1277,14 @@ def cmd_run(argv):
                     bring_back(placed, root, placed["changes"])
                 if root and placed.get("results") and not STOP["sig"]:
                     fetch_results(placed, root)
+                if root and WHERE["file"] and placed.get("where") is not None:
+                    at = os.path.normpath(os.path.join(root, placed["where"]))
+                    try:
+                        if os.path.isdir(at):
+                            with open(WHERE["file"], "w") as f:
+                                f.write(at + "\n")
+                    except OSError:
+                        pass
             except Stopped:
                 code, stats = 128 + (STOP["sig"] or signal.SIGTERM), None
             send_quiet(link, dict(stats or {"exit": code}, op="done", record=bool(stats),
@@ -1792,6 +1888,42 @@ def stable_python(p=None):
     return stable_path(p) if "/Cellar/" in p else p
 
 
+def background_sent(rest, cwd, root, settings, node):
+    """The line with each part it sends to the background (cmd &) that can go to node run there instead, by a run
+    that stays in the background here: wait and $! still see it, and the files it writes by name come here while it
+    runs. The variables the line set that the part uses go with it. None when no part goes.
+    줄이 뒤로 보내는 부분 (cmd &) 가운데 node 로 갈 수 있는 것을, 여기 뒤에 머무는 run 으로 거기서 돌린 줄. wait 와 $!
+    가 그대로 보고, 이름으로 쓰는 파일은 도는 동안 이리 온다. 줄이 정한 변수 가운데 그 부분이 쓰는 것은 함께 간다.
+    보낼 부분이 없으면 None."""
+    items = C.background_items(rest)
+    out, last = [], 0
+    for a, b in items or []:
+        item = rest[a:b]
+        lead = ""
+        m = re.match(r"((?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)nohup\s+", item)
+        if m:
+            lead, item = "nohup ", m.group(1) + item[m.end():]
+        if C.light_line(item):
+            continue
+        sets = C.set_before(rest, item)
+        why = C.here_only("".join(x + "; " for _n, x in sets) + item, cwd, root, settings, node=node, follow=True)
+        if why:
+            C.hook_log("given to %s, stays here (%s): %s" % (node, why, item[:80]))
+            continue
+        carry = "".join('%s="$%s" ' % (n, n) for n, _x in sets)
+        # the files it empties as it starts are emptied here first, as this shell would before going on: a wait for
+        # them must not see what an earlier run left / 시작하며 비우는 파일은 먼저 여기서 비운다. 이 셸이 다음으로 가기
+        # 전에 하듯이: 기다리는 줄이 앞선 실행이 남긴 것을 보면 안 된다
+        before = rest[:a].rstrip(" \t")
+        own = not before or before[-1] in ";\n(" or (before[-1] == "&" and before[-2:] != "&&")
+        empty = "".join(": > %s; " % shlex.quote(t) for t in C.truncated_targets(item)) if own else ""
+        out += [rest[last:a], "%s%s%s%s run -c %s" % (empty, carry, lead, self_command(), shlex.quote(item))]
+        last = b
+    if not out:
+        return None
+    return "".join(out) + rest[last:]
+
+
 def self_command():
     on_path = shutil.which("hivemux-swarm")
     if on_path and os.path.realpath(on_path) == os.path.realpath(__file__):
@@ -1860,7 +1992,13 @@ def decide(data):
         if a and a.get("ready") and C.kind_of(rest, s2) != "docker" and not C.light_line(rest):
             # a line that runs a program; looks at and small edits of files stay here, where the files are
             # 프로그램을 돌리는 줄. 파일 보기와 작은 고치기는 파일이 있는 여기 남는다
-            reason = C.here_only(rest, at, r2, s2, node=a["node"])
+            reason = C.here_only(rest, at, r2, s2, node=a["node"], follow=True)
+            if reason == _("it runs in the background") and not C.denied_by_rules(cmd, cwd):
+                # what the line sends to the background goes there; the rest (the wait, the look at its files) here
+                # 줄이 뒤로 보내는 것은 그리로. 나머지 (기다림, 그 파일 보기) 는 여기서
+                sent = background_sent(rest, at, r2, s2, a["node"])
+                if sent:
+                    return answer(ti, cmd, cwd, data, pre + sent)
             if reason == _("it serves the files as they are edited here"):
                 # not sent out by the rules of folders not given either: it would serve old files
                 # 맡기지 않은 폴더의 규칙으로도 내보내지 않는다: 낡은 파일을 보여 줄 것이다
@@ -1869,7 +2007,14 @@ def decide(data):
             if reason:
                 C.hook_log("given to %s, stays here (%s): %s" % (a["node"], reason, rest[:80]))
             elif not C.denied_by_rules(cmd, cwd):
-                return answer(ti, cmd, cwd, data, "%s%s run -c %s" % (pre, self_command(), shlex.quote(rest)))
+                if not C.changes_folder(rest):
+                    return answer(ti, cmd, cwd, data, "%s%s run -c %s" % (pre, self_command(), shlex.quote(rest)))
+                # the line moves to another folder there: this shell moves to it too, as Claude Code would see here
+                # 줄이 거기서 다른 폴더로 옮긴다: 이 셸도 그리로 옮긴다. 여기서 돌 때 Claude Code 가 보듯이
+                return answer(ti, cmd, cwd, data, (
+                    '%s{ __hxw="${TMPDIR:-/tmp}/hivemux-swarm-where.$$"; rm -f "$__hxw"; %s run --where "$__hxw" -c %s; '
+                    '__hxs=$?; if [ -s "$__hxw" ]; then cd "$(cat "$__hxw")"; fi; rm -f "$__hxw"; (exit $__hxs); }')
+                    % (pre, self_command(), shlex.quote(rest)))
     home = C.build_home(root)
     away = home if home and home["node"] != C.MASTER_NAME else None
     build = C.is_build(cmd, settings)

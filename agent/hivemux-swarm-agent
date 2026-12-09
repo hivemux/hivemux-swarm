@@ -547,7 +547,7 @@ def others_in(root, job):
 
 
 def cmd_exec(args):
-    o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear", "cmd", "beat", "track"})
+    o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear", "cmd", "beat", "track", "where"})
     cmd = " ".join(rest) if len(rest) != 1 else rest[0]
     job = re.sub(r"[^A-Za-z0-9_.-]", "_", o.get("job", "job"))
     # "-": the environment is the first line of stdin, kept off the command line / "-": 표준 입력의 첫 줄
@@ -577,6 +577,12 @@ def cmd_exec(args):
     closed = stdin_closed_event(float(o["beat"]) if o.get("beat") else None)
     t0 = time.time()
     jf = os.path.join(JOBS, job + ".json")
+    # the folder the line ends in, for the master's shell to follow / 줄이 끝난 폴더. 마스터의 셸이 따라간다
+    where = os.path.join(JOBS, job + ".where") if o.get("where") == "1" and root else None
+    run_cmd = cmd
+    if where:
+        env["HIVEMUX_SWARM_WHERE"] = where
+        run_cmd = "trap 'pwd -P > \"$HIVEMUX_SWARM_WHERE\"' EXIT\n" + cmd
     # one job at a time clears and starts in a copy: results go only while no other job there may be making its own
     # 사본마다 한 번에 하나씩 지우고 시작한다: 거기서 다른 작업이 제 결과를 만들고 있을 수 있으면 지우지 않는다
     with Lock("copy-" + hashlib.sha1((root or cwd).encode()).hexdigest()):
@@ -588,7 +594,7 @@ def cmd_exec(args):
         listed = copy_manifest(root) if track is not None else None
         before = {f: stat_of(os.path.join(root, f)) for f in listed} if listed is not None else None
         t_track = time.time()
-        p = subprocess.Popen(shell_argv(cmd, front), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        p = subprocess.Popen(shell_argv(run_cmd, front), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                              start_new_session=True)
         with open(jf, "w") as f:
             json.dump({"job": job, "pid": p.pid, "pgid": p.pid, "agent": os.getpid(), "cwd": cwd, "cmd": cmd,
@@ -648,6 +654,17 @@ def cmd_exec(args):
             if ch["changed"] or ch["new"] or ch["more"]:
                 sys.stdout.flush()
                 sys.stderr.write("%s changes %s\n" % (MARK, json.dumps(ch, separators=(",", ":"))))
+        except (OSError, ValueError):
+            pass
+    if where:
+        try:
+            with open(where) as f:
+                at = os.path.realpath(f.read().strip())
+            os.unlink(where)
+            top = os.path.realpath(root)
+            if not gone and (at == top or at.startswith(top + "/")):
+                sys.stdout.flush()
+                sys.stderr.write("%s where %s\n" % (MARK, json.dumps(os.path.relpath(at, top))))
         except (OSError, ValueError):
             pass
     if not gone:

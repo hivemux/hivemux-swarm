@@ -2455,6 +2455,210 @@ def without_heredocs(cmd):
     return "\n".join(out)
 
 
+OPENS = {"for", "while", "until", "if", "case", "select", "function", "{"}
+CLOSES = {"done", "fi", "esac", "}"}
+
+
+def _segments(cmd):
+    """The simple lists of a line in order, as (start, end, ends_with, depth): ends_with is ; newline && || & ) or
+    "" at the end; depth counts the ( it is in. Quotes, comments and here-document bodies are not split. None when
+    the line does not close (an open quote, case patterns).
+    줄의 단순 목록들을 순서대로 (시작, 끝, 끝난 기호, 깊이). 따옴표, 주석, here-document 본문은 나누지 않는다. 줄이 닫히지
+    않으면 (열린 따옴표, case 패턴) None."""
+    n, i, starts, out, docs = len(cmd), 0, [0], [], []
+
+    def cut(b, sep):
+        out.append((starts[-1], b, sep, len(starts) - 1))
+
+    while i < n:
+        c = cmd[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return None
+            i = j + 1
+            continue
+        if c == '"' or c == "`":
+            j = i + 1
+            while j < n and cmd[j] != c:
+                j += 2 if cmd[j] == "\\" else 1
+            if j >= n:
+                return None
+            i = j + 1
+            continue
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            j = cmd.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if cmd.startswith("<<", i) and not cmd.startswith("<<<", i):
+            m = re.match(r"<<-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1", cmd[i:])
+            if m:
+                docs.append(m.group(2))
+                i += m.end()
+                continue
+        if c == "(":
+            starts.append(i + 1)
+        elif c == ")":
+            if len(starts) < 2:
+                return None   # case patterns / case 의 패턴
+            cut(i, ")")
+            starts.pop()
+        elif c == "\n":
+            cut(i, "\n")
+            i += 1
+            while docs:
+                # here-document bodies: input, not commands / here-document 본문은 입력
+                end = docs.pop(0)
+                while i < n:
+                    j = cmd.find("\n", i)
+                    ln = cmd[i:] if j < 0 else cmd[i:j]
+                    i = n if j < 0 else j + 1
+                    if ln.strip() == end:
+                        break
+            starts[-1] = i
+            continue
+        elif cmd.startswith("&&", i) or cmd.startswith("||", i):
+            cut(i, cmd[i:i + 2])
+            i += 2
+            starts[-1] = i
+            continue
+        elif c == ";":
+            if cmd.startswith(";;", i):
+                return None
+            cut(i, ";")
+            i += 1
+            starts[-1] = i
+            continue
+        elif c == "&" and cmd[i - 1:i] not in (">", "<", "|") and cmd[i + 1:i + 2] != ">":
+            cut(i, "&")
+            i += 1
+            starts[-1] = i
+            continue
+        i += 1
+    if len(starts) != 1 or docs:
+        return None
+    cut(n, "")
+    return out
+
+
+def background_items(cmd):
+    """The commands a line sends to the background with a trailing & (also inside ( ... ), as in (nohup x &)), as
+    (start, end) spans of the line (redirects included, the & not), when the line is plain enough to be sure: none
+    inside a loop, an if or { }. None when not sure; [] when there are none.
+    줄이 끝의 & 로 뒤에 보내는 명령들 (( ... ) 안의 것도, (nohup x &) 처럼) 의 (시작, 끝) 위치 (출력 돌리기 포함, & 는
+    빼고). 확실할 만큼 단순한 줄일 때만: 반복, if, { } 안의 것은 없어야 한다. 확실하지 않으면 None, 없으면 []."""
+    segs = _segments(cmd)
+    if segs is None:
+        return None
+    nest, items = 0, []
+    for a, b, sep, _d in segs:
+        text = cmd[a:b]
+        w = text.strip().split(None, 1)
+        w = w[0] if w else ""
+        if w in OPENS or w.startswith(("function", "{")):
+            nest += 1
+        if w in CLOSES:
+            nest -= 1
+        if sep == "&":
+            if nest != 0 or w in CLOSES or w in OPENS or not w:
+                return None
+            items.append((a + len(text) - len(text.lstrip()), a + len(text.rstrip())))
+    if nest != 0:
+        return None
+    # one that holds another runs it in the background itself: only the inner one / 다른 것을 품은 것은 그것을 스스로
+    # 뒤에서 돌린다: 안의 것만
+    return sorted(x for x in items if not any(y != x and x[0] <= y[0] and y[1] <= x[1] for y in items))
+
+
+def moves_to(cmd, cwd):
+    """The first cd of the line itself (not in ( ... ) or the background): (the folder it moves to, the rest of the
+    line after it); (None, None) when the folder is not plain (a variable, a command); None when there is none.
+    줄 자신의 첫 cd (( ... ) 나 뒤의 것이 아닌): (옮겨 가는 폴더, 그 뒤의 줄). 폴더가 단순하지 않으면 (변수, 명령)
+    (None, None), 없으면 None."""
+    segs = _segments(cmd)
+    if segs is None:
+        return (None, None) if changes_folder(cmd) else None
+    for k, (a, b, sep, depth) in enumerate(segs):
+        if depth or sep == "&":
+            continue
+        w = _words(cmd[a:b])
+        w = w[1:] if w[:1] == ["{"] else w
+        if not w or w[0] not in ("cd", "pushd", "popd"):
+            continue
+        to = [x for x in w[1:] if not x.startswith("-")]
+        raw = cmd[a:b]
+        if w[0] != "cd" or len(to) != 1 or re.search(r"[$`*?]", raw):
+            return None, None
+        rest = cmd[segs[k + 1][0]:] if k + 1 < len(segs) else ""
+        return os.path.normpath(os.path.join(cwd, os.path.expanduser(to[0]))), rest
+    return None
+
+
+def set_before(cmd, item):
+    """The shell variables a part of the line uses that the line sets itself, as [(name, "NAME=value")]: a part sent
+    to a worker takes them along, and is judged with their values.
+    줄의 한 부분이 쓰는, 줄이 스스로 정한 셸 변수들 [(이름, "NAME=값")]. 일꾼에 보내는 부분이 들고 가고, 그 값으로
+    따진다."""
+    out = []
+    for name in dict.fromkeys(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", item)):
+        m = None
+        for m in re.finditer(r"(?:^|[;\s&|(])(?:export\s+)?%s=('[^']*'|\"[^\"]*\"|[^\s;&|)]*)" % name, cmd):
+            pass
+        if m:
+            out.append((name, "%s=%s" % (name, m.group(1))))
+    return out
+
+
+def truncated_targets(cmd):
+    """The files a line empties as it starts them (> file, &> file, tee file; not >> or tee -a), as written, up to
+    its first cd. / 줄이 시작하며 비우는 파일들 (> 파일, &> 파일, tee 파일. >> 나 tee -a 는 아니다). 적힌 그대로, 첫 cd 까지."""
+    out = []
+    for part in _simple_parts(without_heredocs(cmd)):
+        w = _words(part)
+        w0 = w[0].lstrip("(") if w else ""
+        if w0 in ("cd", "pushd", "popd"):
+            break
+        for m in re.finditer(r"(?<![>&\d])(?:&>|\d?>\|?)(?![>&])\s*([^\s;&|<>()'\"]+)", part):
+            out.append(m.group(1))
+        if w0 == "tee" and not any(x.startswith("-") and "a" in x for x in w[1:]):
+            out += [x for x in w[1:] if not x.startswith("-")]
+    return [t for t in dict.fromkeys(out) if not t.startswith("/dev/") and "$" not in t and "`" not in t]
+
+
+def written_files(cmd, cwd, root):
+    """The files inside root a line writes by name (> file, >> file, tee file), relative to root, in order.
+    줄이 이름으로 쓰는 root 안의 파일들 (> 파일, >> 파일, tee 파일). root 기준 상대 경로, 순서대로."""
+    top = os.path.realpath(root)
+    base, out = cwd, []
+
+    def add(t):
+        if not t or t.startswith(("/dev/", "$")) or "$" in t:
+            return
+        p = os.path.normpath(os.path.join(base, os.path.expanduser(t)))
+        rp = os.path.realpath(p)
+        if rp.startswith(top + "/"):
+            rel = os.path.relpath(rp, top)
+            if rel not in out:
+                out.append(rel)
+
+    for part in _simple_parts(without_heredocs(cmd)):
+        w = _words(part)
+        w0 = w[0].lstrip("(") if w else ""
+        if w0 == "cd" and len(w) > 1 and not w[-1].startswith("-") and "$" not in w[-1]:
+            base = os.path.normpath(os.path.join(base, os.path.expanduser(w[-1])))
+            continue
+        for m in re.finditer(r"(?:&>>?|\d*>>?)(?!&)\|?\s*([^\s;&|<>()'\"]+)", part):
+            add(m.group(1))
+        if w0 == "tee":
+            for x in w[1:]:
+                if not x.startswith("-"):
+                    add(x)
+    return out[:20]
+
+
 ENV_NAMES = re.compile(r"""process\.env\.([A-Za-z_]\w*)|process\.env\[['"](\w+)['"]\]|"""
                        r"""os\.environ(?:\.get\(|\[)\s*['"](\w+)['"]|os\.getenv\(\s*['"](\w+)['"]""")
 
@@ -2815,6 +3019,17 @@ def _shell_body(path):
         return ""
 
 
+def changes_folder(cmd):
+    """A line that moves its own shell to another folder (not inside a script or ( ... )).
+    제 셸을 다른 폴더로 옮기는 줄 (스크립트나 ( ... ) 안이 아니라)."""
+    for part in _simple_parts(_unquoted(without_heredocs(cmd.strip()))):
+        w = _words(part)
+        w = w[1:] if w[:1] == ["{"] else w
+        if w and w[0] in ("cd", "pushd", "popd"):
+            return True
+    return False
+
+
 def same_path_on(node, root):
     """True when node's copy of root has a link at root's own path: scripts that name it run there unchanged.
     node 의 root 사본이 root 와 같은 경로에 링크를 가졌으면 True: 그 경로를 적은 스크립트가 거기서 그대로 돈다."""
@@ -2832,7 +3047,7 @@ def _outside(m_path, same):
     return not (p == top or p.startswith(top + "/") or p == same or p.startswith(same.rstrip("/") + "/"))
 
 
-def here_only(cmd, cwd, root, project_settings=None, _depth=0, node=None):
+def here_only(cmd, cwd, root, project_settings=None, _depth=0, node=None, _child=False, follow=False):
     """Why a line in a folder given to a worker has to run on this Mac, or None. Only what a worker cannot do the
     same: background jobs, git and logins, this Mac's own sessions and windows, paths outside the folder or with
     $HOME/$TMPDIR, scripts that name this Mac's paths, more ignored files than a line takes along.
@@ -2843,14 +3058,31 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0, node=None):
     same = root if node and same_path_on(node, root) else None
     if runs_in_background(s):
         return _("it runs in the background")
+    if follow and not _child:
+        # what comes after a cd is judged from the folder it moves to / cd 뒤의 것은 옮겨 간 폴더에서 따진다
+        mv = moves_to(s, cwd)
+        if mv and mv[0] is None:
+            return _("it changes folder")
+        if mv and mv[1].strip():
+            why = here_only(mv[1], mv[0], root, project_settings, _depth, node, False, True)
+            if why:
+                return why
     if re.search(r"\$\{?(HOME|TMPDIR)\b", s):
         return _("it names a path on this Mac")
     for part in _simple_parts(_unquoted(without_heredocs(s))):
         w = _words(part)
+        w = w[1:] if w[:1] == ["{"] else w
         if not w:
             continue
         w0 = w[0].lstrip("({")
         if w0 in ("cd", "pushd", "popd"):
+            # Claude Code stays in the folder a line ends in; a script or ( ... ) changes only its own, and run
+            # follows the folder a line ends in there (follow). Home and the last folder are this Mac's own
+            # Claude Code 는 줄이 끝난 폴더에 머문다. 스크립트나 ( ... ) 는 제 폴더만 바꾸고, run 은 거기서 줄이 끝난
+            # 폴더를 따라간다 (follow). 홈과 직전 폴더는 이 Mac 의 것
+            to = [x for x in w[1:] if not x.startswith("-")]
+            if w0 == "cd" and to and w[-1] != "-" and (_child or follow or part.lstrip().startswith("(")):
+                continue
             return _("it changes folder")
         if w0 in THIS_MAC or w0 in HERE_TOOLS or w0 == "open":
             return _("it uses this Mac's own logins, sessions or windows (%s)", w0)
@@ -2871,7 +3103,7 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0, node=None):
             return _("it serves the files as they are edited here")
         body = package_script(w, cwd, root)
         if body:
-            why = here_only(body, cwd, root, project_settings, _depth + 1, node) if _depth < 3 else \
+            why = here_only(body, cwd, root, project_settings, _depth + 1, node, True) if _depth < 3 else \
                 _("it runs a script that runs a script")
             if why:
                 return why
@@ -2898,7 +3130,8 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0, node=None):
             m = next((x for x in SHELL_PATH.finditer(body) if _outside(x.group(1), same)), None)
             if m:
                 return _("its script names a path on this Mac (%s)", m.group(1)[:60])
-            why = here_only(body, cwd, root, project_settings, _depth + 1, node) if _depth < 2 else \
+            why = here_only(body, cwd, root, project_settings, _depth + 1, node,
+                            _child or uw[0] not in ("source", ".")) if _depth < 2 else \
                 _("it runs a script that runs a script")
             if why:
                 return why
@@ -3024,6 +3257,15 @@ def assigned_needs(cmd, cwd, root, project_settings=None, env=None, _depth=0, no
         d = os.path.dirname(f)
         if d and f.endswith(SCRIPT_EXT + (".sh",)) and (d + "/") not in NEVER_SEND_PATHS and d not in NEVER_SEND_PATHS:
             back = sorted(set(back) | {d})
+    # what comes after a cd, from the folder it moves to / cd 뒤의 것은 옮겨 간 폴더에서
+    mv = moves_to(cmd, cwd)
+    if mv and mv[0] and mv[1].strip():
+        sub = assigned_needs(mv[1], mv[0], root, project_settings, env, _depth, node)
+        j["tools"] = list(dict.fromkeys(list(j["tools"]) + sub["tools"]))
+        j["files"] = list(j["files"]) + sub["files"]
+        files, seen = files + sub["files"], seen + sub["mirror"]
+        back = sorted(set(back) | set(sub["back"]))
+        ports += [p for p in sub["ports"] if p not in ports]
     # the ignored folders it uses: what was deleted here goes there too / 쓰는 무시된 폴더: 여기서 지운 것은 거기서도
     mirror = sorted(set(back) | set(seen))
     return {"tools": j["tools"], "files": sorted(set(j["files"]) | set(files)), "back": back, "ports": ports,

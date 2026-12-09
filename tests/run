@@ -538,9 +538,35 @@ check "hook: a shell script is judged by its lines: one that names this Mac's pa
 mkdir -p sub; echo '{"scripts":{"srv":"vite","ship":"vitest run && wrangler deploy","ok":"vitest run","api":"wrangler dev"}}' > sub/package.json
 o1=$(ah 'npm run srv' "$P/sub"); o2=$(ah 'npm run ship' "$P/sub"); o3=$(ah 'npm run ok' "$P/sub"); o4=$(ah 'npx wrangler dev' "$P/sub")
 o5=$(ah 'npx vite --port 5999')
-check "hook: a package script is judged by its body (a deploy stays); a dev server stays, as the copy follows edits only per line" \
-  "[ -z \"\$o1\$o2\$o4\$o5\" ] && echo \"\$o3\" | grep -q 'run -c'"
+o6=$(ah 'date >/dev/null; cd sub && npm run ship')
+check "hook: a package script is judged by its body (a deploy stays, behind a cd too); a dev server stays, as the copy follows edits only per line" \
+  "[ -z \"\$o1\$o2\$o4\$o5\$o6\" ] && echo \"\$o3\" | grep -q 'run -c'"
 rm -rf sub
+printf 'cd src\nnode home.js incd\n' > src/cd.sh; chmod +x src/cd.sh; git add -A >/dev/null 2>&1
+o1=$(ah './src/cd.sh'); out=$("$S" run -c './src/cd.sh' 2>&1)
+check "hook: a cd inside a script moves only the script: it goes, and runs there" \
+  "echo \"\$o1\" | grep -q 'run -c' && echo \"\$out\" | grep -q \"home=$T/home_1 arg=incd\""
+o1=$(ah 'date >/dev/null; cd src && node home.js mid')
+out=$(eval "$o1" 2>&1; echo "at=$(pwd -P)")
+check "hook: a line that moves to another folder goes, and this shell moves where it ended there" \
+  "echo \"\$o1\" | grep -q 'run --where' && echo \"\$out\" | grep -q \"home=$T/home_1 arg=mid\" && echo \"\$out\" | grep -q \"at=$(pwd -P)/src\$\""
+mkdir -p .hivemux/work/c && echo 'console.log("v1")' > .hivemux/work/c/v.mjs
+o1=$(ah 'date >/dev/null; cd .hivemux/work/c && node v.mjs')
+out1=$(eval "$o1" 2>&1; echo "at=$(pwd -P)"); echo 'console.log("v2")' > .hivemux/work/c/v.mjs; out2=$(eval "$o1" 2>&1)
+check "hook: an ignored script after a cd goes along, as it is now" \
+  "echo \"\$o1\" | grep -q 'run --where' && echo \"\$out1\" | grep -q '^v1' && echo \"\$out1\" | grep -q \"at=$(pwd -P)/.hivemux/work/c\$\" && echo \"\$out2\" | grep -q '^v2'"
+printf 'stale\ndone\n' > .hivemux/work/a/bg.txt
+o1=$(ah '(node src/home.js bg > .hivemux/work/a/bg.txt 2>&1; echo done >> .hivemux/work/a/bg.txt) > /dev/null 2>&1 &
+for i in $(seq 1 120); do grep -q done .hivemux/work/a/bg.txt 2>/dev/null && break; sleep 0.25; done; cat .hivemux/work/a/bg.txt')
+out=$(eval "$o1" 2>&1)
+check "hook: what a line sends to the background goes there; the wait for its file stays here and sees it, not an earlier run's" \
+  "echo \"\$o1\" | grep -q \"run -c '(node src/home.js bg\" && echo \"\$o1\" | grep -q '^for i in' && echo \"\$out\" | grep -q \"home=$T/home_1 arg=bg\" && echo \"\$out\" | grep -q '^done\$' && ! echo \"\$out\" | grep -q stale"
+rm -f .hivemux/work/a/live.txt
+"$S" run -c 'node src/home.js live > .hivemux/work/a/live.txt; node src/idle.js swarm-live-idle' >/dev/null 2>&1 & lp=$!
+for i in $(seq 1 80); do grep -q 'arg=live' .hivemux/work/a/live.txt 2>/dev/null && break; sleep 0.25; done
+check "run: a file the line writes into comes here while the job still runs there" \
+  "grep -q \"home=$T/home_1 arg=live\" .hivemux/work/a/live.txt && kill -0 $lp 2>/dev/null"
+kill -TERM $lp 2>/dev/null; upto 20 $lp
 check "deny rules see through wrappers again (nice -n 5, sudo -u x env A=1)" \
   "[ \"\$(PYTHONPATH=$HERE/../lib python3 -c 'import swarm_common as C; print(C._bare(\"nice -n 5 npm test\") + \"|\" + C._bare(\"sudo -u x env A=1 ls\"))')\" = 'npm test|ls' ]"
 "$S" run -c 'node src/idle.js swarm-assign-idle' >/dev/null 2>&1 & ip=$!
@@ -1067,6 +1093,30 @@ hs = load("hs", sys.argv[1]); a = load("agent", sys.argv[3]); R = os.path.realpa
 def expect(name, ok):
     if not ok:
         bad.append(name)
+bl = "rm -f f; export A=1; S=/tmp/x; (node a.js > l 2>&1; echo FIN > f) >/dev/null 2>&1 &\nuntil [ -f f ]; do sleep 1; done"
+it = C.background_items(bl)
+expect("background parts: found with their redirects; none inside loops, case or { }; here-documents are input",
+       [bl[a:b] for a, b in it] == ["(node a.js > l 2>&1; echo FIN > f) >/dev/null 2>&1"] and
+       C.background_items("node a 2>&1 & node b & wait") is not None and len(C.background_items("node a 2>&1 & node b & wait")) == 2 and
+       C.background_items("for i in 1 2; do node x & done") is None and C.background_items("{ node a; } &") is None and
+       C.background_items("case x in a) y & ;; esac") is None and C.background_items("cat <<E\na & b\nE\nls") == [] and
+       C.background_items("echo x >&2; foo &>/dev/null") == [] and
+       [t[a:b] for t in ["rm x && (nohup ./r.sh > o 2>&1 &) ; sleep 2"] for a, b in C.background_items(t)] == ["nohup ./r.sh > o 2>&1"])
+expect("the first cd of the line itself: where it moves and what follows; not plain is unknown",
+       C.moves_to("date; cd sub && npm run x", "/r") == ("/r/sub", " npm run x") and C.moves_to("(cd x; a); b", "/r") is None and
+       C.moves_to("cd $S && a", "/r") == (None, None) and C.moves_to('echo "cd x"', "/r") is None)
+expect("files a line empties as it starts them, not those it adds to",
+       C.truncated_targets("(node a > c.txt 2>&1; echo done >> c.txt) > /dev/null 2>&1") == ["c.txt"] and
+       C.truncated_targets("node a &> all.log | tee o.txt | tee -a k.txt; cd x; echo > no") == ["all.log", "o.txt"])
+expect("variables the line sets go with a part that uses them", C.set_before("S=/tmp/x; export A=1; (node $S/a $A $B) &", "(node $S/a $A $B)") ==
+       [("S", "S=/tmp/x"), ("A", "A=1")])
+expect("files a line writes by name, following its cd", C.written_files("cd build && node x > out.log | tee -a t.txt; echo > /tmp/z; echo > ../top", R, R) ==
+       ["build/out.log", "build/t.txt", "top"])
+expect("a cd inside ( ... ) or a script moves only them; home and the last folder are this Mac's",
+       C.here_only("(cd build && node x)", R, R) is None and C.here_only("cd build && node x", R, R) and
+       C.here_only("cd build && node x", R, R, follow=True) is None and C.here_only("cd && node x", R, R, follow=True) and
+       C.here_only("cd - && node x", R, R, follow=True) and C.here_only("{ cd build; node x; }", R, R) and
+       C.changes_folder("date; cd build && node x") and not C.changes_folder("(cd build && node x)"))
 expect("cargo fix and clippy --fix stay here even in git (no .git in a copy), unless --allow-no-vcs",
        C.stays_here("cargo clippy --fix --allow-dirty", {}, R, R) and C.stays_here("cargo fix", {}, R, R) and
        not C.stays_here("cargo clippy --fix --allow-no-vcs", {}, R, R) and not C.stays_here("npx jest -u", {}, R, R))
