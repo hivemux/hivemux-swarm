@@ -552,7 +552,7 @@ check "hook: a line that moves to another folder goes, and this shell moves wher
   "echo \"\$o1\" | grep -q 'run --where' && echo \"\$out\" | grep -q \"home=$T/home_1 arg=mid\" && echo \"\$out\" | grep -q \"at=$(pwd -P)/src\$\""
 mkdir -p .hivemux/work/c && echo 'console.log("v1")' > .hivemux/work/c/v.mjs
 o1=$(ah 'date >/dev/null; cd .hivemux/work/c && node v.mjs')
-out1=$(eval "$o1" 2>&1; echo "at=$(pwd -P)"); echo 'console.log("v2")' > .hivemux/work/c/v.mjs; out2=$(eval "$o1" 2>&1)
+out1=$(eval "$o1" 2>&1; echo "at=$(pwd -P)"); echo 'console.log("v2") // a size of its own: an edit in the same second is told by its size' > .hivemux/work/c/v.mjs; out2=$(eval "$o1" 2>&1)
 check "hook: an ignored script after a cd goes along, as it is now" \
   "echo \"\$o1\" | grep -q 'run --where' && echo \"\$out1\" | grep -q '^v1' && echo \"\$out1\" | grep -q \"at=$(pwd -P)/.hivemux/work/c\$\" && echo \"\$out2\" | grep -q '^v2'"
 printf 'stale\ndone\n' > .hivemux/work/a/bg.txt
