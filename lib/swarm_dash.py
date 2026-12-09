@@ -341,6 +341,23 @@ def sky(p, width, t, h=5):
 
 
 # ---------------------------------------------------------------------------- live loop / 실시간
+def hidden_in_tmux():
+    """True when this pane runs in tmux and its window is on no screen (another window of its session is shown,
+    or no terminal is attached to the session). Nothing then sees the frames, and tmux still has to read each one.
+    tmux 안에서 이 칸의 창이 어느 화면에도 없을 때 (같은 세션의 다른 창이 보이거나, 세션에 붙은 터미널이 없다).
+    그때는 아무도 프레임을 보지 않는데 tmux 는 프레임마다 읽어야 한다."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane or not os.environ.get("TMUX"):
+        return False
+    try:
+        r = subprocess.run(["tmux", "display-message", "-p", "-t", pane, "#{window_active} #{session_attached}"],
+                           capture_output=True, text=True, timeout=2, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    v = r.stdout.split()
+    return r.returncode == 0 and len(v) == 2 and (v[0] != "1" or v[1] == "0")
+
+
 def live(ask, node_state):
     """Drawn over itself in one write per frame (synchronized output where the terminal has it, no line wrap), so it
     does not flicker; the terminal is put back on q, Esc, Ctrl-C, SIGTERM and SIGHUP, and the last frame (without the
@@ -367,9 +384,21 @@ def live(ask, node_state):
     tty.setcbreak(fd)
     out.write("\033[?1049h\033[?25l\033[?7l\033[2J")
     st, got, t0, size = None, 0.0, time.time(), None
+    hidden, looked = False, 0.0
     try:
         while True:
             now = time.time()
+            if now - looked >= 1.0:
+                looked = now
+                if hidden_in_tmux() != hidden:
+                    hidden = not hidden
+                    if not hidden:
+                        got, size = 0.0, None      # on a screen again: read the status and draw it whole / 다시 화면에: 상태를 읽고 통째로 그린다
+            if hidden:                             # no drawing, no asking, while no screen shows it / 화면에 없는 동안은 그리지도 묻지도 않는다
+                r, _x, _x = select.select([fd], [], [], 1.0)
+                if r and os.read(fd, 16)[:1] in (b"q", b"Q", b"\x1b", b"\x03"):
+                    break
+                continue
             if now - got >= 1.0:
                 st = ask("status") or st
                 got = now
