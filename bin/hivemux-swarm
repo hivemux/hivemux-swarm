@@ -1890,7 +1890,10 @@ def cmd_office(argv):
             cap = float(n.get("cpu_cap") or m.get("cores") or 0)
             annexes.append({"id": n["name"], "name": n["name"], "on": k != "bad",
                             "load": round(min(1.0, max(0.0, float(n.get("cpu_used") or 0) / cap)), 2) if cap else 0.0,
-                            "jobs": len(n.get("jobs") or []), "note": str(note)[:80]})
+                            "jobs": len(n.get("jobs") or []), "note": str(note)[:80],
+                            # a bigger Mac (12 cores or more) gets two storeys, its machines upstairs
+                            # 큰 Mac (코어 12개 이상) 은 2층: 위층이 기계실
+                            "floors": 2 if int(m.get("cores") or 0) >= 12 else 1})
         for j in st.get("jobs") or []:   # a scheduler from before 0.1.6 says no jobs here / 0.1.6 전 배정 담당은 없다
             if j.get("node") and j["node"] != "master" and j.get("pane"):
                 away.append({"pane": j["pane"], "annex": j["node"], "what": (j.get("cmd") or "")[:80],
