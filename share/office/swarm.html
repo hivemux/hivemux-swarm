@@ -94,7 +94,9 @@ main { max-width: 1440px; margin: 0 auto; padding: 18px 28px 40px; display: flex
 .link.ok, .link.busy { stroke: var(--ok); } .link.setup { stroke: var(--honey); } .link.warn { stroke: var(--warn); }
 .link.bad { stroke: var(--bad-line); stroke-dasharray: 5 7; }
 .link.idle { stroke: var(--faint); stroke-dasharray: 3 6; }
-.flow { fill: none; stroke: var(--run); stroke-width: 5; stroke-linecap: round; stroke-dasharray: .1 22; animation: flow 1.2s linear infinite; }
+/* in steps, ten a second: an SVG stroke is painted again on every step, so not sixty times a second
+   한 단계씩 초당 열 번: SVG 선은 단계마다 다시 칠해지므로 초당 육십 번은 하지 않는다 */
+.flow { fill: none; stroke: var(--run); stroke-width: 5; stroke-linecap: round; stroke-dasharray: .1 22; animation: flow 1.2s steps(12) infinite; }
 @keyframes flow { to { stroke-dashoffset: -22.1; } }
 .hexw { stroke-width: 2; }
 .hexw.ok, .hexw.busy { fill: var(--ok-bg); stroke: var(--ok); } .hexw.setup { fill: var(--honey-bg); stroke: var(--honey); }
@@ -505,6 +507,7 @@ function render() {
 }
 // the times go on between messages / 메시지 사이에도 시간이 흐른다
 setInterval(() => {
+  if (document.hidden) return;   // nobody sees it / 아무도 보지 않는다
   const dt = (Date.now() - AT) / 1000;
   for (const el of document.querySelectorAll('[data-since]')) el.textContent = ago(+el.dataset.since + dt);
 }, 1000);
