@@ -1869,7 +1869,7 @@ class Daemon:
                 return None
             job = {"id": msg["id"], "node": node.name, "root": root, "project": msg.get("project", ""), "key": key,
                    "kind": msg["kind"], "t": time.time(), "ports": set(), "cmd": msg["cmd"][:200],
-                   "waited": time.time() - p.t}
+                   "waited": time.time() - p.t, "pane": str(msg.get("pane") or "")[:16]}
             return await self._ready(node, why, msg, w, r, job, root, settings, est)
         except BaseException:
             # leaving by an error or a cancel: whatever was reserved goes back (twice is harmless)
@@ -2263,6 +2263,11 @@ class Daemon:
                            "why": {k: str(swarm_i18n.en(v)) for k, v in getattr(p, "why", {}).items()},
                            "why_text": {k: str(v) for k, v in getattr(p, "why", {}).items()}} for p in self.queue],
                 "ports": {str(k): {"node": v[0], "owner": v[1]} for k, v in self.ports.items()},
+                # what runs where, and the tmux pane it came from (hivemux's office sends that Claude's bee there)
+                # 무엇이 어디서 도는지와 그것이 나온 tmux 창 (hivemux 사무실이 그 Claude 의 벌을 거기로 보낸다)
+                "jobs": [{"id": j["id"], "node": j["node"], "root": j["root"], "project": j["project"], "kind": j["kind"],
+                          "cmd": j["cmd"][:120], "since": round(time.time() - j["t"]), "pane": j.get("pane", "")}
+                         for j in self.jobs.values()],
                 "specs": self.specs}
 
 

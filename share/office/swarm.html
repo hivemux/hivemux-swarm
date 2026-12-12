@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hivemux swarm</title>
+<style>
+/* The swarm page of hivemux's office: hivemux shows it under the office's own bar, in a frame with no network, and
+   hands it what `hivemux-swarm office` printed as `data` (a message {type: "hivemux", data, lang, dark}), again every
+   few seconds. It only shows: every computer, what runs where, the folders given to workers, the queue and the ports.
+   The look is the office's team page (hivemux share/office/team.html): the same paper, cards and words.
+   hivemux 사무실의 swarm 페이지: hivemux 가 사무실 자체 막대 아래, 네트워크가 없는 프레임에 띄우고, `hivemux-swarm
+   office` 가 낸 것을 `data` 로 (메시지 {type: "hivemux", data, lang, dark}) 몇 초마다 다시 준다. 보여 주기만 한다:
+   모든 컴퓨터, 무엇이 어디서 도는지, 일꾼에 맡긴 폴더, 대기열, 포트. 모양은 사무실의 팀 페이지 (hivemux
+   share/office/team.html) 를 따른다: 같은 종이, 카드, 낱말. */
+:root {
+  --bg: #f5f3ee; --panel: #ffffff; --soft: #faf8f3; --soft2: #f3efe6; --line: #e6e1d6; --line2: #f0ebe0; --edge: #d9d3c5;
+  --fg: #1b1f27; --fg2: #3a4252; --muted: #5f6675;
+  --run: #1f6fd1; --run-fg: #1f5fb0; --run-bg: #e6f0fb;
+  --wait: #c26a00; --wait-fg: #8a5a00; --wait-bg: #fdf1d8;
+  --done: #1a7f55; --done-fg: #146b47; --done-bg: #e3f3ec; --sleep: #8b94a5; --sleep-bar: #c9d2de;
+  --alert: #b3261e; --alert-line: #e7b3ad; --honey: #f2b632; --near: #e0a000; --over: #d9822b;
+  --shade: rgba(27,31,39,.08);
+  --f-body: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  --f-mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+/* dark: the same warm paper at night; the office says which (dark), else the Mac does
+   다크: 밤의 같은 따뜻한 종이. 사무실이 알려 주고 (dark), 아니면 Mac 설정을 따른다 */
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #13120f; --panel: #1c1b17; --soft: #22211c; --soft2: #2a2822; --line: #34312a; --line2: #2b2923; --edge: #4a463d;
+  --fg: #ece8df; --fg2: #cdc7ba; --muted: #a39d90;
+  --run: #4f9cf0; --run-fg: #8cc4ff; --run-bg: #1a2a3e; --wait: #f0a030; --wait-fg: #f5c45a; --wait-bg: #342910;
+  --done: #3ecf8e; --done-fg: #6fdcaa; --done-bg: #15301f; --sleep: #7d8696; --sleep-bar: #4a5160;
+  --alert: #ff8a75; --alert-line: #6b3a32; --near: #e8b33a; --over: #f08a4b; --shade: rgba(0,0,0,.35); color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #13120f; --panel: #1c1b17; --soft: #22211c; --soft2: #2a2822; --line: #34312a; --line2: #2b2923; --edge: #4a463d;
+  --fg: #ece8df; --fg2: #cdc7ba; --muted: #a39d90;
+  --run: #4f9cf0; --run-fg: #8cc4ff; --run-bg: #1a2a3e; --wait: #f0a030; --wait-fg: #f5c45a; --wait-bg: #342910;
+  --done: #3ecf8e; --done-fg: #6fdcaa; --done-bg: #15301f; --sleep: #7d8696; --sleep-bar: #4a5160;
+  --alert: #ff8a75; --alert-line: #6b3a32; --near: #e8b33a; --over: #f08a4b; --shade: rgba(0,0,0,.35); color-scheme: dark }
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--fg); font: 14px/1.5 var(--f-body); min-height: 100vh; }
+html:lang(ko) body { word-break: keep-all; }
+code, .mono { font-family: var(--f-mono); font-size: 12px; }
+.muted { color: var(--muted); }
+
+.titlerow { padding: 20px 28px 12px; border-bottom: 1px solid var(--line); max-width: 1440px; margin: 0 auto; }
+.titlerow h1 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -.01em; line-height: 1.25; }
+.titlerow p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+main { max-width: 1440px; margin: 0 auto; padding: 22px 28px 40px; }
+.cols { display: grid; gap: 20px; align-items: start; grid-template-columns: minmax(0, 1fr) minmax(280px, 380px); }
+@media (max-width: 960px) { .cols { grid-template-columns: minmax(0, 1fr); } }
+.col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.sec { margin: 0; height: 20px; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; color: var(--muted); letter-spacing: .02em; white-space: nowrap; min-width: 0; }
+.sec em { font-style: normal; margin-left: auto; font-weight: 500; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.sec + .card, .card + .sec { margin-top: 0; }
+.gap { height: 10px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; min-width: 0; }
+.pad { padding: 16px; }
+.grid { display: grid; gap: 10px; align-items: start; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+@media (max-width: 640px) { .titlerow { padding: 16px 16px 10px; } main { padding: 18px 16px 48px; } .grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* a computer / 컴퓨터 */
+.node { display: flex; flex-direction: column; gap: 8px; padding: 14px; }
+.node.bad { border-color: var(--alert-line); }
+.node.warn { border-color: var(--wait); }
+.nh { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.nh b { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.nh .tag { font-size: 11px; font-weight: 700; color: var(--muted); background: var(--soft2); border-radius: 999px; padding: 1px 8px; white-space: nowrap; }
+.st { margin-left: auto; font-size: 12px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.st.busy { color: var(--run-fg); } .st.ok { color: var(--done-fg); } .st.warn, .st.setup { color: var(--wait-fg); } .st.bad { color: var(--alert); }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; background: var(--sleep); }
+.dot.busy { background: var(--run); } .dot.ok { background: var(--done); } .dot.warn, .dot.setup { background: var(--wait); } .dot.bad { background: transparent; box-shadow: inset 0 0 0 2px var(--alert); }
+.why { font-size: 12px; color: var(--alert); overflow-wrap: anywhere; }
+.meter { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 12px; }
+.meter > span:first-child { color: var(--muted); font-weight: 600; }
+.meter .v { font: 11px var(--f-mono); color: var(--muted); white-space: nowrap; }
+.bar { height: 6px; border-radius: 3px; background: var(--soft2); overflow: hidden; }
+.bar i { display: block; height: 100%; border-radius: 3px; background: var(--done); }
+.bar i.near { background: var(--near); } .bar i.over { background: var(--over); }
+.facts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); }
+.list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.list li { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12.5px; }
+.list li code { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+.list li .p { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
+.list li .t { font: 11px var(--f-mono); color: var(--muted); white-space: nowrap; }
+.list li.run code::before { content: "▸ "; color: var(--run); }
+.list li .s { margin-left: auto; font-size: 12px; white-space: nowrap; color: var(--muted); }
+.list li .s.w { color: var(--wait-fg); } .list li .s.b { color: var(--alert); } .list li .s.g { color: var(--done-fg); }
+.sub { font-size: 12px; font-weight: 700; color: var(--muted); margin-top: 2px; }
+.rows { display: flex; flex-direction: column; }
+.rows > div { display: flex; align-items: baseline; gap: 10px; padding: 10px 16px; border-top: 1px solid var(--line2); min-width: 0; font-size: 13px; }
+.rows > div:first-child { border-top: 0; }
+.rows .f { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.rows .f small { display: block; font: 11px var(--f-mono); color: var(--muted); font-weight: 400; overflow: hidden; text-overflow: ellipsis; }
+.rows .r { white-space: nowrap; color: var(--muted); font-size: 12px; text-align: right; }
+.rows .r b { color: var(--fg); font-weight: 600; }
+.rows .why { white-space: normal; }
+.empty { padding: 14px 16px; color: var(--muted); font-size: 13px; }
+.off { padding: 18px; display: flex; flex-direction: column; gap: 6px; }
+.off b { font-size: 15px; }
+</style>
+</head>
+<body>
+<div class="titlerow"><h1 id="h1">Swarm</h1><p id="sum"></p></div>
+<main id="main"><p class="muted" id="wait"></p></main>
+<script>
+'use strict';
+let L = (navigator.language || 'en').slice(0, 2), D = null;
+const tr = (ko, en) => (L === 'ko' ? ko : en);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const num = x => (Math.round(x * 10) / 10).toString();
+// how long, as people say it / 얼마나 오래, 사람이 말하듯
+function ago(s) {
+  s = Math.max(0, Math.round(+s || 0));
+  if (s < 60) return tr(`${s}초`, `${s}s`);
+  const m = Math.floor(s / 60);
+  if (m < 60) return tr(`${m}분`, `${m}m`);
+  const h = Math.floor(m / 60);
+  return tr(`${h}시간 ${m % 60}분`, `${h}h ${m % 60}m`);
+}
+// a folder as people know it: its name; a worktree of a project with the project's (shop/dev2)
+// 사람이 아는 폴더 이름: 폴더 이름. 프로젝트의 워크트리는 프로젝트 이름과 함께 (shop/dev2)
+function folder(root) {
+  root = String(root || '');
+  for (const mid of ['/.hivemux/worktrees/', '/.claude/worktrees/']) {
+    const i = root.lastIndexOf(mid);
+    if (i >= 0) return root.slice(0, i).split('/').pop() + '/' + root.split('/').pop();
+  }
+  return root.split('/').pop() || root;
+}
+// a copy's or an install's state as people read it (the scheduler's own words for a failure first)
+// 사본이나 설치 상태를 사람이 읽는 말로 (실패는 배정 담당이 쓴 말을 먼저)
+function stateWord(s, texts) {
+  s = s || 'starting';
+  if (texts && texts[s]) return texts[s];
+  if (s.startsWith('failed: ')) return tr('실패: ', 'failed: ') + s.slice(8);
+  return ({ ready: tr('준비됨', 'ready'), preparing: tr('준비 중', 'preparing'), occupied: tr('다른 것이 쓰는 중', 'occupied'),
+    'deps changed': tr('의존성 바뀜', 'deps changed'), starting: tr('시작 중', 'starting'), queued: tr('차례 기다림', 'queued'),
+    installing: tr('설치 중', 'installing'), done: tr('설치됨', 'done') })[s] || s;
+}
+const tone = s => (s || '').startsWith('failed') || s === 'occupied' ? 'b' : s === 'ready' || s === 'done' ? 'g' : 'w';
+// a computer's state, as `hivemux swarm status` says it (node_state) / 컴퓨터 상태, `hivemux swarm status` 와 같게
+function nodeState(n, jobs) {
+  const m = n.m || {};
+  if (!n.connected || !Object.keys(m).length) return ['bad', tr('닿지 않음', 'unreachable')];
+  const states = [...Object.values(n.ready || {}), ...Object.values(n.installing || {})].map(s => s || 'starting');
+  if (states.some(s => s.startsWith('failed') || s === 'occupied')) return ['warn', tr('살펴볼 것 있음', 'needs a look')];
+  if (states.some(s => s !== 'ready' && s !== 'done')) return ['setup', tr('설정 중', 'setting up')];
+  if (jobs.length || (n.jobs || []).length) return ['busy', tr('실행 중', 'running')];
+  return ['ok', tr('준비됨', 'ready')];
+}
+function meter(label, used, cap, total, unit) {
+  const p = total > 0 ? Math.min(100, used / total * 100) : 0, c = cap > 0 && used > cap ? 'over' : cap > 0 && used > cap * .85 ? 'near' : '';
+  return `<div class="meter"><span>${esc(label)}</span><div class="bar" role="img" aria-label="${esc(label)} ${num(used)}/${num(total)}"><i class="${c}" style="width:${p.toFixed(1)}%"></i></div>`
+    + `<span class="v">${num(used)}${unit} / ${num(cap)}${unit} · ${tr('전체', 'of')} ${num(total)}${unit}</span></div>`;
+}
+function nodeCard(n, jobs) {
+  const [k, word] = nodeState(n, jobs), m = n.m || {}, name = n.master ? tr('이 Mac', 'This Mac') : n.name;
+  let h = `<section class="card node ${k}" aria-label="${esc(name)}"><div class="nh"><span class="dot ${k}"></span><b>${esc(name)}</b>`
+    + (n.master ? `<span class="tag">${tr('마스터', 'master')}</span>` : '') + `<span class="st ${k}">${esc(word)}</span></div>`;
+  if (k === 'bad') {
+    h += `<div class="why">${esc(n.problem_text || n.problem || tr('연결 안 됨', 'not connected'))}</div>`;
+    if (n.host) h += `<div class="facts"><span class="mono">${esc(n.host)}</span></div>`;
+    return h + '</section>';
+  }
+  h += meter('CPU', n.cpu_used || 0, n.cpu_cap || 0, m.cores || 0, '');
+  h += meter(tr('메모리', 'Memory'), n.mem_used || 0, n.mem_cap || 0, m.mem_total || 0, 'G');
+  const facts = [tr(`디스크 ${Math.round(m.disk_free || 0)}GB 남음`, `${Math.round(m.disk_free || 0)} GB disk free`)];
+  if (!n.master) {
+    const alive = (n.conns || []).filter(c => c.alive).length;
+    facts.push(tr(`ssh 연결 ${alive}`, `${alive} ssh link${alive === 1 ? '' : 's'}`));
+    if (n.docker) facts.push('Docker ' + n.docker);
+    if ((n.missing || []).length) facts.push(tr(`없는 도구 ${n.missing.length}개 (필요할 때 설치)`, `${n.missing.length} tools not there yet (installed when needed)`));
+  }
+  h += `<div class="facts">${facts.map(f => `<span>${esc(f)}</span>`).join('')}</div>`;
+  // what runs there: the commands when the scheduler says them, else how many / 거기서 도는 것: 명령을 알면 명령, 아니면 개수
+  if (jobs.length) h += `<div class="sub">${tr('도는 작업', 'Running')}</div><ul class="list">` + jobs.map(j =>
+    `<li class="run"><code title="${esc(j.cmd)}">${esc(j.cmd)}</code><span class="p">${esc(folder(j.root) || j.project)}</span><span class="t">${esc(ago(j.since))}</span></li>`).join('') + '</ul>';
+  else if ((n.jobs || []).length) h += `<div class="sub">${tr(`도는 작업 ${n.jobs.length}개`, `${n.jobs.length} running`)}</div>`;
+  const copies = Object.entries(n.ready || {}).filter(([, s]) => s !== 'ready');
+  if (copies.length) h += `<div class="sub">${tr('사본', 'Copies')}</div><ul class="list">` + copies.map(([r, s]) =>
+    `<li><code title="${esc(r)}">${esc(folder(r))}</code><span class="s ${tone(s)}">${esc(stateWord(s, n.ready_text))}</span></li>`).join('') + '</ul>';
+  const inst = Object.entries(n.installing || {}).filter(([, s]) => s !== 'done');
+  if (inst.length) h += `<div class="sub">${tr('도구 설치', 'Installing')}</div><ul class="list">` + inst.map(([t, s]) =>
+    `<li><code>${esc(t)}</code><span class="s ${tone(s)}">${esc(stateWord(s, n.installing_text))}</span></li>`).join('') + '</ul>';
+  return h + '</section>';
+}
+function render() {
+  if (!D) return;
+  document.documentElement.lang = L;
+  document.title = tr('swarm 현황', 'swarm status');
+  const main = document.getElementById('main'), sum = document.getElementById('sum');
+  if (!D.running) {
+    const ws = D.workers || [];
+    sum.textContent = tr(`일꾼 ${ws.length}대`, `${ws.length} worker${ws.length === 1 ? '' : 's'}`);
+    main.innerHTML = `<div class="card off"><b>${tr('배정 담당이 쉬고 있습니다', 'The scheduler is not running')}</b>`
+      + `<span class="muted">${tr('다음 swarm 명령 때 다시 시작합니다. 그동안 명령은 이 Mac에서 돕니다.', 'It starts again with the next swarm command; until then commands run on this Mac.')}</span>`
+      + (ws.length ? `<div class="facts">${ws.map(w => `<span>${esc(w)}</span>`).join('')}</div>` : '') + '</div>' + folders();
+    return;
+  }
+  const nodes = D.nodes || [], jobs = D.jobs || [], q = D.queue || [];
+  const workers = nodes.filter(n => !n.master), up = workers.filter(n => n.connected && Object.keys(n.m || {}).length).length;
+  const running = jobs.length || nodes.reduce((a, n) => a + (n.jobs || []).length, 0);
+  sum.textContent = [tr(`일꾼 ${workers.length}대 중 ${up}대 연결`, `${up} of ${workers.length} worker${workers.length === 1 ? '' : 's'} connected`),
+    tr(`작업 ${running}개 실행 중`, `${running} job${running === 1 ? '' : 's'} running`), tr(`${q.length}개 대기`, `${q.length} waiting`)].join(' · ');
+  const order = [...nodes].sort((a, b) => (b.master ? 1 : 0) - (a.master ? 1 : 0));
+  let h = `<div class="cols"><div class="col"><h2 class="sec">${tr('컴퓨터', 'Computers')}<em>${tr('CPU와 메모리: 쓰는 양 / 쓸 수 있는 양', 'CPU and memory: used / allowed')}</em></h2>`
+    + `<div class="grid">${order.map(n => nodeCard(n, jobs.filter(j => j.node === n.name))).join('')}</div></div><div class="col">`;
+  h += `<h2 class="sec">${tr('대기열', 'Queue')}<em>${q.length ? '' : tr('없음', 'empty')}</em></h2>`;
+  if (q.length) h += '<div class="card rows">' + q.map(p => {
+    const why = Object.entries(p.why_text || {}).map(([n, w]) => `${n}: ${w}`).join(' · ');
+    return `<div><span class="f"><code>${esc(p.cmd)}</code><small>${esc(String(p.project || '').replace(/-[0-9a-f]{6}$/, ''))}</small>${why ? `<span class="why">${esc(why)}</span>` : ''}</span>`
+      + `<span class="r">${esc(ago(p.wait))}</span></div>`; }).join('') + '</div>';
+  h += folders();
+  const ports = Object.entries(D.ports || {});
+  h += `<div class="gap"></div><h2 class="sec">${tr('이어 준 포트', 'Relayed ports')}<em>${ports.length ? tr('이 Mac의 localhost로', 'on this Mac\'s localhost') : tr('없음', 'none')}</em></h2>`;
+  if (ports.length) h += '<div class="card rows">' + ports.sort((a, b) => +a[0] - +b[0]).map(([p, v]) =>
+    `<div><span class="f mono">localhost:${esc(p)}</span><span class="r"><b>${esc(v.node === 'master' ? tr('이 Mac', 'This Mac') : v.node)}</b></span></div>`).join('') + '</div>';
+  main.innerHTML = h + '</div></div>';
+}
+// the folders given to a worker, and those turned on / 일꾼에 맡긴 폴더와 켠 폴더
+function folders() {
+  const a = Object.entries(D.assignments || {}).filter(([, v]) => v && v.node), on = (D.on || []).filter(r => !(D.assignments || {})[r]);
+  let h = `<div class="gap"></div><h2 class="sec">${tr('폴더', 'Folders')}<em>${a.length || on.length ? '' : tr('맡긴 폴더 없음', 'none given or on')}</em></h2>`;
+  if (!a.length && !on.length) return h;
+  return h + '<div class="card rows">' + a.sort().map(([r, v]) => {
+    const where = v.node === 'master' ? tr('이 Mac에 고정', 'kept on this Mac') : v.node;
+    const st = v.node === 'master' ? '' : v.ready ? tr('준비됨', 'ready') : tr('준비 중', 'preparing');
+    return `<div><span class="f">${esc(folder(r))}<small title="${esc(r)}">${esc(r)}</small></span><span class="r"><b>${esc(where)}</b>${st ? `<br>${esc(st)}${v.auto ? tr(' · 자동 배정', ' · picked by swarm') : ''}` : ''}</span></div>`;
+  }).join('') + on.sort().map(r => `<div><span class="f">${esc(folder(r))}<small title="${esc(r)}">${esc(r)}</small></span><span class="r">${tr('켜짐: 여유 있는 곳으로', 'on: wherever there is room')}</span></div>`).join('') + '</div>';
+}
+addEventListener('message', e => {
+  const m = e.data;
+  if (!m || m.type !== 'hivemux' || typeof m.data !== 'object' || !m.data) return;
+  if (typeof m.lang === 'string') L = m.lang.slice(0, 3);
+  if (typeof m.dark === 'boolean') document.documentElement.dataset.theme = m.dark ? 'dark' : 'light';
+  D = m.data; render();
+});
+document.getElementById('wait').textContent = tr('불러오는 중…', 'Loading…');
+</script>
+</body>
+</html>

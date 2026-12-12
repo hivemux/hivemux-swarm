@@ -664,6 +664,25 @@ check "  ...and on again" "[ \"\$(m1 $DV | cut -f2)\" = on ]"
 out=$(HIVEMUX_SWARM_HOME="$T/no-workers" "$S" menu "$TWP")
 check "menu with no worker: only adding one, in a window, read from the files (no scheduler started)" \
   "[ \"\$out\" = \"\$(printf 'swarm: add a worker…\t-\twindow:%s add' \"$SR\")\" ] && [ ! -e $T/no-workers/data/sock ]"
+# hivemux's office: one JSON object with the nav entry, its page, a building per worker and the Claude whose line runs
+# on one (by its tmux pane); read-only, and with the scheduler off read from the files without starting it
+# hivemux 사무실: 메뉴 항목, 그 페이지, 일꾼마다 건물, 줄이 일꾼에서 도는 Claude (tmux 창으로) 를 JSON 하나로. 읽기만
+# 하고, 배정 담당이 꺼져 있으면 띄우지 않고 파일로 답한다
+(cd "$TWP" && TMUX_PANE=%77 "$S" run --on pc3 -c 'sleep 5' >/dev/null 2>&1) & op=$!
+for i in $(seq 1 30); do "$S" office | grep -q '"%77"' && break; sleep 0.3; done
+"$S" office > "$T/office.json"; orc=$?
+ojs() { python3 -c 'import json, sys; o = json.load(open(sys.argv[1])); sys.exit(not eval(sys.argv[2]))' "$@"; }
+check "office: one JSON object, the nav entry and its page (a file there)" \
+  "[ \$orc = 0 ] && ojs $T/office.json 'o[\"label\"] == \"Swarm\" and o[\"page\"].endswith(\"/share/office/swarm.html\") and __import__(\"os\").path.isfile(o[\"page\"]) and o[\"data\"][\"running\"]'"
+check "  ...a building for each worker, not this Mac, with its load and jobs" \
+  "ojs $T/office.json '{\"pc2\", \"pc3\"} <= {a[\"id\"] for a in o[\"annexes\"]} and \"master\" not in {a[\"id\"] for a in o[\"annexes\"]} and all(0 <= a[\"load\"] <= 1 and a[\"on\"] for a in o[\"annexes\"] if a[\"id\"] in (\"pc2\", \"pc3\")) and [a[\"jobs\"] for a in o[\"annexes\"] if a[\"id\"] == \"pc3\"] == [1]'"
+check "  ...the line's pane is away at the worker running it, with the command; the job keeps its pane" \
+  "ojs $T/office.json '[(x[\"pane\"], x[\"annex\"], x[\"what\"]) for x in o[\"away\"]] == [(\"%77\", \"pc3\", \"sleep 5\")] and [j[\"pane\"] for j in o[\"data\"][\"jobs\"]] == [\"%77\"]'"
+upto 30 $op
+mkdir -p "$T/office-off/config" && printf '[[worker]]\nhost = "x@192.0.2.1"\nname = "far"\n' > "$T/office-off/config/config.toml"
+out=$(HIVEMUX_SWARM_HOME="$T/office-off" "$S" office); orc=$?
+check "office with the scheduler off: still an answer, its workers not on, nothing away, no scheduler started" \
+  "[ \$orc = 0 ] && python3 -c 'import json, sys; o = json.loads(sys.argv[1]); sys.exit(not (o[\"annexes\"][0][\"id\"] == \"far\" and not o[\"annexes\"][0][\"on\"] and o[\"away\"] == [] and not o[\"data\"][\"running\"]))' \"\$out\" && [ ! -e $T/office-off/data/sock ]"
 git worktree remove --force "$DV"
 tidy() { python3 -c 'import importlib.machinery as M, importlib.util as U, sys
 l = M.SourceFileLoader("hs", sys.argv[1]); m = U.module_from_spec(U.spec_from_loader("hs", l)); l.exec_module(m); print(m.ask("tidy", need=2))' "$S"; }

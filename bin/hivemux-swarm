@@ -1143,7 +1143,10 @@ def cmd_run(argv):
     req = {"op": "place", "id": "j%x%04x" % (int(time.time() * 1000), os.getpid() & 0xFFFF), "cwd": cwd,
            "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd) if kind != "docker" else [],
            "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": [], "binds": bool(binds),
-           "follow": follow, "outer": outer}
+           "follow": follow, "outer": outer,
+           # the tmux pane the line came from (Claude's), so hivemux's office can send that Claude's bee out
+           # 줄이 나온 tmux 창 (Claude 의 것). hivemux 사무실이 그 Claude 의 벌을 내보낼 수 있게
+           "pane": os.environ.get("TMUX_PANE", "")}
     if given:
         # what it needs there: tools, the ignored files it names, where what it writes comes back, this Mac's ports
         # 거기서 필요한 것: 도구, 적은 무시된 파일, 쓴 것이 돌아올 곳, 이 Mac 의 포트
@@ -1852,6 +1855,60 @@ def cmd_menu(argv):
     return 0
 
 
+def cmd_office(argv):
+    """What hivemux's office shows of the swarm, as one JSON object: the nav entry and its page (share/office/swarm.html,
+    shown in a frame that gets `data`), a small building beside the office for each worker ("annexes") and the Claude
+    whose line runs on one ("away", by its tmux pane). hivemux asks only while an office page is open, every few
+    seconds, waiting 2 s at most: it never starts the scheduler, and with it off answers from the files. Not in the
+    help on purpose: hivemux calls it, people do not.
+    hivemux 사무실이 보여 줄 swarm 을 JSON 하나로: 메뉴 항목과 그 페이지 (share/office/swarm.html, `data` 를 받는
+    프레임에 뜬다), 일꾼마다 사무실 옆 작은 건물 ("annexes"), 줄이 일꾼에서 도는 Claude ("away", tmux 창으로).
+    hivemux 는 사무실 페이지가 열려 있을 때만 몇 초마다, 길어야 2초 기다려 묻는다: 배정 담당을 띄우지 않고, 꺼져
+    있으면 파일로 답한다. 도움말에는 일부러 없다: 사람이 아니라 hivemux 가 부른다."""
+    st = None
+    try:
+        link = connect(timeout=1.0, start=False)
+        if link:
+            link.send({"op": "status"})
+            st = link.recv()
+            link.close()
+    except (OSError, ValueError):
+        st = None
+    running = bool(st and isinstance(st.get("nodes"), list))
+    cfg = C.load_config()
+    names = [w.get("name") or w.get("host") or "" for w in cfg["worker"]]
+    annexes, away = [], []
+    if running:
+        for n in st["nodes"]:
+            if n.get("master"):
+                continue
+            m = n.get("m") or {}
+            k, word = node_state(n)
+            # the reason it is unreachable as the scheduler said it (the Mac's language), else a word
+            # 닿지 않는 이유는 배정 담당이 말한 그대로 (Mac 의 언어), 아니면 낱말 하나
+            note = {"ok": "", "busy": "", "bad": word, "setup": _("setting up"), "warn": _("needs a look")}[k]
+            cap = float(n.get("cpu_cap") or m.get("cores") or 0)
+            annexes.append({"id": n["name"], "name": n["name"], "on": k != "bad",
+                            "load": round(min(1.0, max(0.0, float(n.get("cpu_used") or 0) / cap)), 2) if cap else 0.0,
+                            "jobs": len(n.get("jobs") or []), "note": str(note)[:80]})
+        for j in st.get("jobs") or []:   # a scheduler from before 0.1.6 says no jobs here / 0.1.6 전 배정 담당은 없다
+            if j.get("node") and j["node"] != "master" and j.get("pane"):
+                away.append({"pane": j["pane"], "annex": j["node"], "what": (j.get("cmd") or "")[:80],
+                             "since": j.get("since", 0)})
+    else:
+        annexes = [{"id": nm, "name": nm, "on": False, "load": 0.0, "jobs": 0,
+                    "note": _("the scheduler is not running")} for nm in names if nm]
+    reg = C.registered()
+    data = {"running": running, "workers": names, "assignments": C.assignments(),
+            "on": reg.get("on", []), "off": reg.get("off", [])}
+    if running:
+        data.update({k: st.get(k) for k in ("nodes", "queue", "ports", "jobs", "pid", "since")})
+    page = os.path.join(os.path.dirname(HERE), "share", "office", "swarm.html")
+    _print(json.dumps({"label": "Swarm", "page": page if os.path.isfile(page) else "", "data": data,
+                       "annexes": annexes[:8], "away": away}, ensure_ascii=False))
+    return 0
+
+
 def cmd_install(argv):
     if len(argv) != 2:
         print(_("usage: hivemux swarm install NODE TOOL"), file=sys.stderr)
@@ -2198,7 +2255,7 @@ def main(argv):
     table = {"run": cmd_run, "add": cmd_add, "remove": cmd_remove, "status": cmd_status, "doctor": cmd_doctor,
              "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook,
              "daemon": cmd_daemon, "join": join, "built": cmd_built, "menu": cmd_menu,
-             "assign": cmd_assign}
+             "office": cmd_office, "assign": cmd_assign}
     if cmd not in table:
         print(_("unknown command %s (hivemux swarm help)", cmd), file=sys.stderr)
         return 2
