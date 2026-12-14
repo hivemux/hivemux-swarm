@@ -6,7 +6,7 @@ to language XX. A missing file or a missing line falls back to English, so a new
     from swarm_i18n import _
     print(_("%d jobs running") % n)        # or _("%d jobs running", n)
 
-Which language: HIVEMUX_SWARM_LANG (en, ko, ja, zh, de, fr, es), else the first of the Mac's preferred languages, else LANG.
+Which language: HIVEMUX_SWARM_LANG (en, ko, ja, zh, de, fr, es), else hivemux's (HIVEMUX_LANG), else the first of the Mac's preferred languages, else LANG.
 """
 import glob, json, os, re, subprocess
 
@@ -21,7 +21,9 @@ def available():
 
 def mac_language():
     """Two letters for the Mac's first preferred language, or ''. / Mac 의 첫 번째 언어 두 글자"""
-    v = os.environ.get("HIVEMUX_SWARM_LANG", "")
+    # hivemux asks its extensions with its own screen language (HIVEMUX_LANG): the one the person chose there wins over the Mac's
+    # hivemux 는 확장에게 자기 화면 언어 (HIVEMUX_LANG) 로 묻는다: 거기서 사람이 고른 언어가 Mac 의 것보다 앞선다
+    v = os.environ.get("HIVEMUX_SWARM_LANG", "") or os.environ.get("HIVEMUX_LANG", "")
     if not v:
         try:
             r = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True, text=True,
