@@ -1363,6 +1363,12 @@ expect("a worktree and the main checkout are the same repository, at the same pl
        C.repo_of(g + "/app") == C.repo_of(os.path.join(tmp, "g-wt/app")) != None and
        C.repo_of(g + "/app")[1] == "app" and C.repo_of(g) != C.repo_of(g + "/app"))
 expect("  ...and a folder outside git is none", C.repo_of(tmp) is None)
+# swarm gives a worker by itself only to a folder of source / swarm 이 스스로 맡기는 것은 소스 폴더뿐
+ws = os.path.join(tmp, "ws"); os.makedirs(ws + "/scripts"); open(ws + "/notes.md", "w").write("n")
+pk = os.path.join(tmp, "pk"); os.makedirs(pk); open(pk + "/package.json", "w").write("{}")
+expect("a folder of source is a checkout or has a package's file at its top; a workspace of notes and scripts is not",
+       C.source_folder(g + "/app") and C.source_folder(pk) and not C.source_folder(ws) and
+       not C.source_folder(ws + "/scripts"))
 # a first copy seeded from a sibling's: its files and installs as clones, not what it built, not copies inside it
 # 형제의 것에서 시작한 첫 사본: 파일과 설치는 복제로, 만든 것과 안의 다른 사본은 아니다
 cp = lambda *p: os.path.join(tmp, "w", *p)  # noqa: E731

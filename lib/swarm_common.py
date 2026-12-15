@@ -3280,11 +3280,33 @@ def set_assigned(root, node, ready=False, auto=False):
         write_json(ASSIGN, a)
 
 
+# what a folder of source has at its top besides git: a package's or a build's own file
+# git 말고 소스 폴더가 맨 위에 갖는 것: 패키지나 빌드의 파일
+SOURCE_FILES = ("package.json", "pyproject.toml", "setup.py", "requirements.txt", "Cargo.toml", "go.mod",
+                "Package.swift", "build.gradle", "build.gradle.kts", "pom.xml", "Gemfile", "CMakeLists.txt",
+                "Makefile", "deno.json", "composer.json", "mix.exs", "pubspec.yaml")
+
+
+def source_folder(root):
+    """Whether root is a folder of source: in a git checkout, or with a package's or a build's file at its top (an
+    Xcode project too). A workspace of notes, media and scripts is not: swarm does not give it a worker by itself.
+    root 가 소스 폴더인지: git 체크아웃 안이거나, 맨 위에 패키지나 빌드의 파일 (Xcode 프로젝트도) 이 있다. 메모, 영상,
+    스크립트가 섞인 작업 공간은 아니다: swarm 이 스스로 일꾼에 맡기지 않는다."""
+    if in_git(root):
+        return True
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return False
+    return any(n in SOURCE_FILES or n.endswith((".xcodeproj", ".xcworkspace")) for n in names)
+
+
 def want_auto(root):
-    """True when root has no worker yet and swarm should pick one by itself now (not tried in the last retry_s).
+    """True when root, a folder of source (source_folder), has no worker yet and swarm should pick one by itself now
+    (not tried in the last retry_s).
     Marks the try. / root 에 아직 일꾼이 없고 지금 스스로 고를 때 True (retry_s 안에 해 보지 않았으면). 시도를 적는다."""
     conf = load_config()
-    if not conf["assign"].get("auto") or not conf["worker"] or assigned(root):
+    if not conf["assign"].get("auto") or not conf["worker"] or assigned(root) or not source_folder(root):
         return False
     path = os.path.join(DATA, "assign-tried.json")
     with lock_file(path + ".lock"):
