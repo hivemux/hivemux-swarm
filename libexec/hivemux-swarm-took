@@ -1,0 +1,12 @@
+#!/bin/sh
+# After a Bash call (Claude Code's PostToolUse and PostToolUseFailure hooks): when the PreToolUse hook left the line
+# here to time it, how long it took goes into swarm's history. Every other call ends here, without Python.
+# Bash 호출 뒤 (Claude Code 의 PostToolUse, PostToolUseFailure 훅): PreToolUse 훅이 시간을 재려고 여기 남긴 줄이면
+# 걸린 시간을 swarm 의 실행 기록에 넣는다. 다른 호출은 Python 없이 여기서 끝난다.
+i=$(cat)
+id=$(printf '%s' "$i" | grep -o '"tool_use_id" *: *"[A-Za-z0-9_-]*"' | head -n 1 | sed 's/.*"\([A-Za-z0-9_-]*\)"$/\1/')
+[ -n "$id" ] || exit 0
+if [ -n "$HIVEMUX_SWARM_HOME" ]; then d="$HIVEMUX_SWARM_HOME/data"; else d="${XDG_DATA_HOME:-$HOME/.local/share}/hivemux-swarm"; fi
+[ -e "$d/took/$id" ] || exit 0
+here=$(cd "$(dirname "$0")" && pwd -P)
+printf '%s' "$i" | exec "$here/../bin/hivemux-swarm" took

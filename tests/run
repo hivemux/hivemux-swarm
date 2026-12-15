@@ -494,14 +494,21 @@ check "hook: settings it cannot read keep the command as it is" "[ -z \"\$out\" 
 mkdir -p "$FB/dot"; echo '{"model":"y"}' > "$FB/dot/settings.json"; ln -sf "$FB/dot/settings.json" "$FB/.claude/settings.json"
 HOME="$FB" env -u CLAUDE_CONFIG_DIR "$S" hook install >/dev/null 2>&1
 check "hook install writes through a settings link" "[ -L $FB/.claude/settings.json ] && grep -q PreToolUse $FB/dot/settings.json"
+check "  ...with the hooks after a Bash call that keep how long a line left here took; uninstall takes all three away" \
+  "python3 -c 'import json, sys; h = json.load(open(sys.argv[1]))[\"hooks\"]; sys.exit(not all(e in h and h[e][0][\"hooks\"][0][\"command\"].endswith(\"libexec/hivemux-swarm-took\") for e in (\"PostToolUse\", \"PostToolUseFailure\")))' $FB/dot/settings.json &&
+   HOME=\"$FB\" env -u CLAUDE_CONFIG_DIR \"$S\" hook uninstall >/dev/null 2>&1 && ! grep -q 'hivemux-swarm' $FB/dot/settings.json"
 out=$(printf "%s" "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- --grep 'hivemux swarm status'\"},\"cwd\":\"$P\"}" |
   env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" PATH=/usr/bin:/bin "$S" hook)
 check "hook: the command comes back word for word without hivemux installed" "echo \"\$out\" | grep -q 'hivemux swarm status'"
 
 echo "== a folder given to a worker"
-# every line that runs a program goes to the worker; looks at files stay here; what a line writes comes back
-# 프로그램을 돌리는 줄은 모두 일꾼으로, 파일 보기는 여기, 줄이 쓴 것은 돌아온다
+# a line worth the trip goes to the worker; looks at files stay here; what a line writes comes back. Here the
+# project names node and its scripts as worth sending, as a test or a build is by itself
+# 갈 만한 줄은 일꾼으로, 파일 보기는 여기, 줄이 쓴 것은 돌아온다. 여기서는 프로젝트가 node 와 그 스크립트를 보낼 만한
+# 것으로 정한다. 테스트나 빌드는 원래 그렇다
 cd "$P"
+cp .hivemux-swarm.toml "$T/given-toml"
+printf '[commands]\nadd = ["node", "./src/run.sh", "./src/cd.sh", "npm run ok"]\n' >> .hivemux-swarm.toml
 printf 'console.log("home=" + process.env.HOME + " arg=" + (process.argv[2] || ""));\n' > src/home.js
 printf 'setTimeout(() => {}, 60000);\n' > src/idle.js
 git add -A >/dev/null 2>&1
@@ -513,7 +520,7 @@ o1=$(ah 'node src/home.js'); o2=$(ah 'grep -n x src/home.js | head -3; ls'); o3=
 o4=$(ah 'cd src && node home.js 2>&1 | tail -1'); o5=$(ah 'python3 - <<EOF
 print(1)
 EOF'); o6=$(ah 'node src/home.js > ~/x.txt')
-check "hook: a program goes to the worker (no guessing its weight); looks, git, inline code stay" \
+check "hook: a program worth the trip goes to the worker; looks, git, inline code stay" \
   "echo \"\$o1\" | grep -q \"run -c 'node src/home.js'\" && [ -z \"\$o2\$o3\$o5\" ]"
 check "hook: a line writing to a file of this Mac sends only its program; the file is written here" \
   "onlyheavy \"\$o6\" '' \"'node src/home.js' > ~/x.txt\""
@@ -526,6 +533,26 @@ for i in range(2):
 db.commit()' "$(pwd -P)" "$HERE/../lib"
 o1=$(ah 'node src/home.js quick'); o2=$(ah 'node src/home.js slow')
 check "hook: a line that ended within 3 s the last times runs here; one never seen goes" "[ -z \"\$o1\" ] && echo \"\$o2\" | grep -q 'run -c'"
+# a line with nothing in it known to take long runs here, and the hook after it keeps how long it took; a line that took
+# long goes next time / 오래 걸린다고 알려진 것이 없는 줄은 여기서 돌고, 그 뒤의 훅이 걸린 시간을 남긴다. 오래 걸린 줄은
+# 다음에 간다
+printf 'print("t")\n' > src/t.py; printf 'print("u")\n' > src/u.py; printf 'print("v")\n' > src/v.py; git add -A >/dev/null 2>&1
+ahid() { python3 -c 'import json, sys; print(json.dumps({"tool_name": "Bash", "tool_use_id": sys.argv[3], "tool_input": {"command": sys.argv[1]}, "cwd": sys.argv[2], "permission_mode": "default"}))' "$1" "$P" "$2" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" "$S" hook | hcmd; }
+after() { python3 -c 'import json, sys; d = {"hook_event_name": sys.argv[1], "tool_name": "Bash", "tool_use_id": sys.argv[2], "duration_ms": int(sys.argv[3]),
+  "tool_input": {"command": "x"}, "tool_response": {"stdout": "an output naming \"tool_use_id\": \"toolu_other\""}}
+if sys.argv[1] == "PostToolUseFailure": d.update(error="Exit code 2\nboom", is_interrupt=sys.argv[4] == "1")
+print(json.dumps(d))' "$@" | "$HERE/../libexec/hivemux-swarm-took"; }
+rows() { python3 -c 'import sys, sqlite3; sys.path.insert(0, sys.argv[3]); import swarm_common as C
+db = sqlite3.connect(C.HISTORY); print(db.execute("select node, round(secs, 1), exit from runs where project = ? and key = ? order by t", (C.project_id(sys.argv[1]), C.cmd_key(sys.argv[2]))).fetchall())' "$(pwd -P)" "$1" "$HERE/../lib"; }
+o1=$(ahid 'python3 src/t.py' toolu_t1); marked=$([ -f "$T/home/data/took/toolu_t1" ] && echo y)
+after PostToolUse toolu_t1 4200; after PostToolUse toolu_never 9000
+o2=$(ahid 'python3 src/t.py' toolu_t2)
+check "hook: a line with nothing known to take long runs here, its time kept after it; one that took 3 s or more goes next" \
+  "[ -z \"\$o1\" ] && [ \"\$marked\" = y ] && [ \"\$(rows 'python3 src/t.py')\" = \"[('master', 4.2, 0)]\" ] && echo \"\$o2\" | grep -q \"run -c 'python3 src/t.py'\" && [ ! -e $T/home/data/took/toolu_t1 ]"
+o1=$(ahid 'python3 src/u.py' toolu_u1); after PostToolUseFailure toolu_u1 500 0; o2=$(ahid 'python3 src/u.py' toolu_u2)
+o3=$(ahid 'python3 src/v.py' toolu_v1); after PostToolUseFailure toolu_v1 70000 1
+check "  ...a failed one is kept with its exit code (short: it stays); an interrupted one is no time; a call not marked keeps nothing" \
+  "[ -z \"\$o1\$o2\$o3\" ] && [ \"\$(rows 'python3 src/u.py')\" = \"[('master', 0.5, 2)]\" ] && [ \"\$(rows 'python3 src/v.py')\" = '[]' ] && [ \"\$(rows 'x')\" = '[]' ]"
 check "hook: a leading cd stays here, the rest goes" "onlyheavy \"\$o4\" 'cd src && ' \"'node home.js 2>&1 | tail -1'\""
 o1=$(ah 'for s in a b; do node src/home.js $s > /dev/null; done'); o2=$(ah 'for i in $(seq 1 3); do [ -e f ] && break; sleep 1; done; tail -1 f')
 check "hook: a loop that runs a program goes whole; one that waits for a file stays" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
@@ -597,21 +624,28 @@ kill -TERM $ip 2>/dev/null; upto 20 $ip
 for i in $(seq 1 40); do idle >/dev/null || break; sleep 0.25; done
 check "run: ending the line here ends its program on the worker" "[ -n \"\$was\" ] && ! idle >/dev/null"
 python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); [v.update(node="gone") for v in d.values()]; json.dump(d, open(p, "w"))' "$T/home/data/assign.json"
-out=$("$S" run -c 'node src/home.js' 2>&1)
+out=$("$S" run -c 'node src/home.js away1' 2>&1)
 check "run: the worker the folder is given to is not there: it runs here, saying so" \
   "echo \"\$out\" | grep -q \"home=$HOME\" && echo \"\$out\" | grep -q 'not connected'"
 # by itself: no assign command; the folder's first program line gives it a worker, in the background
 # 스스로: assign 명령 없이. 폴더의 첫 프로그램 줄이 뒤에서 일꾼을 맡긴다
 "$S" assign off >/dev/null; sed -i '' 's/^auto = false/auto = true/' "$T/home/config/config.toml"
 grep -q '^auto = true' "$T/home/config/config.toml" || echo "(auto not on: config is $(grep -c . $T/home/config/config.toml) lines)"
-o1=$(ah 'node src/home.js')
+# node as it is by itself from here on: a plain script, worth sending only when it took long before
+# 여기부터 node 는 원래대로: 그냥 스크립트. 전에 오래 걸렸을 때만 보낼 만하다
+cp "$T/given-toml" .hivemux-swarm.toml
+python3 -c 'import sys; sys.path.insert(0, sys.argv[2]); import swarm_common as C, sqlite3, time
+db = sqlite3.connect(C.HISTORY)
+db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (C.project_id(sys.argv[1]), C.cmd_key("node src/home.js auto2"), "pc2", 5.0, 1, 50, 0, 0, time.time()))
+db.commit()' "$(pwd -P)" "$HERE/../lib"
+o1=$(ah 'node src/home.js auto1')
 chosen() { "$S" assign | awk -F'\t' -v d="$(pwd -P)" '$1 == d && $3 == "ready" && $4 != ""' | grep -q .; }
 for i in $(seq 1 120); do chosen && break; sleep 0.5; done
-o2=$(ah 'node src/home.js')
+o2=$(ah 'node src/home.js auto2')
 check "by itself: the first program line runs as before and gives the folder a worker; the next goes there" \
   "[ -z \"\$o1\" ] && chosen && echo \"\$o2\" | grep -q 'run -c'"
 python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); [v.update(node="gone") for v in d.values()]; json.dump(d, open(p, "w"))' "$T/home/data/assign.json"
-out=$("$S" run -c 'node src/home.js' 2>&1)
+out=$("$S" run -c 'node src/home.js away2' 2>&1)
 check "  ...its worker gone, the line runs here and swarm will pick again" \
   "echo \"\$out\" | grep -q \"home=$HOME\" && ! \"$S\" assign | grep -q \"$(pwd -P)\""
 sed -i '' 's/^auto = true/auto = false/' "$T/home/config/config.toml"
@@ -978,6 +1012,29 @@ sys.exit(not ok)
 EOF
 check "a worker's own older Homebrew hivemux-swarm is pointed out, never a newer or the same one" \
   "HIVEMUX_SWARM_TEST_CELLAR=$T/cellar python3 $T/behind.py $HERE/../agent/hivemux-swarm-agent"
+# a job's shell: the login profile's environment kept from its first read, so it does not run for every job
+# 작업의 셸: 로그인 프로필의 환경은 처음 읽은 것을 쓴다. 작업마다 돌지 않게
+mkdir -p "$T/lp"; printf 'export SWARM_LP=from-profile\nlpfn() { echo fn-here; }\nexport PATH="$HOME/lpbin:$PATH"\n' > "$T/lp/.zprofile"
+cat > "$T/lp.py" <<'EOF'
+import importlib.machinery, os, subprocess, sys
+A = importlib.machinery.SourceFileLoader("agent", sys.argv[1]).load_module()
+def run(cmd):
+    env = A.tool_env({}, ["/front"])
+    argv = A.job_shell(cmd, ["/front"], env)
+    out = subprocess.run(argv, env=env, capture_output=True, text=True).stdout.strip()
+    return argv[1], out
+f1, o1 = run('echo "$SWARM_LP ${PATH%%:*}"; echo "$PATH" | tr : "\\n" | grep -c lpbin')
+f2, o2 = run("lpfn")
+with open(os.path.join(os.environ["HOME"], ".zprofile"), "a") as f:
+    f.write("export SWARM_LP=changed\n")
+f3, o3 = run('echo "$SWARM_LP"')
+ok = (f1 == "-c" and o1.split("\n") == ["from-profile /front", "1"] and f2 == "-lc" and o2 == "fn-here"
+      and f3 == "-c" and o3 == "changed")
+print("ok" if ok else (f1, o1, f2, o2, f3, o3))
+EOF
+out=$(HOME="$T/lp" SHELL=/bin/zsh env -u ZDOTDIR python3 "$T/lp.py" "$HERE/../agent/hivemux-swarm-agent" 2>&1)
+check "a job runs in the login profile's environment, read once; a line naming a function of it gets the profile itself; an edit is read again" \
+  "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 check "this copy knows its release" "py 'import swarm_common as C; sys.exit(not C.own_version())'"
 check "a [ inside a quoted TOML value keeps the rest of the file" \
   "py 'import swarm_common as C; sys.exit([w[\"name\"] for w in C.parse_toml(open(sys.argv[1]).read())[\"worker\"]] != [\"a\", \"b\"])' $T/toml.txt"

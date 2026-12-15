@@ -2637,11 +2637,9 @@ def learned(root, cmd):
 QUICK_S = 3.0   # a line that ends sooner than this runs here: sending it would cost about as long / 이보다 빨리 끝나는 줄은 여기서
 
 
-def quick(root, cmd):
-    """True when the last runs of this line in root ended within QUICK_S (the middle of up to five, two at least):
-    its trip to a worker (the copy checked, ssh, the output back: about a second) would cost more than it saves.
-    이 줄의 지난 실행들이 QUICK_S 안에 끝났으면 True (최대 다섯 번의 가운데 값, 적어도 두 번): 일꾼까지의 길 (사본 확인,
-    ssh, 출력 되돌리기: 1초쯤) 이 아끼는 것보다 더 든다."""
+def took(root, cmd):
+    """How long this line took in root the last times: the middle of up to five runs (here or on a worker), or None.
+    이 줄이 root 에서 지난번에 걸린 시간: 최대 다섯 번 (여기든 일꾼이든) 의 가운데 값. 없으면 None."""
     try:
         import sqlite3
         db = sqlite3.connect("file:%s?mode=ro" % HISTORY, uri=True, timeout=0.5)
@@ -2649,8 +2647,105 @@ def quick(root, cmd):
                           (project_id(root), cmd_key(cmd))).fetchall()
         db.close()
     except Exception:
+        return None
+    return sorted(r[0] for r in rows)[len(rows) // 2] if rows else None
+
+
+def quick(root, cmd):
+    """True when the last runs of this line in root ended within QUICK_S (the middle of up to five, one at least):
+    its trip to a worker (the copy checked, ssh, the output back: about a second) would cost more than it saves.
+    이 줄의 지난 실행들이 QUICK_S 안에 끝났으면 True (최대 다섯 번의 가운데 값, 적어도 한 번): 일꾼까지의 길 (사본 확인,
+    ssh, 출력 되돌리기: 1초쯤) 이 아끼는 것보다 더 든다."""
+    t = took(root, cmd)
+    return t is not None and t < QUICK_S
+
+
+def worth_sending(root, cmd, settings=None):
+    """For a line of a folder given to a worker: why it is worth the trip there (a test, a build, a server or Docker
+    by the patterns, or it took QUICK_S or more the last times), or None: it runs here, where it is sooner, and its
+    time is kept for next time. / 일꾼에 맡긴 폴더의 줄: 거기까지 갈 만한 이유 (패턴으로 본 테스트, 빌드, 서버, Docker,
+    또는 지난번에 QUICK_S 이상 걸림). 없으면 None: 더 빠른 여기서 돌고, 걸린 시간을 다음을 위해 남긴다."""
+    t = took(root, cmd)
+    if t is not None:
+        return _("it took %.0fs the last times", t) if t >= QUICK_S else None
+    p = heavy(cmd, settings)
+    if not p:
+        # inside a loop, a subshell or a wrapper (for ... do npm test; done, (A=1 npm test), env CI=1 npm test)
+        # 반복, 서브셸, 감싸는 말 안 (for ... do npm test; done, (A=1 npm test), env CI=1 npm test)
+        for part in _simple_parts(without_heredocs(cmd)):
+            w = _words(part)
+            while w and w[0] in ("do", "then", "else", "{", "!", "time"):
+                w = w[1:]
+            w = unwrapped(w)
+            if w and w != _words(part):
+                p = heavy(" ".join(shlex.quote(x) for x in w), settings)
+                if p:
+                    break
+    return p and _("it is %s", p)
+
+
+# lines the hook left here to time (by the Bash call's id): what they were, for the history
+# 훅이 시간을 재려고 여기 남긴 줄 (Bash 호출의 id 로): 무엇이었는지. 실행 기록용
+TOOK = os.path.join(DATA, "took")
+
+
+def time_here(call, root, cmd):
+    """Remember a line left here by its Bash call's id, so the hook after it keeps how long it took.
+    여기 남긴 줄을 Bash 호출의 id 로 적어 둔다. 그 뒤의 훅이 걸린 시간을 남기게."""
+    if not call or not re.match(r"^[\w-]+$", call):
+        return
+    try:
+        os.makedirs(TOOK, exist_ok=True)
+        with open(os.path.join(TOOK, call), "w") as f:
+            json.dump({"project": project_id(root), "key": cmd_key(cmd), "cmd": cmd[:200], "t": time.time()}, f)
+    except OSError:
+        pass
+
+
+def keep_took(data):
+    """After a Bash call (PostToolUse or PostToolUseFailure): the time a line the hook left here took, into the
+    history as this Mac's run; an interrupted one is not a time. / Bash 호출 뒤: 훅이 여기 남긴 줄이 걸린 시간을 이 Mac
+    의 실행으로 기록에 넣는다. 끊긴 것은 시간이 아니다."""
+    call = str(data.get("tool_use_id") or "")
+    if not re.match(r"^[\w-]+$", call):
         return False
-    return len(rows) >= 2 and sorted(r[0] for r in rows)[len(rows) // 2] < QUICK_S
+    path = os.path.join(TOOK, call)
+    try:
+        with open(path) as f:
+            m = json.load(f)
+        os.unlink(path)
+    except (OSError, ValueError):
+        return False
+    secs = data.get("duration_ms")
+    secs = secs / 1000.0 if isinstance(secs, (int, float)) else time.time() - m.get("t", time.time())
+    code = 0
+    if data.get("hook_event_name") == "PostToolUseFailure":
+        if data.get("is_interrupt"):
+            return False
+        mm = re.match(r"\s*Exit code (\d+)", str(data.get("error") or ""))
+        code = int(mm.group(1)) if mm else 1
+    try:
+        import sqlite3
+        db = sqlite3.connect(HISTORY, timeout=2)
+        # cpu -1: not measured, so an estimate leaves it out / cpu -1: 재지 않았다. 추정에서 뺀다
+        c = db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)",
+                       (m["project"], m["key"], MASTER_NAME, secs, -1, 0, 0, code, time.time()))
+        try:
+            db.execute("insert or replace into said values (?,?)", (c.lastrowid, m.get("cmd")))
+        except sqlite3.Error:
+            pass
+        db.commit()
+        db.close()
+    except Exception:
+        return False
+    try:
+        for f in os.listdir(TOOK):   # marks of calls that never ended / 끝나지 않은 호출의 표시
+            q = os.path.join(TOOK, f)
+            if time.time() - os.path.getmtime(q) > 86400:
+                os.unlink(q)
+    except OSError:
+        pass
+    return True
 
 
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")

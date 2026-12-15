@@ -160,6 +160,9 @@ CPU, 메모리, 명령), 진행 중인 설치, 사본과 마지막으로 맞춘 
 일꾼에서 작업이나 설치가 도는 동안에는 그 Mac 이 잠들지 않게 합니다(`caffeinate`). 쉬면 잠들도록 설정된 Mac 은 작업
 사이에는 빠지며, 사무실 페이지의 그 카드에 그렇다고 나옵니다.
 
+작업은 일꾼의 로그인 셸 환경에서 돕니다. 그 환경은 한 번 읽어 두고 셸 설정 파일이 바뀔 때만 다시 읽으므로, 느린 설정
+(nvm 은 0.5초)을 작업마다 치르지 않습니다. 설정 파일이 만든 함수를 부르는 줄(`nvm use`)은 지금처럼 로그인 셸로 돕니다.
+
 ## 주소가 바뀔 때
 
 일꾼과 마스터가 서로 자기 주소를 알려 주므로, 어느 쪽 IP가 바뀌어도 따로 할 일이 없습니다.
@@ -185,12 +188,12 @@ CPU, 메모리, 명령), 진행 중인 설치, 사본과 마지막으로 맞춘 
 | `hivemux swarm add HOST [--name N] [--root DIR] [--docker auto\|orbstack\|docker]` | ssh로 Mac을 점검(로그인, Python, 잠자기, 디스크, 도구, 세션 한도)하고 더함 |
 | `hivemux swarm remove NAME` | 일꾼과 그 안의 사본을 정리 |
 | `hivemux swarm on [DIR]` / `off [DIR]` | 훅이 그 프로젝트의 명령을 내보내게 하거나 멈춤 |
-| `hivemux swarm assign [DIR] NAME\|here\|off` | 그 프로젝트 폴더를 일꾼 하나에 맡김: 프로그램을 돌리는 줄(시험, 빌드, 스크립트, 서버, 반복문)은 무거운지 따지지 않고 모두 그리로 가고(지난번에 3초 안에 끝난 줄은 가는 데 그만큼 들어 여기서 돎), 파일 보기·작은 고치기·git·로그인이 필요한 일은 여기서 돎. 출력을 이 Mac 의 파일로 쓰는 줄(`> /tmp/x.log; tail x.log`)은 프로그램만 가고 파일은 여기에 씀. 자기 자리로 부른 도구(`/opt/homebrew/bin/mise`)는 일꾼이 받는 도구로 보고, 감싸서 돌리는 것(`bin/run node x`, `mise exec -- node`)도 마스터의 도구 버전을 씀. 폴더의 전체 경로를 적은 스크립트는 그 경로의 링크로 거기서 돌지만, 잠금이나 hivemux 팀이 `.hivemux/`에 함께 두는 것(여기서 도는 것과 함께 씀. 팀원마다의 `.hivemux/work`는 감), 폴더 안의 다른 프로젝트를 적었으면 여기 남음. 줄이 쓴 파일은 무시 목록에 있어도 돌아옴. 다른 폴더로 옮겨 가는 줄도 가고, 여기 셸도 그 폴더에서 끝남. `&` 로 뒤에 보내는 부분은 그리로 가고, 그것을 기다리거나 로그를 보는 부분은 여기 남으며, 로그는 자라는 대로 옴. 명령을 하지 않아도 swarm 이 폴더의 첫 프로그램 줄에서 여유가 가장 많은 일꾼을 스스로 고르고, 그 일꾼이 사라지면 다시 고름(`[assign] auto = false` 로 끔). 이 명령은 바꿀 때만: `here`는 이 Mac 에 고정, 인자 없이는 목록 |
+| `hivemux swarm assign [DIR] NAME\|here\|off` | 그 프로젝트 폴더를 일꾼 하나에 맡김: 갈 만한 줄(시험, 빌드, 서버, Docker. 반복문이나 감싼 명령 안이어도 같음. 또는 지난번에 3초 이상 걸린 줄)만 그리로 감(한 번 가는 데 1초쯤 들기 때문). 다른 프로그램 줄은 더 빠른 여기서 돌고, 그 뒤의 훅(`PostToolUse`)이 걸린 시간을 남겨 오래 걸린 줄은 다음부터 감. 파일 보기·작은 고치기·git·로그인이 필요한 일은 여기서 돎. 출력을 이 Mac 의 파일로 쓰는 줄(`> /tmp/x.log; tail x.log`)은 프로그램만 가고 파일은 여기에 씀. 자기 자리로 부른 도구(`/opt/homebrew/bin/mise`)는 일꾼이 받는 도구로 보고, 감싸서 돌리는 것(`bin/run node x`, `mise exec -- node`)도 마스터의 도구 버전을 씀. 폴더의 전체 경로를 적은 스크립트는 그 경로의 링크로 거기서 돌지만, 잠금이나 hivemux 팀이 `.hivemux/`에 함께 두는 것(여기서 도는 것과 함께 씀. 팀원마다의 `.hivemux/work`는 감), 폴더 안의 다른 프로젝트를 적었으면 여기 남음. 줄이 쓴 파일은 무시 목록에 있어도 돌아옴. 다른 폴더로 옮겨 가는 줄도 가고, 여기 셸도 그 폴더에서 끝남. `&` 로 뒤에 보내는 부분은 그리로 가고, 그것을 기다리거나 로그를 보는 부분은 여기 남으며, 로그는 자라는 대로 옴. 명령을 하지 않아도 swarm 이 폴더의 첫 프로그램 줄에서 여유가 가장 많은 일꾼을 스스로 고르고, 그 일꾼이 사라지면 다시 고름(`[assign] auto = false` 로 끔). 이 명령은 바꿀 때만: `here`는 이 Mac 에 고정, 인자 없이는 목록 |
 | `hivemux swarm run -c 'CMD'` | 명령 하나를 여유 있는 곳에서 실행(`--on NAME`으로 컴퓨터 지정) |
 | `hivemux swarm status` | 컴퓨터마다 CPU, 메모리, 디스크, 작업, 줄, 사본, 설치, 포트를 실시간 화면으로 (`--once`는 한 번만, `--json`은 스크립트용) |
 | `hivemux swarm doctor` | 연결, 도구, 사본, 훅, 배정 담당 점검 |
 | `hivemux swarm install NAME TOOL` | 일꾼에 도구를 여기서 설치한 방법 그대로 설치 |
-| `hivemux swarm hook install\|uninstall` | `~/.claude/settings.json`의 PreToolUse 훅 |
+| `hivemux swarm hook install\|uninstall` | `~/.claude/settings.json`의 PreToolUse 훅과, 여기 남긴 줄이 걸린 시간을 남기는 Bash 호출 뒤의 훅 |
 | `hivemux swarm daemon start\|stop\|restart\|log\|install` | 배정 담당(필요할 때 저절로 뜸, `install`은 로그인 때) |
 
 명령 하나만 끄기: `HIVEMUX_SWARM=0`. 실행마다 어느 컴퓨터인지 한 줄 보기: `HIVEMUX_SWARM_VERBOSE=1`.

@@ -145,8 +145,9 @@ class History:
         self.db.commit()
 
     def estimate(self, project, key):
-        rows = self.db.execute("select cpu, rss, disk, secs from runs where project=? and key=? order by t desc "
-                               "limit 20", (project, key)).fetchall()
+        # not the hook's times of lines left here: only their length was measured / 훅이 잰 여기 남긴 줄은 빼고: 길이만 쟀다
+        rows = self.db.execute("select cpu, rss, disk, secs from runs where project=? and key=? and cpu >= 0 "
+                               "order by t desc limit 20", (project, key)).fetchall()
         if not rows:
             return dict(EST_DEFAULT, known=False)
 
@@ -266,7 +267,12 @@ class Worker(Node):
         self.deps = {}               # project root -> {lock: hash} installed / 설치한 잠금 파일 해시
         self.deps_bad = {}           # project root -> {lock: [hash, why (English), why as people read it, time]}
         self.deps_busy = set()       # (root, lock) being installed / 설치 중
-        self.syncing = {}            # project root -> (start time, future) / 진행 중인 sync
+        self.syncing = {}            # project root -> (start time, future, quick) / 진행 중인 sync
+        # project root -> the fingerprint the copy was last found or made to match; trust: a fingerprint handed to
+        # the next job to check there instead of asking first / 사본이 마지막으로 맞다고 확인됐거나 맞춘 지문. trust: 먼저
+        # 묻지 않고 다음 작업이 거기서 확인하도록 넘긴 지문
+        self.verified = {}
+        self.trust = {}
         # first copies two at a time, and one at a time per repository: a worktree waits for its sibling, then
         # starts from it (seed) / 첫 사본은 둘씩, 저장소마다 하나씩: 워크트리는 형제를 기다렸다가 그것에서 시작한다
         self.prep_slots = asyncio.Semaphore(PREP_AT_ONCE)
@@ -863,7 +869,7 @@ class Worker(Node):
     def expand(self, p):
         return (self.home or "~") + p[1:] if p.startswith("~") else p
 
-    async def sync(self, root, settings, extra=(), checksum=False):
+    async def sync(self, root, settings, extra=(), checksum=False, quick=False):
         """Make the worker's copy match: the file list from git (or a walk), rsync over the pooled connection,
         then the agent deletes what the last list had and this one does not. Concurrent calls share one run.
         일꾼 사본을 맞춘다: git 의 파일 목록 (또는 폴더 훑기), 풀 연결로 rsync, 그다음 에이전트가 지난 목록에만 있던
@@ -878,7 +884,10 @@ class Worker(Node):
             keep[f] = time.time()
         asked = time.time()
         cur = self.syncing.get(root)
-        if cur and cur[0] >= asked - 0.05 and not new:
+        # a quick run (the copy checked by the job there) serves only callers whose job checks it
+        # 빠른 맞추기 (사본은 거기서 작업이 확인한다) 는 작업이 확인하는 쪽에만 쓴다
+        share = lambda c: c and (quick or not c[2])  # noqa: E731
+        if share(cur) and cur[0] >= asked - 0.05 and not new:
             return await asyncio.shield(cur[1])
         if cur:
             try:
@@ -886,10 +895,10 @@ class Worker(Node):
             except Exception:
                 pass
             cur = self.syncing.get(root)
-            if cur and cur[0] >= asked:
+            if share(cur) and cur[0] >= asked:
                 return await asyncio.shield(cur[1])
-        fut = asyncio.ensure_future(self._sync(root, settings, checksum))
-        self.syncing[root] = (time.time(), fut)
+        fut = asyncio.ensure_future(self._sync(root, settings, checksum, quick))
+        self.syncing[root] = (time.time(), fut, quick)
         return await asyncio.shield(fut)
 
     def extra_files(self, root):
@@ -898,8 +907,9 @@ class Worker(Node):
             keep.pop(f)
         return [f for f in sorted(keep) if os.path.isfile(os.path.join(root, f))]
 
-    async def _sync(self, root, settings, checksum=False):
+    async def _sync(self, root, settings, checksum=False, quick=False):
         t0 = time.time()
+        self.trust.pop(root, None)
         send_env = (settings.get("files", {}) or {}).get("env", True)
         # results are what jobs make, cleared on the worker before each: not sent (unless git tracks them)
         # 결과는 작업이 만든다. 작업마다 일꾼에서 지우므로 보내지 않는다 (git 이 추적하면 보낸다)
@@ -936,12 +946,23 @@ class Worker(Node):
                         break
                     rc, _x, err = await run(argv, timeout=900)
         else:
-            fp = await asyncio.get_event_loop().run_in_executor(None, C.files_print, root, files)
-            listing = "\0".join(files).encode("utf-8", "surrogateescape")
+            # in the order the copy keeps its list (sorted), so the job there can check the same print
+            # 사본이 목록을 두는 순서 (정렬) 로: 거기서 작업이 같은 지문을 확인할 수 있게
+            order = sorted(files)
+            fp = await asyncio.get_event_loop().run_in_executor(None, C.files_print, root, order)
+            if quick and not checksum and self.verified.get(root) == fp:
+                # as the copy was last found: the job checks it there before it starts, instead of a call now
+                # 사본을 마지막으로 본 그대로: 지금 묻는 대신 거기서 작업이 시작 전에 확인한다
+                self.trust[root] = fp
+                log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged (the job checks it there)")
+                return True
+            listing = "\0".join(order).encode("utf-8", "surrogateescape")
             src, same, _x = await self.agent("same", "--dir", dest, stdin=fp.encode() + b"\n" + listing, timeout=60)
             if src == 0 and same.get("same"):
+                self.verified[root] = fp
                 log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged")
                 return True
+            self.verified.pop(root, None)
             with tempfile.NamedTemporaryFile("wb", delete=False, dir=C.DATA, prefix="files-") as f:
                 f.write(rsync_list(files))
                 lst = f.name
@@ -968,6 +989,8 @@ class Worker(Node):
                 os.unlink(lst)
         if rc != 0:
             raise RuntimeError("sync failed: %s" % err.decode(errors="replace").strip()[-300:])
+        if files is not None and not checksum:
+            self.verified[root] = fp
         log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "%s files" % (len(files) if files else "walk"))
         return files is not None
 
@@ -1995,7 +2018,12 @@ class Daemon:
         # a worker: sync, ports, then hand over the ssh command / 일꾼: 맞추고, 포트 잇고, ssh 명령을 넘긴다
         try:
             if root:
-                reply["track"] = bool(await node.sync(root, settings, msg.get("extra") or []))
+                if msg.get("fresh"):
+                    node.verified.pop(root, None)   # the copy was not as trusted / 사본이 믿은 대로가 아니었다
+                quick = bool(msg.get("expects")) and not msg.get("fresh")
+                reply["track"] = bool(await node.sync(root, settings, msg.get("extra") or [], quick=quick))
+                if quick and node.trust.get(root):
+                    reply["expect"] = node.trust[root]
                 reply["extra"] = msg.get("extra") or []
                 await node.same_path(root)   # a copy made before links were / 링크 전에 만든 사본
             job["kept"] = [int(p) for p in (settings.get("ports", {}) or {}).get("needs", [])]
@@ -2084,6 +2112,10 @@ class Daemon:
         self.kick()
 
     def done(self, job, msg):
+        if msg.get("stale") and job.get("root"):
+            n = self.workers.get(job.get("node"))
+            if n:
+                n.verified.pop(job["root"], None)
         try:
             if msg.get("record", True) and job["kind"] == "short":
                 self.hist.add(job["project"], job["key"], job["node"], msg, job.get("cmd"))

@@ -132,6 +132,93 @@ def shell_argv(cmd, front):
     return [sh, "-lc", "PATH=%s:\"$PATH\"; export PATH\n%s" % (shlex.quote(":".join(front)), cmd)]
 
 
+LOGIN_ENV = os.path.join(STATE, "login-env.json")
+LOGIN_ENV_S = 86400
+# what a login shell reads (zsh, then bash and sh): when one changes, the shell's environment is read again
+# 로그인 셸이 읽는 파일 (zsh, 그다음 bash 와 sh): 하나라도 바뀌면 셸의 환경을 다시 읽는다
+PROFILES = {"zsh": ("/etc/zshenv", "/etc/zprofile", "/etc/zlogin", "~/.zshenv", "~/.zprofile", "~/.zlogin"),
+            "bash": ("/etc/profile", "~/.bash_profile", "~/.bash_login", "~/.profile"),
+            "": ("/etc/profile", "~/.profile")}
+# what a shell sets by itself, not the profile / 셸이 스스로 정하는 것. 프로필이 아니다
+SHELL_OWN = {"_", "SHLVL", "PWD", "OLDPWD"}
+
+
+def _profiles_key(sh):
+    name = os.path.basename(sh)
+    zd = os.environ.get("ZDOTDIR") if name == "zsh" else None
+    out = [sh]
+    for f in PROFILES.get(name, PROFILES[""]):
+        f = os.path.join(zd, f[2:]) if zd and f.startswith("~/") else os.path.expanduser(f)
+        try:
+            st = os.stat(f)
+            out.append([f, st.st_mtime, st.st_size])
+        except OSError:
+            pass
+    return out
+
+
+def login_env(sh):
+    """What sh's login profile does to the environment, read once and kept until a profile file changes (or a day):
+    {"set": changed variables, "path": its PATH, "funcs": the shell functions it defines}, or None. A profile can take
+    half a second (nvm), every job. / sh 의 로그인 프로필이 환경에 하는 일. 한 번 읽어 두고 프로필 파일이 바뀔 때까지
+    (또는 하루) 쓴다: {"set": 바뀐 변수, "path": PATH, "funcs": 정의한 셸 함수}. 없으면 None. 프로필은 작업마다 0.5초도
+    걸린다 (nvm)."""
+    key = _profiles_key(sh)
+    try:
+        with open(LOGIN_ENV) as f:
+            c = json.load(f)
+        if c.get("key") == key and time.time() - c.get("t", 0) < LOGIN_ENV_S:
+            return c
+    except (OSError, ValueError):
+        pass
+    name = os.path.basename(sh)
+    funcs = {"zsh": "print -rl -- ${(k)functions}", "bash": "compgen -A function"}.get(name, ":")
+    script = "printf '\\036env\\036'; env -0; printf '\\036fn\\036'; %s" % funcs
+    try:
+        r = subprocess.run([sh, "-lc", script], stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+                           cwd=HOME)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout.decode("utf-8", "surrogateescape")
+    if r.returncode != 0 or "\036env\036" not in out or "\036fn\036" not in out:
+        return None
+    body = out.split("\036env\036", 1)[1]
+    envs, _x, fns = body.partition("\036fn\036")
+    got = dict(x.split("=", 1) for x in envs.split("\0") if "=" in x)
+    c = {"key": key, "t": time.time(), "path": got.get("PATH", ""),
+         "set": {k: v for k, v in got.items() if k not in SHELL_OWN and k != "PATH" and os.environ.get(k) != v},
+         "funcs": sorted(set(fns.split()))}
+    try:
+        mkdirs(STATE)
+        tmp = LOGIN_ENV + ".%d" % os.getpid()
+        with open(tmp, "w") as f:
+            json.dump(c, f)
+        os.replace(tmp, LOGIN_ENV)
+    except OSError:
+        pass
+    return c
+
+
+def job_shell(cmd, front, env):
+    """The argv that runs a job's cmd, and env changed to match: as a login shell would, but with the login profile's
+    environment kept from before, so it does not run again for every job; a login shell still when the line names a
+    function the profile defines (nvm, rbenv), or when the profile cannot be read.
+    작업의 cmd 를 돌리는 argv. env 도 맞춰 바꾼다: 로그인 셸처럼, 다만 로그인 프로필의 환경은 앞서 읽어 둔 것을 써서
+    작업마다 다시 돌지 않는다. 줄이 프로필이 정의한 함수 (nvm, rbenv) 를 부르거나 프로필을 읽을 수 없으면 로그인 셸 그대로."""
+    argv = shell_argv(cmd, front)
+    le = login_env(argv[0])
+    if not le or set(re.findall(r"[A-Za-z_][\w-]*", cmd)) & set(le["funcs"]):
+        return argv
+    env.update(le["set"])
+    seen, parts = set(), []
+    for p in le["path"].split(":") + env.get("PATH", "").split(":"):
+        if p and p not in seen:
+            seen.add(p)
+            parts.append(p)
+    env["PATH"] = ":".join(parts)
+    return [argv[0], "-c", argv[2]]
+
+
 def tool_env(extra=None, front=None):
     env = dict(os.environ)
     seen, parts = set(), []
@@ -547,7 +634,8 @@ def others_in(root, job):
 
 
 def cmd_exec(args):
-    o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear", "cmd", "beat", "track", "where"})
+    o, rest = parse_opts(args, {"job", "cwd", "env", "ports", "root", "clear", "cmd", "beat", "track", "where",
+                                "expect"})
     cmd = " ".join(rest) if len(rest) != 1 else rest[0]
     job = re.sub(r"[^A-Za-z0-9_.-]", "_", o.get("job", "job"))
     # "-": the environment is the first line of stdin, kept off the command line / "-": 표준 입력의 첫 줄
@@ -586,6 +674,12 @@ def cmd_exec(args):
     # one job at a time clears and starts in a copy: results go only while no other job there may be making its own
     # 사본마다 한 번에 하나씩 지우고 시작한다: 거기서 다른 작업이 제 결과를 만들고 있을 수 있으면 지우지 않는다
     with Lock("copy-" + hashlib.sha1((root or cwd).encode()).hexdigest()):
+        if root and o.get("expect") and copy_print(root) != o["expect"]:
+            # not the copy the scheduler trusted it to be: the master syncs it and sends the job again
+            # 배정 담당이 믿은 사본이 아니다: 마스터가 맞추고 작업을 다시 보낸다
+            sys.stderr.write("%s exit=75 secs=0 cpu=0 rss=0 stale=1\n" % MARK)
+            sys.stderr.flush()
+            return 75
         if root and o.get("clear") and not others_in(root, job):
             clear_results(root, json.loads(o["clear"]))
         # what the synced files are like now, to tell afterwards what the job changed
@@ -594,7 +688,7 @@ def cmd_exec(args):
         listed = copy_manifest(root) if track is not None else None
         before = {f: stat_of(os.path.join(root, f)) for f in listed} if listed is not None else None
         t_track = time.time()
-        p = subprocess.Popen(shell_argv(run_cmd, front), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        p = subprocess.Popen(job_shell(run_cmd, front, env), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                              start_new_session=True)
         awake(p.pid)   # not asleep halfway through it / 도중에 잠들지 않게
         with open(jf, "w") as f:
@@ -620,7 +714,7 @@ def cmd_exec(args):
     gone = False
     while True:
         try:
-            rc = p.wait(timeout=0.2)
+            rc = p.wait(timeout=0.05)
             break
         except subprocess.TimeoutExpired:
             if closed.is_set():
@@ -966,6 +1060,35 @@ def cmd_prune(args):
     return 0
 
 
+def print_of(d, files):
+    """The fingerprint of the files in the copy d, as the master's files_print makes it.
+    사본 d 에서 파일들의 지문. 마스터의 files_print 와 같게."""
+    h = hashlib.sha1()
+    for f in files:
+        if f.endswith("/"):
+            there = "d" if os.path.isdir(os.path.join(d, f)) else "-"
+            h.update(("%s\t%s\0" % (f, there)).encode("utf-8", "surrogateescape"))
+            continue
+        try:
+            st = os.lstat(os.path.join(d, f))
+            h.update(("%s\t%d\t%d\0" % (f, int(st.st_mtime), st.st_size)).encode("utf-8", "surrogateescape"))
+        except OSError:
+            h.update(("%s\t-\0" % f).encode("utf-8", "surrogateescape"))
+    return h.hexdigest()
+
+
+def copy_print(root):
+    """The fingerprint of the copy at root over its last sync's list (in its kept, sorted order), or None.
+    마지막 맞추기 목록 (정렬해 둔 순서) 으로 본 root 사본의 지문. 없으면 None."""
+    mf = os.path.join(MANIFESTS, hashlib.sha1(os.path.realpath(root).encode()).hexdigest())
+    try:
+        with open(mf, encoding="utf-8", errors="surrogateescape") as f:
+            files = [x for x in f.read().split("\0") if x]
+    except OSError:
+        return None
+    return print_of(root, files)
+
+
 def cmd_same(args):
     """stdin: fingerprint, newline, the file list (NUL separated). Is the copy in DIR already like that?
     표준 입력: 지문, 줄바꿈, 파일 목록. DIR 의 사본이 이미 그대로인가?"""
@@ -985,18 +1108,7 @@ def cmd_same(args):
     if last != set(files):
         print(json.dumps({"same": False}))
         return 0
-    h = hashlib.sha1()
-    for f in files:
-        if f.endswith("/"):
-            there = "d" if os.path.isdir(os.path.join(d, f)) else "-"
-            h.update(("%s\t%s\0" % (f, there)).encode("utf-8", "surrogateescape"))
-            continue
-        try:
-            st = os.lstat(os.path.join(d, f))
-            h.update(("%s\t%d\t%d\0" % (f, int(st.st_mtime), st.st_size)).encode("utf-8", "surrogateescape"))
-        except OSError:
-            h.update(("%s\t-\0" % f).encode("utf-8", "surrogateescape"))
-    print(json.dumps({"same": h.hexdigest() == want.strip()}))
+    print(json.dumps({"same": print_of(d, files) == want.strip()}))
     return 0
 
 

@@ -539,6 +539,10 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
     if remote:
         # results left by an earlier run must not come back as this one's / 앞선 실행의 결과가 이번 것으로 오지 않게
         args += ["--root", remote, "--clear", json.dumps(placed.get("results") or [])]
+        if placed.get("expect") and not old:
+            # the copy as the scheduler last found it: checked there before the job starts
+            # 배정 담당이 마지막으로 본 사본: 작업 시작 전에 거기서 확인한다
+            args += ["--expect", placed["expect"]]
         if placed.get("track"):
             # what the job changes in a git project comes back after it / git 프로젝트에서 작업이 바꾼 것은 뒤에 돌아온다
             args += ["--track", json.dumps({"skip": C.walk_skip(), "paths": list(C.NEVER_SEND_PATHS),
@@ -638,6 +642,8 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
     err.t.join(5)
     if result.get("nodir") == "1":
         return "nodir", int(result.get("exit", 127)), None
+    if result.get("stale") == "1":
+        return "stale", int(result.get("exit", 75)), None
     if "exit" in result:
         code = int(result["exit"])
         if blocked:
@@ -1145,6 +1151,9 @@ def cmd_run(argv):
            "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd, cwd) if kind != "docker" else [],
            "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": [], "binds": bool(binds),
            "follow": follow, "outer": outer,
+           # it can have the copy checked there instead of the scheduler asking first / 배정 담당이 먼저 묻는 대신
+           # 거기서 사본을 확인하게 할 수 있다
+           "expects": 1,
            # the tmux pane the line came from (Claude's), so hivemux's office can send that Claude's bee out
            # 줄이 나온 tmux 창 (Claude 의 것). hivemux 사무실이 그 Claude 의 벌을 내보낼 수 있게
            "pane": os.environ.get("TMUX_PANE", ""),
@@ -1271,6 +1280,17 @@ def cmd_run(argv):
             link.close()
             return rc
         state, code, stats = run_remote(link, placed, run_cmd, kind, root, quiet_nodir=not on or bool(given))
+        if state == "stale" and not req.get("fresh"):
+            # the copy there was not as the scheduler trusted: nothing ran; once more, with the copy synced first
+            # 거기 사본이 배정 담당이 믿은 대로가 아니었다: 아무것도 돌지 않았다. 사본을 먼저 맞춰 한 번 더
+            send_quiet(link, {"op": "done", "exit": code, "record": False, "stale": True})
+            link.close()
+            link = connect()
+            if not link:
+                return run_here(cmd, cwd, away, _("the scheduler did not answer"),
+                                _("the scheduler did not answer; running here"))
+            req = dict(req, fresh=True, id=req["id"] + "s")
+            continue
         if state == "nodir":
             # the worker has no such folder (not in its copy, e.g. a folder git does not track): run it here
             # 일꾼에 그 폴더가 없다 (git 이 모르는 폴더 등): 여기서 돌린다
@@ -2097,6 +2117,16 @@ def cmd_built(argv):
     return 0
 
 
+def cmd_took(_argv):
+    """took: after a Bash call (the PostToolUse hook, through libexec/hivemux-swarm-took): how long a line the hook
+    left here took, into the history. / Bash 호출 뒤 (PostToolUse 훅): 훅이 여기 남긴 줄이 걸린 시간을 기록에."""
+    try:
+        C.keep_took(json.load(sys.stdin))
+    except (ValueError, OSError):
+        pass
+    return 0
+
+
 def cmd_hook(argv):
     if argv and argv[0] in ("install", "uninstall", "status"):
         return hook_settings(argv[0])
@@ -2149,10 +2179,13 @@ def decide(data):
             # a line that runs a program; looks at and small edits of files stay here, where the files are
             # 프로그램을 돌리는 줄. 파일 보기와 작은 고치기는 파일이 있는 여기 남는다
             reason = C.here_only(rest, at, r2, s2, node=a["node"], follow=True)
-            if not reason and C.quick(r2, rest):
-                # it ends sooner than its trip there would take / 거기까지 가는 것보다 빨리 끝난다
-                C.hook_log("given to %s, runs here (it took under %gs the last times): %s" % (a["node"], C.QUICK_S,
-                                                                                            rest[:80]))
+            if not reason and not C.worth_sending(r2, rest, s2):
+                # nothing in it worth the trip there (about a second): here, sooner; its time kept for next time
+                # 거기까지 갈 (1초쯤) 만한 것이 없다: 여기서 더 빨리. 걸린 시간은 다음을 위해 남긴다
+                C.hook_log("given to %s, runs here (%s): %s" % (
+                    a["node"], _("it took under %gs the last times", C.QUICK_S) if C.quick(r2, rest)
+                    else _("nothing in it is known to take long"), rest[:80]))
+                C.time_here(data.get("tool_use_id"), r2, rest)
                 return None
             if reason == _("it runs in the background") and not C.denied_by_rules(cmd, cwd):
                 # what the line sends to the background goes there; the rest (the wait, the look at its files) here
@@ -2276,6 +2309,18 @@ def hook_settings(what):
                                                   shlex.quote(stable_path()), "timeout": 10}]})
     if not pre:
         hooks.pop("PreToolUse")
+    # after a Bash call: how long a line left here took (a shell script, Python only for those lines)
+    # Bash 호출 뒤: 여기 남긴 줄이 걸린 시간 (셸 스크립트. 그 줄에만 Python)
+    took = os.path.join(os.path.dirname(os.path.dirname(stable_path())), "libexec", "hivemux-swarm-took")
+    for ev in ("PostToolUse", "PostToolUseFailure"):
+        post = hooks.setdefault(ev, [])
+        for ent in post:
+            ent["hooks"] = [h for h in ent.get("hooks", []) if "hivemux-swarm-took" not in h.get("command", "")]
+        post[:] = [e for e in post if e.get("hooks")]
+        if what == "install":
+            post.append({"matcher": "Bash", "hooks": [{"type": "command", "command": shlex.quote(took), "timeout": 5}]})
+        if not post:
+            hooks.pop(ev)
     if not hooks:
         s.pop("hooks")
     if os.path.exists(path):
@@ -2362,7 +2407,7 @@ def main(argv):
         return 0
     cmd, rest = argv[0], argv[1:]
     table = {"run": cmd_run, "add": cmd_add, "remove": cmd_remove, "status": cmd_status, "doctor": cmd_doctor,
-             "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook,
+             "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook, "took": cmd_took,
              "daemon": cmd_daemon, "join": join, "built": cmd_built, "menu": cmd_menu,
              "office": cmd_office, "assign": cmd_assign}
     if cmd not in table:
