@@ -708,6 +708,16 @@ check "  ...the line's pane is away at the worker running it, with the command; 
   "ojs $T/office.json '[(x[\"pane\"], x[\"annex\"], x[\"what\"]) for x in o[\"away\"]] == [(\"%77\", \"pc3\", \"sleep 5\")] and [j[\"pane\"] for j in o[\"data\"][\"jobs\"]] == [\"%77\"]'"
 check "  ...the projects: each folder with its project, its name in it and branch, and what swarm ran there (no warm-ups)" \
   "ojs $T/office.json 'any(f[\"project\"] == \"proj\" and f[\"name\"] == \"\" and f[\"n\"] > 0 and f[\"runs\"] and f[\"branch\"] and all(r[\"cmd\"] != \"true\" for r in f[\"runs\"]) for f in o[\"data\"][\"folders\"]) and any(f[\"project\"] == \"team\" for f in o[\"data\"][\"folders\"])'"
+check "  ...each run as it was written, flags and all, not the key history groups it by" \
+  "ojs $T/office.json 'any(\" -\" in r[\"cmd\"] or \"/\" in r[\"cmd\"] for f in o[\"data\"][\"folders\"] for r in f[\"runs\"])'"
+# a history from before the command was kept: its runs show their key / 명령을 적기 전의 기록: 열쇠를 보여 준다
+mkdir -p "$T/old-hist/data" "$T/old-hist/config" "$T/old-hist/p"
+python3 -c 'import sqlite3, sys, time; d = sqlite3.connect(sys.argv[1]); d.execute("create table runs (project text, key text, node text, secs real, cpu real, rss real, disk real, exit int, t real)"); d.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (sys.argv[2], "make", "pc2", 1, 0, 0, 0, 0, time.time())); d.commit()' \
+  "$T/old-hist/data/history.sqlite" "$(HIVEMUX_SWARM_HOME=$T/old-hist python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(C.project_id(sys.argv[2]))' "$HERE/../lib" "$T/old-hist/p")"
+out=$(HIVEMUX_SWARM_HOME="$T/old-hist" python3 -c 'import importlib.machinery as M, importlib.util as U, sys
+l = M.SourceFileLoader("hs", sys.argv[1]); m = U.module_from_spec(U.spec_from_loader("hs", l)); l.exec_module(m)
+print([r["cmd"] for f in m.office_folders({sys.argv[2]: {"node": "pc2"}}, {}) for r in f["runs"]])' "$S" "$T/old-hist/p" 2>&1)
+check "  ...a history from before the command was kept: its runs show their key" "[ \"\$out\" = \"['make']\" ]"
 check "  ...not a folder gone here" "ojs $T/office.json 'not any(\"gone-worktree\" in r for r in list(o[\"data\"][\"assignments\"]) + [f[\"root\"] for f in o[\"data\"][\"folders\"]])'"
 upto 30 $op
 mkdir -p "$T/office-off/config" && printf '[[worker]]\nhost = "x@192.0.2.1"\nname = "far"\n' > "$T/office-off/config/config.toml"

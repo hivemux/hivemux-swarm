@@ -17,7 +17,7 @@
    office` 가 낸 것을 `data` 로 (메시지 {type: "hivemux", data, lang, dark}) 몇 초마다 다시 준다. 보여 주기만 한다.
    터미널의 `hivemux swarm status` 가 보이는 것을 모두: Mac 들의 지도와 거기로 가는 일, Mac 마다 카드 (터미널 막대와
    같은 칸으로 나눈 CPU 와 메모리, 지난 몇 분의 흐름, 거기서 도는 일, 사본과 설치), 대기열, 포트, 그리고 프로젝트: 카드
-   하나에 그 폴더들 (본 폴더, 워크트리), 가지, 저마다 도는 곳과 오늘 swarm 이 거기서 돌린 일.
+   하나에 그 폴더들 (프로젝트 폴더, 워크트리), 가지, 저마다 도는 곳과 오늘 swarm 이 거기서 돌린 일.
    모양은 사무실의 팀 페이지 (hivemux share/office/team.html) 를 따른다: 같은 종이, 카드, 낱말. 벌집이라 육각형. */
 :root {
   --bg: #f5f3ee; --panel: #ffffff; --soft: #faf8f3; --soft2: #f3efe6; --line: #e6e1d6; --line2: #f0ebe0; --edge: #d9d3c5;
@@ -199,7 +199,7 @@ main { max-width: 1440px; margin: 0 auto; padding: 18px 28px 40px; display: flex
 .rows .r b { color: var(--fg); font-size: 12.5px; }
 .rows .arrow { color: var(--faint); font-weight: 800; }
 /* projects: a card each, its folders (the main one, its worktrees) with where they run and what ran there
-   프로젝트: 카드 하나씩. 그 폴더들 (본 폴더, 워크트리) 과 도는 곳, 거기서 돈 일 */
+   프로젝트: 카드 하나씩. 그 폴더들 (프로젝트 폴더, 워크트리) 과 도는 곳, 거기서 돈 일 */
 .projs { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 560px), 1fr)); align-items: start; }
 .proj { overflow: hidden; }
 .ph { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 14px 16px 12px; border-bottom: 1px solid var(--line2); }
@@ -219,7 +219,10 @@ main { max-width: 1440px; margin: 0 auto; padding: 18px 28px 40px; display: flex
 .runs { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
 .runs li { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; font-size: 12px; }
 .runs .ok { color: var(--ok); font-weight: 800; } .runs .no { color: var(--bad); font-weight: 800; }
-.runs code { font: 12px var(--f-mono); color: var(--fg); overflow-wrap: anywhere; }
+.runs code { font: 12px var(--f-mono); color: var(--fg); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.more summary { cursor: pointer; font-size: 12px; color: var(--muted); padding: 2px 0 2px 24px; }
+.more summary:hover { color: var(--fg2); }
+.more[open] summary { margin-bottom: 3px; }
 .runs .m { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .runs .m b { color: var(--fg2); font-weight: 600; }
 .none { font-size: 12px; color: var(--faint); }
@@ -477,7 +480,7 @@ function side() {
 }
 // the projects swarm sends work from: a card each, with its folders (the main one, its worktrees), where each runs and
 // what ran there in the last day (jobs swarm placed; lines run here by themselves are not counted)
-// swarm 이 일을 내보내는 프로젝트: 카드 하나씩. 그 폴더들 (본 폴더, 워크트리), 저마다 도는 곳과 지난 하루 동안 거기서
+// swarm 이 일을 내보내는 프로젝트: 카드 하나씩. 그 폴더들 (프로젝트 폴더, 워크트리), 저마다 도는 곳과 지난 하루 동안 거기서
 // 돈 일 (swarm 이 배정한 일. 여기서 그냥 돈 줄은 세지 않는다)
 function projects() {
   const F = D.folders || [];
@@ -502,12 +505,19 @@ function fo(f) {
     : here ? `<b>${tr('이 Mac에 고정', 'kept on this Mac')}</b>`
     : `<span class="ar">→</span><b>${esc(f.node)}</b>${f.ready ? `<span class="st g">${tr('준비됨', 'ready')}</span>` : `<span class="st w">${tr('준비 중', 'preparing')}</span>`}`
       + (f.auto ? `<span class="st n">${tr('swarm이 고름', 'picked by swarm')}</span>` : '');
-  const name = f.name ? `<span class="nm" title="${esc(f.root)}">${esc(f.name)}</span>` : `<span class="nm main" title="${esc(f.root)}">${tr('본 폴더', 'main folder')}</span>`;
-  const runs = (f.runs || []).length ? '<ul class="runs">' + f.runs.map(r => {
+  const name = f.name ? `<span class="nm" title="${esc(f.root)}">${esc(f.name)}</span>` : `<span class="nm main" title="${esc(f.root)}">${tr('프로젝트 폴더', 'project folder')}</span>`;
+  // the latest five; the rest of the day under a fold that stays open across refreshes
+  // 최근 다섯 개. 나머지는 접어 두고, 펼친 것은 새로 그려도 그대로 둔다
+  const li = r => {
     const ok = !r.exit, at = r.node === 'master' ? tr('이 Mac', 'this Mac') : r.node;
-    return `<li><span class="${ok ? 'ok' : 'no'}" title="${esc(tr('끝난 코드', 'exit code'))} ${esc(r.exit)}">${ok ? '✓' : '✕'}</span><code>${esc(r.cmd)}</code>`
+    const cmd = String(r.cmd || '').replace(/\s+/g, ' ').trim();
+    return `<li><span class="${ok ? 'ok' : 'no'}" title="${esc(tr('끝난 코드', 'exit code'))} ${esc(r.exit)}">${ok ? '✓' : '✕'}</span><code title="${esc(r.cmd)}">${esc(cmd)}</code>`
       + `<span class="m"><b>${esc(at)}</b> · ${esc(ago(r.secs))} · ${esc(tr(`${ago(r.ago)} 전`, `${ago(r.ago)} ago`))}</span></li>`;
-  }).join('') + (f.n > f.runs.length ? `<li><span></span><span class="none">${esc(tr(`외 ${f.n - f.runs.length}개`, `and ${f.n - f.runs.length} more`))}</span></li>` : '') + '</ul>'
+  };
+  const rs = f.runs || [], first = rs.slice(0, 5), rest = rs.slice(5), more = f.n - rs.length;
+  const fold = rest.length ? `<details class="more" data-k="${esc(f.root)}"${openRuns.has(f.root) ? ' open' : ''}><summary>${esc(tr(`${rest.length}개 더 보기`, `${rest.length} more`))}</summary><ul class="runs">${rest.map(li).join('')}</ul></details>` : '';
+  const runs = rs.length ? '<ul class="runs">' + first.map(li).join('') + '</ul>' + fold
+      + (more > 0 ? `<span class="none">${esc(tr(`그 전 ${more}개는 생략`, `${more} earlier left out`))}</span>` : '')
     : `<span class="none">${tr('지난 24시간 동안 swarm이 맡은 일 없음', 'nothing swarm ran in the last 24 hours')}</span>`;
   return `<div class="fo"><div class="fh">${name}${f.branch ? `<span class="br">${esc(f.branch)}</span>` : ''}<span class="where">${where}</span></div>${runs}</div>`;
 }
@@ -565,6 +575,9 @@ setInterval(() => {
   const dt = (Date.now() - AT) / 1000;
   for (const el of document.querySelectorAll('[data-since]')) el.textContent = ago(+el.dataset.since + dt);
 }, 1000);
+// the folds of runs that are open, by folder, so a refresh keeps them open / 펼친 일 목록 (폴더별). 새로 그려도 펼친 채로
+const openRuns = new Set();
+document.addEventListener('toggle', e => { const d = e.target; if (d.classList && d.classList.contains('more')) d.open ? openRuns.add(d.dataset.k) : openRuns.delete(d.dataset.k); }, true);
 let lastW = 0;
 addEventListener('resize', () => { if (D && Math.abs(innerWidth - lastW) > 40) { lastW = innerWidth; render(); } });
 addEventListener('message', e => {

@@ -130,12 +130,18 @@ class History:
         self.db.execute("create table if not exists runs (project text, key text, node text, secs real, cpu real,"
                         " rss real, disk real, exit int, t real)")
         self.db.execute("create index if not exists runs_pk on runs (project, key, t)")
+        # each run's command as written, for the office page, in a table of its own: runs keeps its columns, so an
+        # older scheduler still writes it / 실행마다 적힌 그대로의 명령 (사무실 페이지용). 따로 둔다: runs 의 열이
+        # 그대로라 예전 배정 담당도 계속 쓴다
+        self.db.execute("create table if not exists said (run integer primary key, cmd text)")
         self.db.commit()
 
-    def add(self, project, key, node, r):
-        self.db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)",
-                        (project, key, node, r.get("secs", 0), r.get("cpu", 0), r.get("rss", 0), r.get("disk", 0),
-                         r.get("exit", 0), time.time()))
+    def add(self, project, key, node, r, cmd=None):
+        c = self.db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)",
+                            (project, key, node, r.get("secs", 0), r.get("cpu", 0), r.get("rss", 0),
+                             r.get("disk", 0), r.get("exit", 0), time.time()))
+        if cmd:
+            self.db.execute("insert or replace into said values (?,?)", (c.lastrowid, cmd))
         self.db.commit()
 
     def estimate(self, project, key):
@@ -2080,7 +2086,7 @@ class Daemon:
     def done(self, job, msg):
         try:
             if msg.get("record", True) and job["kind"] == "short":
-                self.hist.add(job["project"], job["key"], job["node"], msg)
+                self.hist.add(job["project"], job["key"], job["node"], msg, job.get("cmd"))
         except Exception as e:
             log("history:", e)
         b = msg.get("build")

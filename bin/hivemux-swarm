@@ -1897,7 +1897,7 @@ def used_lately(day=86400):
     return out
 
 
-def office_folders(assigned, on, day=86400, keep=5):
+def office_folders(assigned, on, day=86400, keep=30):
     """The folders for the office's swarm page, each with its project (a worktree with the project it lies in), its
     name there, its branch, where it runs, and what ran from it in the last day (the copy warm-ups left out).
     사무실 swarm 페이지의 폴더들. 저마다 프로젝트 (워크트리는 그것이 든 프로젝트), 그 안의 이름, 가지, 도는 곳, 지난
@@ -1920,8 +1920,14 @@ def office_folders(assigned, on, day=86400, keep=5):
         try:
             import sqlite3
             db = sqlite3.connect("file:%s?mode=ro" % C.HISTORY, uri=True, timeout=0.5)
-            rows = db.execute("select project, key, node, secs, exit, t from runs where t > ? and key != 'true' and "
-                              "project in (%s) order by t desc" % ",".join("?" * len(by)),
+            # the command as written where the history has it, else its key (an older history)
+            # 기록에 있으면 적힌 그대로의 명령, 없으면 열쇠 (예전 기록)
+            has = db.execute("select 1 from sqlite_master where name = 'said'").fetchone()
+            rows = db.execute("select project, %s, node, secs, exit, t from runs %s where t > ? and key != 'true' "
+                              "and project in (%s) order by t desc" % (
+                                  "coalesce(said.cmd, key)" if has else "key",
+                                  "left join said on said.run = runs.rowid" if has else "",
+                                  ",".join("?" * len(by))),
                               [time.time() - day] + list(by)).fetchall()
             db.close()
         except Exception:
