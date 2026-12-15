@@ -929,7 +929,11 @@ class Worker(Node):
         if files is None:
             # outside git: the output folders there stay (a build home's outputs)
             # git 밖: 거기 산출물 폴더는 남긴다 (빌드 집의 산출물)
+            # nor the projects inside (worktrees, checkouts): each has its own copy at the same place there, which
+            # stays / 안의 프로젝트 (워크트리, 체크아웃) 도 아니다: 저마다 거기 같은 자리에 자기 사본이 있고, 그것은 남는다
+            inner = await asyncio.get_event_loop().run_in_executor(None, C.inner_projects, root)
             skip = sorted(set(C.NEVER_SEND) | set(C.output_dirs())) + ["/" + x for x in C.NEVER_SEND_PATHS + tuple(res)] + \
+                ["/" + x for x in inner] + \
                 ([] if send_env else [".env*"])
             # sockets and devices (a running browser's, a server's) cannot be made there and mean nothing there
             # 소켓과 장치 (도는 브라우저나 서버의 것) 는 거기 만들 수 없고 거기서 뜻도 없다

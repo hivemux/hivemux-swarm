@@ -413,12 +413,18 @@ def project_where(cwd):
         if not outer:
             return None, {}, None
         root = d
-    # worktrees inside, each the root of what lies in it / 안의 워크트리: 저마다 그 안의 루트
+    # worktrees inside, each the root of what lies in it; in a folder outside git, any checkout inside
+    # 안의 워크트리: 저마다 그 안의 루트. git 밖 폴더 안이면 어느 체크아웃이든
     top, d = root, root
+    plain = None
     for name in os.path.relpath(cwd, root).split("/") if cwd != root else []:
         d = os.path.join(d, name)
-        if os.path.lexists(os.path.join(d, ".git")) and linked_worktree(d) is not None:
-            outer, top = outer or root, d
+        if os.path.lexists(os.path.join(d, ".git")):
+            if plain is None:
+                plain = not in_git(top)
+            if plain or linked_worktree(d) is not None:
+                outer, top = outer or root, d
+                plain = False
     return top, settings, outer
 
 
@@ -800,6 +806,42 @@ NEVER_SEND = [".git", "node_modules", ".venv", "venv", "target", "dist", "build"
 NEVER_SEND_PATHS = (".hivemux/", ".claude/worktrees/")
 
 
+def in_git(d):
+    """Whether d is in a git checkout (a .git in it or above). / d 가 git 체크아웃 안인지 (거기나 위에 .git)"""
+    d = os.path.realpath(d)
+    while True:
+        if os.path.lexists(os.path.join(d, ".git")):
+            return True
+        up = os.path.dirname(d)
+        if up == d:
+            return False
+        d = up
+
+
+def inner_projects(root):
+    """The folders inside root, a folder outside git, that are projects of their own (a checkout, a worktree, a
+    folder with its own .hivemux-swarm.toml), relative, each ending in /: root's copy leaves them out (each has its
+    own copy, at the same place there), and the walk does not go into them.
+    git 밖 폴더 root 안에서 따로인 프로젝트 (체크아웃, 워크트리, 자기 .hivemux-swarm.toml 이 있는 폴더) 들. 상대 경로,
+    저마다 / 로 끝난다. root 의 사본은 이것들을 빼고 (저마다 거기 같은 자리에 자기 사본이 있다), 훑지도 않는다."""
+    out = []
+    names = set(NEVER_SEND) | set(output_dirs())
+    for dp, dn, _fn in os.walk(root):
+        rel = os.path.relpath(dp, root)
+        rel = "" if rel == "." else rel + "/"
+        keep = []
+        for d in dn:
+            if d in names or (rel + d + "/").startswith(NEVER_SEND_PATHS) or os.path.islink(os.path.join(dp, d)):
+                continue
+            p = os.path.join(dp, d)
+            if os.path.lexists(os.path.join(p, ".git")) or os.path.isfile(os.path.join(p, PROJECT_FILE)):
+                out.append(rel + d + "/")
+            else:
+                keep.append(d)
+        dn[:] = keep
+    return sorted(out)
+
+
 def _git_files(root, *args):
     """git ls-files -z ARGS in root as a list, or None. / root 에서 git ls-files -z ARGS 의 목록, 안 되면 None"""
     try:
@@ -834,7 +876,7 @@ def copy_size(root, settings=None):
                 pass
     else:
         skip_names = set(NEVER_SEND) | set(output_dirs())
-        skip_rel = tuple(NEVER_SEND_PATHS) + tuple(r.rstrip("/") + "/" for r in res)
+        skip_rel = tuple(NEVER_SEND_PATHS) + tuple(r.rstrip("/") + "/" for r in res) + tuple(inner_projects(root))
         for dp, dn, fn in os.walk(root):
             rel = os.path.relpath(dp, root)
             rel = "" if rel == "." else rel + "/"

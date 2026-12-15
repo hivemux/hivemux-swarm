@@ -227,6 +227,18 @@ python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])'
 out=$(cap 60 "$S" run --on pc2 -c 'sh run.sh' 2>&1)
 check "a folder outside git with a socket in it is copied all the same" \
   "echo \"\$out\" | grep -q nogit-ok && [ -f $T/pc2$(pwd -P)/run.sh ] && [ ! -e $T/pc2$(pwd -P)/prof/SingletonSocket ]"
+# a checkout inside (a clone, a worktree) is a project of its own: not in this folder's copy, nor its copy there touched
+# 안에 든 체크아웃 (클론, 워크트리) 은 따로인 프로젝트: 이 폴더의 사본에 없고, 거기 그것의 사본도 건드리지 않는다
+NGP=$(pwd -P); mkdir -p "$NG/sub/inner" && (cd "$NG/sub/inner" && git init -q && echo 'echo inner-ok' > in.sh && seq 1 50 > big.txt)
+mkdir -p "$T/pc2$NGP/sub/inner" && echo theirs > "$T/pc2$NGP/sub/inner/own.txt"
+out=$(cap 60 "$S" run --on pc2 -c 'sh run.sh' 2>&1)
+u1=$(PYTHONPATH=$HERE/../lib python3 -c 'import sys, swarm_common as C; r = C.project_where(sys.argv[1] + "/sub/inner"); print(r[0] == sys.argv[1] + "/sub/inner", r[2] == sys.argv[1], C.project_where(sys.argv[1] + "/sub")[0] == sys.argv[1])' "$NGP")
+check "  ...a checkout inside is a project of its own: left out of the folder's copy, its own copy there kept" \
+  "echo \"\$out\" | grep -q nogit-ok && [ ! -e $T/pc2$NGP/sub/inner/big.txt ] && [ -f $T/pc2$NGP/sub/inner/own.txt ] && [ \"\$u1\" = 'True True True' ]"
+out=$(cd "$NG/sub/inner" && cap 60 "$S" run --on pc2 -c 'sh in.sh' 2>&1)
+check "  ...and a line in it sends that checkout only" \
+  "echo \"\$out\" | grep -q inner-ok && grep -q \"sync $NGP/sub/inner [0-9.]*s [0-9]* files\" $T/home/data/swarmd.log"
+cd "$NG"
 echo "== a project path with a space"
 SP="$T/my proj"; mkdir -p "$SP" && cd "$SP" && git init -q && echo 'echo spaced-ok' > run.sh && touch .hivemux-swarm.toml
 for i in 1 2 3 4 5 6 7 8 9 10; do out=$("$S" run --on pc2 -c 'sh run.sh' 2>&1) && break; sleep 1; done
