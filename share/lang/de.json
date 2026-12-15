@@ -206,6 +206,7 @@
  "it serves the files as they are edited here": "es ist ein Dev-Server für die hier bearbeiteten Dateien",
  "it signs for a device or makes an archive (keys and profiles are on this Mac)": "es signiert für ein Gerät oder erstellt ein Archiv (Schlüssel und Profile sind auf diesem Mac)",
  "it starts %s, which swarm cannot install on a worker": "es startet %s, das swarm auf einem Worker nicht installieren kann",
+ "it took under %gs the last times": "es endete zuletzt in unter %g s",
  "it uses more files git ignores than swarm takes along": "sie nutzt mehr von git ignorierte Dateien, als swarm mitnimmt",
  "it uses this Mac's own logins, sessions or windows (%s)": "sie nutzt Anmeldungen, Sitzungen oder Fenster dieses Macs (%s)",
  "it works on this Mac's own sessions or processes (%s)": "es arbeitet mit Sitzungen oder Prozessen dieses Macs (%s)",

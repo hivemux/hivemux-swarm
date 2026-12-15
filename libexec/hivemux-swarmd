@@ -2297,6 +2297,12 @@ class Daemon:
         come and go). / 일꾼의 고아. copy_keep_days 동안 쓰지 않은 사본, 그리고 여기서 사라진 워크트리의 사본 (에이전트의
         워크트리는 생겼다 사라진다)."""
         keep = self.cfg["limits"]["copy_keep_days"] * 86400
+        # a folder swarm gave a worker by itself that is gone here (an agent's worktree): nothing to give any more
+        # swarm 이 스스로 일꾼에 맡긴 폴더가 여기서 사라졌다 (에이전트의 워크트리): 더 맡길 것이 없다
+        for root, a in list(C.assignments().items()):
+            if (a or {}).get("auto") and not os.path.isdir(root):
+                C.set_assigned(root, None)
+                log("forgot", root, "given to", a.get("node"), "by swarm: gone here")
         for n in list(self.workers.values()):
             if not n.connected:
                 continue

@@ -22,7 +22,7 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
                                   the scheduler (started on demand; install = launchd at login)
 Off for one command: HIVEMUX_SWARM=0.
 """
-import contextlib, errno, fcntl, filecmp, json, os, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import contextlib, errno, fcntl, filecmp, glob, json, os, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
@@ -1060,7 +1060,8 @@ def cmd_run(argv):
     if a and a.get("ready") and a["node"] != C.MASTER_NAME:
         # a folder the line moves to changes only run's own shell; --where takes it back to the hook's line
         # 줄이 옮겨 가는 폴더는 run 의 셸만 바꾼다. --where 가 훅의 줄로 가져간다
-        reason = C.here_only(cmd, cwd, root, settings, node=a["node"], follow=True)
+        reason = C.here_only(cmd, cwd, root, settings, node=a["node"], follow=True) or \
+            (C.quick(root, cmd) and _("it took under %gs the last times", C.QUICK_S))
         n = None
         # a scheduler just started is still connecting: a few seconds, not a run here
         # 막 뜬 배정 담당은 아직 연결 중: 여기서 돌리지 말고 몇 초 기다린다
@@ -1141,7 +1142,7 @@ def cmd_run(argv):
         return run_here(cmd, cwd, away, _("the scheduler still runs older code"),
                         _("the scheduler still runs older code; running here"))
     req = {"op": "place", "id": "j%x%04x" % (int(time.time() * 1000), os.getpid() & 0xFFFF), "cwd": cwd,
-           "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd) if kind != "docker" else [],
+           "root": root, "cmd": cmd, "kind": kind, "tools": C.tools_for(cmd, cwd) if kind != "docker" else [],
            "project": C.project_id(root) if root else "", "settings": settings, "on": on, "exclude": [], "binds": bool(binds),
            "follow": follow, "outer": outer,
            # the tmux pane the line came from (Claude's), so hivemux's office can send that Claude's bee out
@@ -1862,6 +1863,82 @@ def cmd_menu(argv):
     return 0
 
 
+WORKTREE_DIRS = (".hivemux/worktrees/", ".claude/worktrees/", "worktrees/")
+
+
+def git_branch(root):
+    """The branch checked out in root, read from git's files (no git run: the page asks every few seconds).
+    root 에 꺼내 둔 가지. git 의 파일에서 읽는다 (git 을 돌리지 않는다: 페이지가 몇 초마다 묻는다)."""
+    d = root
+    while not os.path.lexists(os.path.join(d, ".git")):
+        if os.path.dirname(d) == d:
+            return ""
+        d = os.path.dirname(d)
+    g = os.path.join(d, ".git")
+    try:
+        if os.path.isfile(g):
+            with open(g) as f:
+                g = os.path.join(d, f.readline().split(":", 1)[1].strip())
+        with open(os.path.join(g, "HEAD")) as f:
+            head = f.read().strip()
+    except (OSError, IndexError):
+        return ""
+    return head[16:] if head.startswith("ref: refs/heads/") else head[:9]
+
+
+def used_lately(day=86400):
+    """The folders whose copies a worker used in the last day (the workers' state): projects swarm worked for, however
+    they were turned on. / 지난 하루 동안 일꾼이 사본을 쓴 폴더 (일꾼 상태): 어떻게 켰든 swarm 이 일한 프로젝트."""
+    out = set()
+    for f in glob.glob(os.path.join(C.WORKERS, "*.json")):
+        for root, t in ((C.read_json(f, {}) or {}).get("used_roots") or {}).items():
+            if isinstance(t, (int, float)) and time.time() - t < day and os.path.isdir(root):
+                out.add(root)
+    return out
+
+
+def office_folders(assigned, on, day=86400, keep=5):
+    """The folders for the office's swarm page, each with its project (a worktree with the project it lies in), its
+    name there, its branch, where it runs, and what ran from it in the last day (the copy warm-ups left out).
+    사무실 swarm 페이지의 폴더들. 저마다 프로젝트 (워크트리는 그것이 든 프로젝트), 그 안의 이름, 가지, 도는 곳, 지난
+    하루 동안 거기서 돈 일 (사본 데우기는 빼고)."""
+    out = []
+    for root in sorted(set(assigned) | set(on) | used_lately(day)):
+        _r, _s, outer = C.project_where(root)
+        top = outer or root
+        rel = "" if top == root else os.path.relpath(root, top)
+        for pre in WORKTREE_DIRS:
+            if rel.startswith(pre):
+                rel = rel[len(pre):]
+                break
+        a = assigned.get(root) or {}
+        out.append({"root": root, "project": os.path.basename(top), "top": top, "name": rel,
+                    "branch": git_branch(root), "node": a.get("node") or "", "ready": bool(a.get("ready")),
+                    "auto": bool(a.get("auto")), "id": C.project_id(root), "runs": [], "n": 0, "away": 0.0})
+    by = {f["id"]: f for f in out}
+    if by:
+        try:
+            import sqlite3
+            db = sqlite3.connect("file:%s?mode=ro" % C.HISTORY, uri=True, timeout=0.5)
+            rows = db.execute("select project, key, node, secs, exit, t from runs where t > ? and key != 'true' and "
+                              "project in (%s) order by t desc" % ",".join("?" * len(by)),
+                              [time.time() - day] + list(by)).fetchall()
+            db.close()
+        except Exception:
+            rows = []
+        for pid, key, node, secs, ex, t in rows:
+            f = by[pid]
+            f["n"] += 1
+            if node != C.MASTER_NAME:
+                f["away"] += secs or 0
+            if len(f["runs"]) < keep:
+                f["runs"].append({"cmd": key, "node": node, "secs": round(secs or 0, 1), "exit": ex,
+                                  "ago": round(time.time() - t)})
+    for f in out:
+        f["away"] = round(f["away"])
+    return out
+
+
 def cmd_office(argv):
     """What hivemux's office shows of the swarm, as one JSON object: the nav entry and its page (share/office/swarm.html,
     shown in a frame that gets `data`), a small building beside the office for each worker ("annexes") and the Claude
@@ -1909,8 +1986,12 @@ def cmd_office(argv):
         annexes = [{"id": nm, "name": nm, "on": False, "load": 0.0, "jobs": 0,
                     "note": _("the scheduler is not running")} for nm in names if nm]
     reg = C.registered()
-    data = {"running": running, "workers": names, "assignments": C.assignments(),
-            "on": reg.get("on", []), "off": reg.get("off", [])}
+    # folders that are here: one gone (a worktree removed) is no folder of this Mac's any more
+    # 여기 있는 폴더만: 사라진 것 (지운 워크트리) 은 더는 이 Mac 의 폴더가 아니다
+    assigned = {k: v for k, v in C.assignments().items() if os.path.isdir(k)}
+    on = [r for r in reg.get("on", []) if os.path.isdir(r)]
+    data = {"running": running, "workers": names, "assignments": assigned, "on": on, "off": reg.get("off", []),
+            "folders": office_folders(assigned, on)}
     if running:
         data.update({k: st.get(k) for k in ("nodes", "queue", "ports", "jobs", "pid", "since")})
     page = os.path.join(os.path.dirname(HERE), "share", "office", "swarm.html")
@@ -2062,6 +2143,11 @@ def decide(data):
             # a line that runs a program; looks at and small edits of files stay here, where the files are
             # 프로그램을 돌리는 줄. 파일 보기와 작은 고치기는 파일이 있는 여기 남는다
             reason = C.here_only(rest, at, r2, s2, node=a["node"], follow=True)
+            if not reason and C.quick(r2, rest):
+                # it ends sooner than its trip there would take / 거기까지 가는 것보다 빨리 끝난다
+                C.hook_log("given to %s, runs here (it took under %gs the last times): %s" % (a["node"], C.QUICK_S,
+                                                                                            rest[:80]))
+                return None
             if reason == _("it runs in the background") and not C.denied_by_rules(cmd, cwd):
                 # what the line sends to the background goes there; the rest (the wait, the look at its files) here
                 # 줄이 뒤로 보내는 것은 그리로. 나머지 (기다림, 그 파일 보기) 는 여기서
@@ -2073,6 +2159,13 @@ def decide(data):
                 # 맡기지 않은 폴더의 규칙으로도 내보내지 않는다: 낡은 파일을 보여 줄 것이다
                 C.hook_log("given to %s, stays here (%s): %s" % (a["node"], reason, rest[:80]))
                 return None
+            part = C.given_segment(rest, at, r2, s2, a["node"]) if reason and reason != _("it changes folder") else None
+            if part and not C.denied_by_rules(cmd, cwd):
+                # only its program goes; what the line writes and reads around it stays here
+                # 프로그램만 간다. 줄이 그 앞뒤로 쓰고 읽는 것은 여기 남는다
+                C.hook_log("given to %s, only its program goes (%s): %s" % (a["node"], reason, rest[:80]))
+                return answer(ti, cmd, cwd, data, "%s%s%s run -c %s%s" % (pre, part[0], self_command(),
+                                                                          shlex.quote(part[1]), part[2]))
             if reason:
                 C.hook_log("given to %s, stays here (%s): %s" % (a["node"], reason, rest[:80]))
             elif not C.denied_by_rules(cmd, cwd):

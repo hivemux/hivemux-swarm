@@ -513,8 +513,19 @@ o1=$(ah 'node src/home.js'); o2=$(ah 'grep -n x src/home.js | head -3; ls'); o3=
 o4=$(ah 'cd src && node home.js 2>&1 | tail -1'); o5=$(ah 'python3 - <<EOF
 print(1)
 EOF'); o6=$(ah 'node src/home.js > ~/x.txt')
-check "hook: a program goes to the worker (no guessing its weight); looks, git, inline code, a path outside stay" \
-  "echo \"\$o1\" | grep -q \"run -c 'node src/home.js'\" && [ -z \"\$o2\$o3\$o5\$o6\" ]"
+check "hook: a program goes to the worker (no guessing its weight); looks, git, inline code stay" \
+  "echo \"\$o1\" | grep -q \"run -c 'node src/home.js'\" && [ -z \"\$o2\$o3\$o5\" ]"
+check "hook: a line writing to a file of this Mac sends only its program; the file is written here" \
+  "onlyheavy \"\$o6\" '' \"'node src/home.js' > ~/x.txt\""
+# a line that ended within a few seconds the last times runs here: its trip there would cost as much
+# 지난번에 몇 초 안에 끝난 줄은 여기서 돈다: 거기까지 가는 것이 그만큼 든다
+python3 -c 'import sys; sys.path.insert(0, sys.argv[2]); import swarm_common as C, sqlite3, time
+db = sqlite3.connect(C.HISTORY)
+for i in range(2):
+    db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (C.project_id(sys.argv[1]), C.cmd_key("node src/home.js quick"), "pc2", 0.4, 0.1, 50, 0, 0, time.time() - i))
+db.commit()' "$(pwd -P)" "$HERE/../lib"
+o1=$(ah 'node src/home.js quick'); o2=$(ah 'node src/home.js slow')
+check "hook: a line that ended within 3 s the last times runs here; one never seen goes" "[ -z \"\$o1\" ] && echo \"\$o2\" | grep -q 'run -c'"
 check "hook: a leading cd stays here, the rest goes" "onlyheavy \"\$o4\" 'cd src && ' \"'node home.js 2>&1 | tail -1'\""
 o1=$(ah 'for s in a b; do node src/home.js $s > /dev/null; done'); o2=$(ah 'for i in $(seq 1 3); do [ -e f ] && break; sleep 1; done; tail -1 f')
 check "hook: a loop that runs a program goes whole; one that waits for a file stays" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
@@ -683,6 +694,8 @@ check "menu with no worker: only adding one, in a window, read from the files (n
 # on one (by its tmux pane); read-only, and with the scheduler off read from the files without starting it
 # hivemux 사무실: 메뉴 항목, 그 페이지, 일꾼마다 건물, 줄이 일꾼에서 도는 Claude (tmux 창으로) 를 JSON 하나로. 읽기만
 # 하고, 배정 담당이 꺼져 있으면 띄우지 않고 파일로 답한다
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; C.set_assigned(sys.argv[2], "pc2", True, True)' \
+  "$HERE/../lib" "$T/gone-worktree"
 (cd "$TWP" && TMUX_PANE=%77 "$S" run --on pc3 -c 'sleep 5' >/dev/null 2>&1) & op=$!
 for i in $(seq 1 30); do "$S" office | grep -q '"%77"' && break; sleep 0.3; done
 "$S" office > "$T/office.json"; orc=$?
@@ -693,6 +706,9 @@ check "  ...a building for each worker, not this Mac, with its load and jobs" \
   "ojs $T/office.json '{\"pc2\", \"pc3\"} <= {a[\"id\"] for a in o[\"annexes\"]} and \"master\" not in {a[\"id\"] for a in o[\"annexes\"]} and all(0 <= a[\"load\"] <= 1 and a[\"on\"] for a in o[\"annexes\"] if a[\"id\"] in (\"pc2\", \"pc3\")) and [a[\"jobs\"] for a in o[\"annexes\"] if a[\"id\"] == \"pc3\"] == [1] and all(a[\"floors\"] in (1, 2) for a in o[\"annexes\"])'"
 check "  ...the line's pane is away at the worker running it, with the command; the job keeps its pane" \
   "ojs $T/office.json '[(x[\"pane\"], x[\"annex\"], x[\"what\"]) for x in o[\"away\"]] == [(\"%77\", \"pc3\", \"sleep 5\")] and [j[\"pane\"] for j in o[\"data\"][\"jobs\"]] == [\"%77\"]'"
+check "  ...the projects: each folder with its project, its name in it and branch, and what swarm ran there (no warm-ups)" \
+  "ojs $T/office.json 'any(f[\"project\"] == \"proj\" and f[\"name\"] == \"\" and f[\"n\"] > 0 and f[\"runs\"] and f[\"branch\"] and all(r[\"cmd\"] != \"true\" for r in f[\"runs\"]) for f in o[\"data\"][\"folders\"]) and any(f[\"project\"] == \"team\" for f in o[\"data\"][\"folders\"])'"
+check "  ...not a folder gone here" "ojs $T/office.json 'not any(\"gone-worktree\" in r for r in list(o[\"data\"][\"assignments\"]) + [f[\"root\"] for f in o[\"data\"][\"folders\"]])'"
 upto 30 $op
 mkdir -p "$T/office-off/config" && printf '[[worker]]\nhost = "x@192.0.2.1"\nname = "far"\n' > "$T/office-off/config/config.toml"
 out=$(HIVEMUX_SWARM_HOME="$T/office-off" "$S" office); orc=$?
@@ -1288,6 +1304,56 @@ print(bad or "ok")
 PY
 out=$(HIVEMUX_SWARM_HOME="$T/sdh" py "$(cat $T/sd.py)" "$AGT" "$(mktemp -d "$T/sd.XXXX")" 2>&1)
 check "an install's environment, worktrees of one repository, a first copy seeded from a sibling" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+cat > "$T/st.py" <<'PY'
+import json, os, subprocess
+import swarm_common as C
+tmp, AGT, bad = sys.argv[2], sys.argv[1], []
+def expect(name, ok):
+    if not ok:
+        bad.append(name)
+W = os.path.realpath(tmp) + "/outer"; os.makedirs(W + "/wt/app"); open(W + "/wt/app/.git", "w").write("gitdir: x\n")
+expect("a tool's own place is a tool there, not a path of this Mac",
+       C.tool_path("/opt/homebrew/bin/mise)\"") == "mise" and C.tool_path("/opt/homebrew/lib/x") is None and
+       not C._outside("/opt/homebrew/bin/mise", None) and C._outside("/Users/x/y", None))
+expect("inside a folder at its own path: its files and work yes; a team's notes, a worktree in it and locks no",
+       not C._outside(W + "/e2e/chrome.mjs", W) and not C._outside(W + "/.hivemux/work/x.mjs", W) and
+       C._outside(W + "/.hivemux/notes/board.md", W) and C._outside(W + "/.hivemux/questions.md", W) and
+       C._outside(W + "/wt/app/src/a.js", W) and C._outside(W + "/worktrees/e2e-lock.mjs", W) and
+       C._outside(W + "/tools/.chrome/.lock", W) and not C._outside(W + "/e2e/package-lock.json", W))
+open(W + "/run", "w").write('#!/usr/bin/env bash\nM="$(command -v mise || echo /opt/homebrew/bin/mise)"\nexec "$M" exec -- "$@"\n')
+expect("what a wrapper runs needs its tools too (bin/run node x, mise exec -- node)",
+       C.tools_for("./run node x.mjs", W) == ["node"] and C.tools_for("mise exec -- node -v") == ["mise", "node"] and
+       C.tools_named(open(W + "/run").read()) == ["mise"])
+expect("quotes swarm cannot read, or code like a pattern, do not stop it",
+       C.light_line('Q() { docker exec m sh -c "mysql -p\\"\\$P\\" -e \\"$1\\"" | grep -v W; }') is False and
+       C.taken_files("python3 -c \"import re; re.findall(r'[i-2]', s)\" x[i-2]", W, W) is not None)
+seg = C.given_segment("mkdir -p /tmp/x && node a.mjs --r > /tmp/x/a.txt 2>&1; tail -3 /tmp/x/a.txt", W, W, {}, "w")
+expect("a given folder's line writing here: only its program goes", seg == ("mkdir -p /tmp/x && ", "node a.mjs --r",
+       " > /tmp/x/a.txt 2>&1; tail -3 /tmp/x/a.txt"))
+expect("  ...not two programs, nor one fed by a pipe, nor one after a cd",
+       C.given_segment("node a > /tmp/a; node b > /tmp/b", W, W, {}, "w") is None and
+       C.given_segment("cat x | node a > /tmp/a", W, W, {}, "w") is None and
+       C.given_segment("cd e2e && node a > /tmp/a", W, W, {}, "w") is None)
+# the link at the master's path: folders swarm left for links inside give way; the worker's own files do not
+# 마스터 경로의 링크: 안쪽 링크를 위해 swarm 이 남긴 폴더는 비켜 주고, 일꾼 자신의 파일은 아니다
+H = os.path.realpath(tmp) + "/h"; c = H + "/copies"
+for d in (c + H + "/p", c + H + "/p/wt/a"):
+    os.makedirs(d); open(d + "/.hivemux-swarm-copy", "w").close()
+ag = lambda *a: json.loads(subprocess.run([sys.executable, AGT] + list(a), capture_output=True, text=True,  # noqa: E731
+                                          env=dict(os.environ, HOME=H)).stdout or "{}")
+r1 = ag("samepath", "--link", H + "/p/wt/a", "--dir", c + H + "/p/wt/a")
+r2 = ag("samepath", "--link", H + "/p", "--dir", c + H + "/p")
+r3 = ag("samepath", "--link", H + "/p/wt/a", "--dir", c + H + "/p/wt/a")
+expect("a project's link takes the place of the folders its worktree's link left, which then leads through it",
+       [r1.get("samepath"), r2.get("samepath"), r3.get("samepath")] == ["ok", "ok", "ok"] and
+       os.path.islink(H + "/p") and os.path.isfile(H + "/p/wt/a/.hivemux-swarm-copy"))
+os.unlink(H + "/p"); os.makedirs(H + "/p/wt"); open(H + "/p/mine.txt", "w").write("mine")
+expect("  ...never over the worker's own files", ag("samepath", "--link", H + "/p", "--dir", c + H + "/p").get(
+       "samepath") == "taken" and open(H + "/p/mine.txt").read() == "mine")
+print(bad or "ok")
+PY
+out=$(HIVEMUX_SWARM_HOME="$T/sth" py "$(cat $T/st.py)" "$AGT" "$(mktemp -d "$T/st.XXXX")" 2>&1)
+check "tools by their place and behind wrappers, what is outside a folder, lines split in a given folder, links that nest" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 cat > "$T/rv.py" <<'PY'
 import asyncio, os, subprocess, time, types
 import swarm_common as C

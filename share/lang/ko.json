@@ -206,6 +206,7 @@
  "it serves the files as they are edited here": "여기서 고치는 파일을 보여 주는 개발 서버다",
  "it signs for a device or makes an archive (keys and profiles are on this Mac)": "기기용으로 서명하거나 아카이브를 만듭니다 (키와 프로필은 이 Mac 에 있음)",
  "it starts %s, which swarm cannot install on a worker": "%s 을(를) 띄우는데, swarm 은 이것을 일꾼에 설치할 수 없다",
+ "it took under %gs the last times": "지난번에 %g초 안에 끝났기 때문",
  "it uses more files git ignores than swarm takes along": "swarm 이 들고 갈 수 있는 것보다 많은, git 이 무시하는 파일을 씁니다",
  "it uses this Mac's own logins, sessions or windows (%s)": "이 Mac 의 로그인, 세션, 창을 씁니다 (%s)",
  "it works on this Mac's own sessions or processes (%s)": "이 Mac 자신의 세션이나 프로세스를 다룬다 (%s)",

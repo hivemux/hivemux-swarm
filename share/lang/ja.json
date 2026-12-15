@@ -206,6 +206,7 @@
  "it serves the files as they are edited here": "ここで編集するファイルを見せる開発サーバー",
  "it signs for a device or makes an archive (keys and profiles are on this Mac)": "デバイス向けに署名するかアーカイブを作ります (鍵とプロファイルはこの Mac にあります)",
  "it starts %s, which swarm cannot install on a worker": "%s を起動するが、swarm はこれをワーカーにインストールできない",
+ "it took under %gs the last times": "前回は%g秒以内に終わったため",
  "it uses more files git ignores than swarm takes along": "swarm が持っていける以上の、git が無視するファイルを使う",
  "it uses this Mac's own logins, sessions or windows (%s)": "この Mac のログイン、セッション、ウィンドウを使う (%s)",
  "it works on this Mac's own sessions or processes (%s)": "この Mac 自身のセッションやプロセスを扱う (%s)",

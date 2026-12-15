@@ -1221,6 +1221,25 @@ def _ours(link, d):
         return False
 
 
+def _scaffold(top, d):
+    """top holds only folders and swarm's links to copies inside d at the same places (what links for projects inside
+    it left on their way): nothing of the worker's own. / top 에는 폴더와, d 안 같은 자리의 사본으로 가는 swarm 의 링크만
+    있다 (안쪽 프로젝트의 링크가 가는 길에 남긴 것): 일꾼 자신의 것은 없다."""
+    found = False
+    for dirpath, dirnames, filenames in os.walk(top):
+        for n in list(dirnames):
+            q = os.path.join(dirpath, n)
+            if os.path.islink(q):
+                dirnames.remove(n)
+                want = os.path.join(d, os.path.relpath(q, top))
+                if os.readlink(q) != want or not os.path.isfile(os.path.join(want, COPY_MARK)):
+                    return False
+                found = True
+        if [f for f in filenames if f != ".DS_Store"]:
+            return False
+    return found
+
+
 def cmd_samepath(args):
     """--link PATH --dir DIR: at the master's own path PATH, a link to the copy DIR, so a script that names its
     project's full path finds it here too. Only inside this account's home and only where nothing is: the worker's
@@ -1230,12 +1249,23 @@ def cmd_samepath(args):
     o, _x = parse_opts(args, {"link", "dir"})
     link, d = os.path.expanduser(o["link"]).rstrip("/"), os.path.expanduser(o["dir"])
     home = os.path.realpath(os.path.expanduser("~"))
-    if _ours(link, d) and os.path.exists(os.path.join(d, COPY_MARK)):
+    if (_ours(link, d) or (os.path.lexists(link) and not os.path.islink(link) and
+                           os.path.realpath(link) == os.path.realpath(d) != os.path.abspath(link))) and \
+            os.path.exists(os.path.join(d, COPY_MARK)):
+        # its own link, or the link of the project it lies in leads there / 제 링크, 또는 그것이 든 프로젝트의 링크가 데려간다
         print(json.dumps({"samepath": "ok"}))
         return 0
     if not os.path.exists(os.path.join(d, COPY_MARK)) or os.path.realpath(d) == os.path.realpath(link):
         print(json.dumps({"samepath": "no"}))   # no copy, or the copy is at that path itself / 사본이 없거나 바로 그 경로
         return 0
+    if os.path.isdir(link) and not os.path.islink(link) and _scaffold(link, d):
+        # folders swarm made on the way to the links of projects inside this one (worktrees): this one's link takes
+        # their place, and theirs lead on through it / 이 안 프로젝트 (워크트리) 의 링크로 가는 길에 swarm 이 만든
+        # 폴더들: 이것의 링크가 그 자리를 대신하고, 그것들의 링크는 이것을 거쳐 이어진다
+        for dirpath, dirnames, filenames in os.walk(link, topdown=False):
+            for x in filenames + [n for n in dirnames if os.path.islink(os.path.join(dirpath, n))]:
+                os.unlink(os.path.join(dirpath, x))
+            os.rmdir(dirpath)
     up = os.path.dirname(link)
     while up and not os.path.lexists(up):
         up = os.path.dirname(up)

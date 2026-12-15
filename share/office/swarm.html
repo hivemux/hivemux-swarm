@@ -9,13 +9,15 @@
    hands it what `hivemux-swarm office` printed as `data` (a message {type: "hivemux", data, lang, dark}), again every
    few seconds. It only shows, with everything `hivemux swarm status` shows in the terminal: a map of the Macs and
    what flows to them, a card per Mac (its CPU and memory in the same segments as the terminal's bars, how they went
-   over the last minutes, what runs there, copies and installs), the queue, the folders given to workers, the ports.
+   over the last minutes, what runs there, copies and installs), the queue, the ports, and the projects: a card each
+   with its folders (the main one, its worktrees), their branch, where each runs and what swarm ran from it today.
    The look is the office's team page (hivemux share/office/team.html): the same paper, cards and words; hexagons for
    the hive.
    hivemux 사무실의 swarm 페이지: hivemux 가 사무실 자체 막대 아래, 네트워크가 없는 프레임에 띄우고, `hivemux-swarm
    office` 가 낸 것을 `data` 로 (메시지 {type: "hivemux", data, lang, dark}) 몇 초마다 다시 준다. 보여 주기만 한다.
    터미널의 `hivemux swarm status` 가 보이는 것을 모두: Mac 들의 지도와 거기로 가는 일, Mac 마다 카드 (터미널 막대와
-   같은 칸으로 나눈 CPU 와 메모리, 지난 몇 분의 흐름, 거기서 도는 일, 사본과 설치), 대기열, 일꾼에 맡긴 폴더, 포트.
+   같은 칸으로 나눈 CPU 와 메모리, 지난 몇 분의 흐름, 거기서 도는 일, 사본과 설치), 대기열, 포트, 그리고 프로젝트: 카드
+   하나에 그 폴더들 (본 폴더, 워크트리), 가지, 저마다 도는 곳과 오늘 swarm 이 거기서 돌린 일.
    모양은 사무실의 팀 페이지 (hivemux share/office/team.html) 를 따른다: 같은 종이, 카드, 낱말. 벌집이라 육각형. */
 :root {
   --bg: #f5f3ee; --panel: #ffffff; --soft: #faf8f3; --soft2: #f3efe6; --line: #e6e1d6; --line2: #f0ebe0; --edge: #d9d3c5;
@@ -195,6 +197,32 @@ main { max-width: 1440px; margin: 0 auto; padding: 18px 28px 40px; display: flex
 .rows .r { flex: none; text-align: right; font-size: 12px; color: var(--muted); max-width: 52%; }
 .rows .r b { color: var(--fg); font-size: 12.5px; }
 .rows .arrow { color: var(--faint); font-weight: 800; }
+/* projects: a card each, its folders (the main one, its worktrees) with where they run and what ran there
+   프로젝트: 카드 하나씩. 그 폴더들 (본 폴더, 워크트리) 과 도는 곳, 거기서 돈 일 */
+.projs { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 560px), 1fr)); align-items: start; }
+.proj { overflow: hidden; }
+.ph { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 14px 16px 12px; border-bottom: 1px solid var(--line2); }
+.ph h3 { margin: 0; font-size: 17px; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.ph .sum { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.ph .sum b { color: var(--fg2); font-variant-numeric: tabular-nums; }
+.ph .path { flex-basis: 100%; font: 11.5px var(--f-mono); color: var(--faint); overflow-wrap: anywhere; }
+.fo { padding: 12px 16px; border-top: 1px solid var(--line2); display: grid; gap: 8px; }
+.fo:first-of-type { border-top: 0; }
+.fh { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.fh .nm { font-weight: 700; font-size: 14px; overflow-wrap: anywhere; }
+.fh .nm.main { color: var(--muted); font-weight: 600; }
+.br { font: 600 11.5px var(--f-mono); color: var(--fg2); background: var(--soft2); border-radius: 6px; padding: 1px 7px; overflow-wrap: anywhere; }
+.where { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; flex-wrap: wrap; justify-content: flex-end; }
+.where b { font-weight: 700; }
+.where .ar { color: var(--faint); font-weight: 800; }
+.runs { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
+.runs li { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; font-size: 12px; }
+.runs .ok { color: var(--ok); font-weight: 800; } .runs .no { color: var(--bad); font-weight: 800; }
+.runs code { font: 12px var(--f-mono); color: var(--fg); overflow-wrap: anywhere; }
+.runs .m { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.runs .m b { color: var(--fg2); font-weight: 600; }
+.none { font-size: 12px; color: var(--faint); }
+@media (max-width: 640px) { .where { margin-left: 0; justify-content: flex-start; } .runs li { grid-template-columns: 16px minmax(0, 1fr); } .runs .m { grid-column: 2; } }
 .st { display: inline-block; font-size: 11px; font-weight: 700; border-radius: 999px; padding: 1px 8px; margin-top: 2px; }
 .st.g { background: var(--ok-bg); color: var(--ok-fg); } .st.w { background: var(--honey-bg); color: var(--honey-fg); } .st.n { background: var(--soft2); color: var(--muted); }
 .empty { padding: 16px; display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 13px; }
@@ -437,25 +465,48 @@ function side() {
     return `<div><span class="f"><code title="${esc(p.cmd)}">${esc(p.cmd)}</code><small>${esc(String(p.project || '').replace(/-[0-9a-f]{6}$/, ''))}</small>${why}</span>`
       + `<span class="r"><b data-since="${+p.wait || 0}">${esc(ago(p.wait))}</b></span></div>`; }).join('') + '</div>'
     : empty(tr('기다리는 일이 없습니다', 'Nothing is waiting'));
-  h += '</section>' + folders();
+  h += '</section>';
   h += `<section><h2 class="sec">${tr('이어 준 포트', 'Relayed ports')} <span class="n">${ports.length || ''}</span><em>${ports.length ? tr('이 Mac의 localhost로', "on this Mac's localhost") : ''}</em></h2>`;
   h += ports.length ? '<div class="card rows">' + ports.sort((a, b) => +a[0] - +b[0]).map(([p, v]) =>
     `<div><span class="f"><code>localhost:${esc(p)}</code></span><span class="arrow">←</span><span class="r"><b>${esc(v.node === 'master' ? tr('이 Mac', 'This Mac') : v.node)}</b></span></div>`).join('') + '</div>'
     : empty(tr('이어 준 포트가 없습니다', 'No ports relayed'));
   return h + '</section>';
 }
-// the folders given to a worker, and those turned on / 일꾼에 맡긴 폴더와 켠 폴더
-function folders() {
-  const A = D.assignments || {}, a = Object.entries(A).filter(([, v]) => v && v.node), on = (D.on || []).filter(r => !A[r]);
-  let h = `<section><h2 class="sec">${tr('폴더', 'Folders')} <span class="n">${a.length + on.length || ''}</span><em>${a.length || on.length ? tr('어디서 도는지', 'where they run') : ''}</em></h2>`;
-  if (!a.length && !on.length) return h + empty(tr('맡기거나 켠 폴더가 없습니다', 'No folder given or turned on')) + '</section>';
-  return h + '<div class="card rows">' + a.sort().map(([r, v]) => {
-    const here = v.node === 'master', where = here ? tr('이 Mac에 고정', 'kept on this Mac') : v.node;
-    const st = here ? '' : v.ready ? `<span class="st g">${tr('준비됨', 'ready')}</span>` : `<span class="st w">${tr('준비 중', 'preparing')}</span>`;
-    return `<div><span class="f"><b>${esc(folder(r))}</b><small title="${esc(r)}">${esc(r)}</small></span><span class="arrow">→</span>`
-      + `<span class="r"><b>${esc(where)}</b><br>${st}${!here && v.auto ? ` <span class="st n">${tr('swarm이 고름', 'picked by swarm')}</span>` : ''}</span></div>`;
-  }).join('') + on.sort().map(r => `<div><span class="f"><b>${esc(folder(r))}</b><small title="${esc(r)}">${esc(r)}</small></span><span class="arrow">→</span>`
-    + `<span class="r"><b>${tr('여유 있는 곳', 'Wherever there is room')}</b></span></div>`).join('') + '</div></section>';
+// the projects swarm sends work from: a card each, with its folders (the main one, its worktrees), where each runs and
+// what ran there in the last day (jobs swarm placed; lines run here by themselves are not counted)
+// swarm 이 일을 내보내는 프로젝트: 카드 하나씩. 그 폴더들 (본 폴더, 워크트리), 저마다 도는 곳과 지난 하루 동안 거기서
+// 돈 일 (swarm 이 배정한 일. 여기서 그냥 돈 줄은 세지 않는다)
+function projects() {
+  const F = D.folders || [];
+  let h = `<section class="wide"><h2 class="sec">${tr('프로젝트', 'Projects')} <span class="n">${new Set(F.map(f => f.top)).size || ''}</span>`
+    + `<em>${F.length ? tr('폴더마다 도는 곳과 지난 24시간 동안 swarm이 맡은 일', 'where each folder runs, and what swarm ran from it in the last 24 hours') : ''}</em></h2>`;
+  if (!F.length) return h + empty(tr('맡기거나 켠 폴더가 없습니다', 'No folder given or turned on')) + '</section>';
+  const groups = new Map();
+  for (const f of F) { if (!groups.has(f.top)) groups.set(f.top, []); groups.get(f.top).push(f); }
+  const order = [...groups.entries()].sort((a, b) => b[1].reduce((n, f) => n + f.n, 0) - a[1].reduce((n, f) => n + f.n, 0) || a[0].localeCompare(b[0]));
+  return h + '<div class="projs">' + order.map(([top, fs]) => {
+    fs.sort((a, b) => (a.name ? 1 : 0) - (b.name ? 1 : 0) || b.n - a.n || a.name.localeCompare(b.name));
+    const n = fs.reduce((x, f) => x + f.n, 0), away = fs.reduce((x, f) => x + f.away, 0);
+    const sum = !n ? tr('지난 24시간 일 없음', 'no jobs in 24 h')
+      : tr(`일 <b>${n}</b>개`, `<b>${n}</b> ${n === 1 ? 'job' : 'jobs'}`) + (away ? tr(` · 일꾼에서 <b>${esc(ago(away))}</b>`, ` · <b>${esc(ago(away))}</b> on workers`) : tr(' · 모두 이 Mac에서', ' · all on this Mac'));
+    return `<article class="card proj"><div class="ph"><h3>${esc(fs[0].project)}</h3><span class="sum">${sum}</span><span class="path">${esc(top)}</span></div>`
+      + fs.map(fo).join('') + '</article>';
+  }).join('') + '</div></section>';
+}
+function fo(f) {
+  const here = f.node === 'master', on = !f.node;
+  const where = on ? `<b>${tr('여유 있는 곳', 'wherever there is room')}</b>`
+    : here ? `<b>${tr('이 Mac에 고정', 'kept on this Mac')}</b>`
+    : `<span class="ar">→</span><b>${esc(f.node)}</b>${f.ready ? `<span class="st g">${tr('준비됨', 'ready')}</span>` : `<span class="st w">${tr('준비 중', 'preparing')}</span>`}`
+      + (f.auto ? `<span class="st n">${tr('swarm이 고름', 'picked by swarm')}</span>` : '');
+  const name = f.name ? `<span class="nm" title="${esc(f.root)}">${esc(f.name)}</span>` : `<span class="nm main" title="${esc(f.root)}">${tr('본 폴더', 'main folder')}</span>`;
+  const runs = (f.runs || []).length ? '<ul class="runs">' + f.runs.map(r => {
+    const ok = !r.exit, at = r.node === 'master' ? tr('이 Mac', 'this Mac') : r.node;
+    return `<li><span class="${ok ? 'ok' : 'no'}" title="${esc(tr('끝난 코드', 'exit code'))} ${esc(r.exit)}">${ok ? '✓' : '✕'}</span><code>${esc(r.cmd)}</code>`
+      + `<span class="m"><b>${esc(at)}</b> · ${esc(ago(r.secs))} · ${esc(tr(`${ago(r.ago)} 전`, `${ago(r.ago)} ago`))}</span></li>`;
+  }).join('') + (f.n > f.runs.length ? `<li><span></span><span class="none">${esc(tr(`외 ${f.n - f.runs.length}개`, `and ${f.n - f.runs.length} more`))}</span></li>` : '') + '</ul>'
+    : `<span class="none">${tr('지난 24시간 동안 swarm이 맡은 일 없음', 'nothing swarm ran in the last 24 hours')}</span>`;
+  return `<div class="fo"><div class="fh">${name}${f.branch ? `<span class="br">${esc(f.branch)}</span>` : ''}<span class="where">${where}</span></div>${runs}</div>`;
 }
 function legend() {
   const sw = bg => `<i class="sw" style="background:${bg}"></i>`;
@@ -500,7 +551,7 @@ function render() {
     + `<span>${tr('다음 hivemux swarm 명령 때 다시 시작합니다. 그동안 명령은 이 Mac에서 돕니다.', 'It starts with the next hivemux swarm command; until then commands run on this Mac.')}</span></div></div>`;
   h += `<div class="card map" id="map"></div>`;
   h += `<div class="cols"><div class="col"><section><h2 class="sec">${tr('컴퓨터', 'Computers')} <span class="n">${order.length}</span><em>${tr('CPU·메모리: swarm이 쓰는 양 / 한도', 'CPU and memory: used by swarm / its limit')}</em></h2>`
-    + `<div class="grid">${order.map(nodeCard).join('')}</div></section>${D.running ? legend() : ''}</div><div class="col">${side()}</div></div>`;
+    + `<div class="grid">${order.map(nodeCard).join('')}</div></section>${D.running ? legend() : ''}</div><div class="col">${side()}</div></div>` + projects();
   main.innerHTML = h;
   // drawn again with each message; the dots' phase follows the clock, so they flow on / 메시지마다 다시 그린다. 점의 위상은 시계를 따라 끊기지 않는다
   document.getElementById('map').innerHTML = mapSvg(order, W);

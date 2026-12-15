@@ -509,19 +509,58 @@ TOOL_OF = {
     "pytest": "python3", "python": "python3", "python3": "python3", "uv": "uv", "poetry": "poetry", "tox": "tox",
     "cargo": "cargo", "rustc": "cargo", "go": "go", "make": "make", "cmake": "cmake", "ninja": "ninja",
     "gradle": "gradle", "./gradlew": "java", "mvn": "mvn", "swift": "swift", "xcodebuild": "xcodebuild",
-    "bundle": "bundle", "rake": "rake", "rspec": "bundle", "mix": "mix", "dotnet": "dotnet", "ffmpeg": "ffmpeg",
+    "bundle": "bundle", "rake": "rake", "rspec": "bundle", "mix": "mix", "dotnet": "dotnet", "ffmpeg": "ffmpeg", "mise": "mise",
 }
 # a tool that needs another tool too / 다른 도구도 필요한 도구
 TOOL_NEEDS = {"pnpm": ["node"], "yarn": ["node"]}
 SKIP_WORDS = {"cd", "env", "time", "nice", "sudo", "exec", "command", "echo", "export", "set", "true", "test", "["}
 
 
-def tools_for(cmd):
+def _runs_args(w, cwd):
+    """The command a wrapper runs: `mise exec -- node x` -> node x, and a project script that runs its arguments
+    (`bin/run node x`, whose body has "$@"); else None. / 감싸는 것이 돌리는 명령: mise exec 뒤, 그리고 인자를 돌리는
+    프로젝트 스크립트 (본문에 "$@")."""
+    if w[:1] == ["mise"] and len(w) > 2 and w[1] in ("exec", "x"):
+        return w[w.index("--") + 1:] if "--" in w else None
+    if cwd and len(w) > 1 and "/" in w[0] and not w[0].startswith("/"):
+        try:
+            with open(os.path.join(cwd, w[0]), encoding="utf-8", errors="replace") as f:
+                text = f.read(65536)
+        except OSError:
+            return None
+        if '"$@"' in text and text.startswith("#!"):
+            return w[1:]
+    return None
+
+
+def tools_named(text):
+    """The tools a text names by their own place (/opt/homebrew/bin/mise -> mise), those swarm knows.
+    글이 자기 자리로 부르는 도구 중 swarm 이 아는 것."""
+    out = []
+    for m in re.finditer(r"(?:/opt/homebrew|/usr/local)/s?bin/[\w.+-]+|~?/[^\s'\"`]*/\.local/share/mise/shims/[\w.+-]+",
+                         text or ""):
+        t = TOOL_OF.get(tool_path(m.group(0)) or "")
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def tools_for(cmd, cwd=None):
     out = []
     for part in _simple_parts(cmd):
         w = _words(part)
         if not w or w[0] in SKIP_WORDS:
             continue
+        for _i in range(3):
+            # what a wrapper runs needs its own tools too (bin/run node x: node, at the master's version)
+            # 감싸는 것이 돌리는 것도 제 도구가 필요하다 (bin/run node x: 마스터 버전의 node)
+            inner = _runs_args(w, cwd)
+            if not inner:
+                break
+            for x in ([TOOL_OF["mise"]] if w[0] == "mise" else []):
+                if x not in out:
+                    out.append(x)
+            w = inner
         t = TOOL_OF.get(w[0])
         if t:
             for x in TOOL_NEEDS.get(t, []) + [t]:
@@ -2063,6 +2102,49 @@ def _masked(s):
     return re.sub(r"'[^']*'|\"[^\"]*\"", lambda m: "x" * len(m.group(0)), s)
 
 
+def given_segment(cmd, cwd, root, project_settings=None, node=None):
+    """For a line in a folder given to a worker that has to stay here as a whole (it writes its output to a file of
+    this Mac, it reads one afterwards): (before, command, after) when it runs one program and the rest only looks at
+    or makes files, so `before + run -c command + after` runs only that program there and its output reaches the file
+    here. As heavy_segment: the line plainly simple, the program not fed by a pipe or a <, after no cd, its own
+    redirects at its end; by itself it can go there, and it does not end sooner than the trip (quick). Else None.
+    맡긴 폴더의 줄이 통째로는 여기 남아야 할 때 (출력을 이 Mac 의 파일로 쓰거나, 뒤에서 그것을 읽는다): 프로그램 하나를
+    돌리고 나머지는 파일을 보거나 만들 뿐이면 (앞, 명령, 뒤). `앞 + run -c 명령 + 뒤` 는 그 프로그램만 거기서 돌리고,
+    출력은 여기 파일로 온다. heavy_segment 처럼: 줄은 분명히 단순하고, 프로그램은 파이프나 < 로 입력을 받지 않고 cd 뒤에
+    오지 않으며, 자기 출력 보내기는 끝에. 혼자서는 거기 갈 수 있고, 가는 길보다 빨리 끝나지 않는다. 아니면 None."""
+    pieces = plain_pieces(cmd)
+    if not pieces or docker_line(cmd):
+        return None
+    progs = []
+    for k, (p, _sep) in enumerate(pieces):
+        try:
+            light = light_line(p)
+        except Exception:
+            return None
+        if not light:
+            progs.append(k)
+    if len(progs) != 1:
+        return None
+    k = progs[0]
+    if k and pieces[k - 1][1] == "|":
+        return None   # its input would not reach a worker / 입력이 일꾼에 가지 않는다
+    if any((_words(p) or [""])[0] in ("cd", "pushd", "popd") for p, _sep in pieces[:k]):
+        return None
+    raw = pieces[k][0]
+    m = REDIRECT_AT.search(_masked(raw))
+    at = m.start() if m else len(raw)
+    if at < len(raw) and not REDIRECTS.fullmatch(_masked(raw[at:])):
+        return None
+    seg = raw[:at].strip()
+    if not seg or kind_of(seg, project_settings) != "short" or quick(root, seg) or \
+            here_only(seg, cwd, root, project_settings, node=node, follow=True):
+        return None
+    lead = raw[:len(raw) - len(raw.lstrip())]
+    before = "".join(p + sep for p, sep in pieces[:k]) + lead
+    after = raw[len(lead) + len(seg):] + pieces[k][1] + "".join(p + sep for p, sep in pieces[k + 1:])
+    return before, seg, after
+
+
 def heavy_segment(cmd, project_settings=None, cwd=None, root=None, hints=None):
     """For a line that has to stay here as a whole: (before, command, after) when only one of its commands is heavy
     and that command could go out by itself, so `before + run -c command + after` does the same with only that part
@@ -2507,6 +2589,25 @@ def learned(root, cmd):
     return None
 
 
+QUICK_S = 3.0   # a line that ends sooner than this runs here: sending it would cost about as long / 이보다 빨리 끝나는 줄은 여기서
+
+
+def quick(root, cmd):
+    """True when the last runs of this line in root ended within QUICK_S (the middle of up to five, two at least):
+    its trip to a worker (the copy checked, ssh, the output back: about a second) would cost more than it saves.
+    이 줄의 지난 실행들이 QUICK_S 안에 끝났으면 True (최대 다섯 번의 가운데 값, 적어도 두 번): 일꾼까지의 길 (사본 확인,
+    ssh, 출력 되돌리기: 1초쯤) 이 아끼는 것보다 더 든다."""
+    try:
+        import sqlite3
+        db = sqlite3.connect("file:%s?mode=ro" % HISTORY, uri=True, timeout=0.5)
+        rows = db.execute("select secs from runs where project=? and key=? order by t desc limit 5",
+                          (project_id(root), cmd_key(cmd))).fetchall()
+        db.close()
+    except Exception:
+        return False
+    return len(rows) >= 2 and sorted(r[0] for r in rows)[len(rows) // 2] < QUICK_S
+
+
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 
@@ -2826,6 +2927,9 @@ def judge(cmd, cwd, root, project_settings=None, hints=None, depth=0, env=None, 
             if p not in ports and 0 < p < 65536 and _listening(p):
                 ports.append(p)
     for t in texts.values():
+        for tool in tools_named(t):
+            if tool not in tools:
+                tools.append(tool)   # /opt/homebrew/bin/mise in a script: mise there / 스크립트의 mise 경로: 거기 mise
         for m in SCRIPT_APP.finditer(t):
             tool = next((k for k, v in APP_TOOLS.items() if v[0] == m.group(1)), None)
             if not tool:
@@ -2896,7 +3000,11 @@ def light_line(cmd):
     body = without_heredocs(cmd)
     # sh -c '...': what it is given / sh -c '...': 받은 것
     for m in re.finditer(r"\b(?:ba|z)?sh\s+-c\s+('[^']*'|\"[^\"]*\")", body):
-        if not light_line(shlex.split(m.group(1))[0]):
+        try:
+            inner = shlex.split(m.group(1))[0]
+        except (ValueError, IndexError):
+            return False   # quotes it cannot read: not known to be light / 읽을 수 없는 따옴표: 가볍다고 알 수 없다
+        if not light_line(inner):
             return False
     body = re.sub(r"\b(?:ba|z)?sh\s+-c\s+('[^']*'|\"[^\"]*\")", "true", body)
     # commands inside $( ) and backquotes count as commands of the line / $( ) 와 ` ` 안도 줄의 명령
@@ -3000,7 +3108,10 @@ def lead_cds(cmd, cwd):
         m = re.match(r"cd\s+('[^']*'|\"[^\"$`\\]*\"|[^\s;&|<>()$`'\"\\]+)[ \t]*(?:&&|;|\n)\s*", s)
         if not m:
             break
-        d = shlex.split(m.group(1))[0]
+        try:
+            d = shlex.split(m.group(1))[0]
+        except (ValueError, IndexError):
+            break
         nxt = os.path.realpath(os.path.join(at, os.path.expanduser(d)))
         if not os.path.isdir(nxt):
             break
@@ -3106,14 +3217,62 @@ def same_path_on(node, root):
     return os.path.realpath(root) in ((st or {}).get("same_path") or [])
 
 
+# a tool's own place, the same on every Mac that has it (Homebrew's bin, mise's shims): a tool a worker gets, not a
+# path of this Mac / 도구 자신의 자리. 그 도구가 있는 어느 Mac 에서나 같다 (Homebrew 의 bin, mise 의 shim): 이 Mac 의
+# 경로가 아니라 일꾼이 받는 도구
+TOOL_BIN = re.compile(r"^(?:/opt/homebrew|/usr/local)/s?bin/([\w.+-]+)$|^%s/\.local/share/mise/shims/([\w.+-]+)$"
+                      % re.escape(os.path.expanduser("~")))
+# a file scripts take turns by (a lock), shared with whoever runs on this Mac: a copy of it locks out nobody here
+# 스크립트들이 차례를 맞추는 파일 (잠금). 이 Mac 에서 도는 것과 함께 쓴다: 그 사본으로는 여기 누구도 막지 못한다
+# what a hivemux team's members keep together (notes, board, questions, the run's state): read and written by whoever runs here, so a
+# worker's copy would be old or unseen / hivemux 팀원이 함께 두는 것 (메모, 진행 상태): 여기서 도는 이들이 읽고 쓰므로,
+# 일꾼의 사본은 낡거나 보이지 않는다
+SHARED_PATHS = (".hivemux/",)
+OWN_PATHS = (".hivemux/work/",)   # each member's own work: it goes / 팀원마다 자기 작업: 간다
+LOCKISH = re.compile(r"(?:^|[/._-])locks?(?:$|[/._-])", re.I)
+
+
+def tool_path(p):
+    """The tool a path names when it is a tool's own place (/opt/homebrew/bin/mise -> mise), else None.
+    경로가 도구 자신의 자리면 그 도구 (/opt/homebrew/bin/mise -> mise), 아니면 None."""
+    p = (p or "").rstrip(")\"'`;")   # $(command -v mise || echo /opt/homebrew/bin/mise)
+    m = TOOL_BIN.match(os.path.normpath(os.path.expanduser(p))) if p else None
+    return (m.group(1) or m.group(2)) if m else None
+
+
 def _outside(m_path, same):
-    """A path a script names that a worker lacks: any of this Mac's, except inside the folder when its copy is there
-    at the same path. / 일꾼에 없는, 스크립트가 적은 경로: 사본이 같은 경로에 있으면 폴더 안은 빼고."""
+    """A path a script names that a worker lacks: any of this Mac's, except a tool's own place, and inside the folder
+    when its copy is there at the same path; even then not what a hivemux team keeps together (.hivemux/, but each member's work/), a
+    project inside it (a worktree), nor a lock, which works only where everyone takes it.
+    일꾼에 없는, 스크립트가 적은 경로: 이 Mac 의 것 모두. 도구 자신의 자리는 빼고, 사본이 같은 경로에 있으면 폴더 안도
+    뺀다. 그래도 hivemux 팀이 함께 두는 것 (.hivemux/. 팀원마다의 work/ 는 빼고), 안쪽 프로젝트 (워크트리), 잠금은 아니다: 잠금은 모두가
+    같은 것을 잡는 곳에서만 듣는다."""
+    if tool_path(m_path):
+        return False
     if not same:
         return True
     top = os.path.realpath(same)
     p = os.path.normpath(m_path)
-    return not (p == top or p.startswith(top + "/") or p == same or p.startswith(same.rstrip("/") + "/"))
+    for t in (top, same.rstrip("/")):
+        if p == t:
+            return False
+        if p.startswith(t + "/"):
+            rel = p[len(t) + 1:]
+            lock = LOCKISH.search(rel) and os.path.basename(rel) not in {x[0] for x in DEPS}   # not package-lock.json
+            shared = rel.startswith(SHARED_PATHS) and not rel.startswith(OWN_PATHS)
+            return shared or bool(lock) or _inner_project(t, rel)
+    return True
+
+
+def _inner_project(top, rel):
+    """rel lies in another project inside top (a worktree, a repository of its own): not in top's copy.
+    rel 이 top 안의 다른 프로젝트 (워크트리, 따로인 저장소) 안에 있다: top 의 사본에 없다."""
+    parts = rel.split("/")
+    for i in range(1, len(parts)):
+        d = os.path.join(top, *parts[:i])
+        if os.path.exists(os.path.join(d, ".git")) or os.path.isfile(os.path.join(d, PROJECT_FILE)):
+            return True
+    return False
 
 
 def here_only(cmd, cwd, root, project_settings=None, _depth=0, node=None, _child=False, follow=False):
@@ -3211,7 +3370,7 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0, node=None, _child
         if word.startswith("~"):
             return _("it names a path on this Mac")
         if word.startswith("/"):
-            if word.startswith(SAME_PATHS) or word in QUIET_PATHS:
+            if word.startswith(SAME_PATHS) or word in QUIET_PATHS or tool_path(word):
                 continue
             p = os.path.realpath(word)
             if p != top and not p.startswith(top + "/"):
@@ -3275,7 +3434,10 @@ def taken_files(cmd, cwd, root):
                 back.append(d)
             elif not os.path.exists(p):
                 lost.append(rel)   # a new file there would not come back / 거기 새 파일은 돌아오지 않는다
-        hits = _glob.glob(p) if any(c in word for c in "*?[") else [p]
+        try:
+            hits = _glob.glob(p) if any(c in word for c in "*?[") else [p]
+        except re.error:
+            hits = [p]   # code that only looks like a pattern ([i-2]) / 패턴처럼 보이기만 하는 코드
         for h in hits:
             if os.path.isfile(h) and not os.path.islink(h):
                 files.append(os.path.relpath(h, top))
@@ -3304,6 +3466,8 @@ def assigned_needs(cmd, cwd, root, project_settings=None, env=None, _depth=0, no
     same = root if node and same_path_on(node, root) else None
     j = judge(cmd, cwd, root, project_settings, env=env, force=True, same=same)
     j = j if j and not j.get("stay") else {"tools": [], "files": [], "ports": []}
+    # what a wrapper runs, and tools named by their own place / 감싸는 것이 돌리는 것, 자기 자리로 부른 도구
+    j["tools"] = list(dict.fromkeys(list(j["tools"]) + tools_for(cmd, cwd) + tools_named(without_heredocs(cmd))))
     files, back, _lost, seen = taken_files(cmd, cwd, root)
     ports = list(j["ports"])
     # what the shell scripts it runs need (here_only let them go) / 돌리는 셸 스크립트에 필요한 것
