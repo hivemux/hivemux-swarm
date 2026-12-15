@@ -40,6 +40,7 @@ def copy_word(st, said=None):
 
 EST_DEFAULT = {"cpu": 2.0, "mem": 2.0, "disk": 1.0}
 OFFLINE_GRACE_S = 20           # how long a worker that is reconnecting is waited for / 다시 잇는 일꾼을 기다리는 시간
+PREP_AT_ONCE = 2              # first copies a worker makes at once: more only slow each other down / 일꾼이 한 번에 만드는 첫 사본
 CONTROL_SESSIONS = 3          # sessions kept free on connection 0 for watch, sync, installs / 연결 0 에 남겨 둘 세션
 
 
@@ -77,6 +78,14 @@ async def run(argv, stdin=None, timeout=60, env=None):
         await p.wait()
         return 124, b"", b"timed out"
     return p.returncode, out, err
+
+
+def vanished_only(err):
+    """rsync's errors are all of files that went away while it ran. / rsync 의 오류가 모두 도는 중에 사라진 파일의 것"""
+    lines = [x for x in err.decode(errors="replace").splitlines() if x.strip()]
+    bad = [x for x in lines if not re.search(r"No such file or directory|vanished|some files/attrs were not transferred",
+                                             x)]
+    return bool(lines) and not bad
 
 
 def rsync_list(files):
@@ -252,6 +261,10 @@ class Worker(Node):
         self.deps_bad = {}           # project root -> {lock: [hash, why (English), why as people read it, time]}
         self.deps_busy = set()       # (root, lock) being installed / 설치 중
         self.syncing = {}            # project root -> (start time, future) / 진행 중인 sync
+        # first copies two at a time, and one at a time per repository: a worktree waits for its sibling, then
+        # starts from it (seed) / 첫 사본은 둘씩, 저장소마다 하나씩: 워크트리는 형제를 기다렸다가 그것에서 시작한다
+        self.prep_slots = asyncio.Semaphore(PREP_AT_ONCE)
+        self.prep_repo = {}          # repository -> asyncio.Lock / 저장소 -> 잠금
         self.extra = {}              # project root -> {file: last asked} (judge) / 판단한 작업의 파일
         self.installing = {}         # spec -> "queued" | "installing" | "failed: why" | "done" (English)
         self.install_said = {}       # spec -> a failure as people read it / 사람이 읽는 실패 이유
@@ -844,7 +857,7 @@ class Worker(Node):
     def expand(self, p):
         return (self.home or "~") + p[1:] if p.startswith("~") else p
 
-    async def sync(self, root, settings, extra=()):
+    async def sync(self, root, settings, extra=(), checksum=False):
         """Make the worker's copy match: the file list from git (or a walk), rsync over the pooled connection,
         then the agent deletes what the last list had and this one does not. Concurrent calls share one run.
         일꾼 사본을 맞춘다: git 의 파일 목록 (또는 폴더 훑기), 풀 연결로 rsync, 그다음 에이전트가 지난 목록에만 있던
@@ -869,7 +882,7 @@ class Worker(Node):
             cur = self.syncing.get(root)
             if cur and cur[0] >= asked:
                 return await asyncio.shield(cur[1])
-        fut = asyncio.ensure_future(self._sync(root, settings))
+        fut = asyncio.ensure_future(self._sync(root, settings, checksum))
         self.syncing[root] = (time.time(), fut)
         return await asyncio.shield(fut)
 
@@ -879,7 +892,7 @@ class Worker(Node):
             keep.pop(f)
         return [f for f in sorted(keep) if os.path.isfile(os.path.join(root, f))]
 
-    async def _sync(self, root, settings):
+    async def _sync(self, root, settings, checksum=False):
         t0 = time.time()
         send_env = (settings.get("files", {}) or {}).get("env", True)
         # results are what jobs make, cleared on the worker before each: not sent (unless git tracks them)
@@ -893,14 +906,29 @@ class Worker(Node):
                 [f for f in files if f.endswith("/")]
         dest = self.rpath(root)
         base = ["rsync", "-a", "--delete" if files is None else "-a", "-e", C.rsh(self.w, self.conns[0].path)]
+        if checksum:
+            # a copy seeded from another branch: same contents under other times are only touched up, not sent
+            # 다른 가지에서 시작한 사본: 내용이 같고 시각만 다른 파일은 보내지 않고 시각만 맞춘다
+            base.append("--checksum")
         if files is None:
             # outside git: the output folders there stay (a build home's outputs)
             # git 밖: 거기 산출물 폴더는 남긴다 (빌드 집의 산출물)
             skip = sorted(set(C.NEVER_SEND) | set(C.output_dirs())) + ["/" + x for x in C.NEVER_SEND_PATHS + tuple(res)] + \
                 ([] if send_env else [".env*"])
-            argv = base + ["--exclude=" + x for x in skip] + ["--exclude=.hivemux-swarm-copy",
-                                                                      root + "/", C.rsync_remote(self.w["host"], dest + "/")]
+            # sockets and devices (a running browser's, a server's) cannot be made there and mean nothing there
+            # 소켓과 장치 (도는 브라우저나 서버의 것) 는 거기 만들 수 없고 거기서 뜻도 없다
+            argv = base + ["--no-specials", "--no-devices"] + ["--exclude=" + x for x in skip] + \
+                ["--exclude=.hivemux-swarm-copy", root + "/", C.rsync_remote(self.w["host"], dest + "/")]
             rc, _x, err = await run(argv, timeout=900)
+            for _i in range(2):
+                if rc == 24 or (rc == 23 and vanished_only(err)):
+                    # files a running program made and removed while the folder was walked: the copy is as good as
+                    # the folder at that moment; once more, then as it is / 폴더를 훑는 동안 도는 프로그램이 만들고
+                    # 지운 파일: 사본은 그 순간의 폴더만큼 맞다. 한 번 더, 그래도면 그대로
+                    if rc == 24 or _i == 1:
+                        rc = 0
+                        break
+                    rc, _x, err = await run(argv, timeout=900)
         else:
             fp = await asyncio.get_event_loop().run_in_executor(None, C.files_print, root, files)
             listing = "\0".join(files).encode("utf-8", "surrogateescape")
@@ -992,16 +1020,49 @@ class Worker(Node):
                 return
             if rc != 0:
                 raise RuntimeError(err.strip()[-300:] or _("prep failed"))
-            await self.sync(root, settings)
-            await self.install_deps(root)
-            await self.same_path(root)
-            self.ready[root] = "ready"
+            repo = await asyncio.get_event_loop().run_in_executor(None, C.repo_of, root)
+            lock = self.prep_repo.setdefault(repo, asyncio.Lock()) if repo else None
+            if lock:
+                await lock.acquire()
+            try:
+                async with self.prep_slots:
+                    seeded = await self.seed(root, repo)
+                    await self.sync(root, settings, checksum=seeded)
+                    await self.install_deps(root)
+                    await self.same_path(root)
+                    self.ready[root] = "ready"
+            finally:
+                if lock:
+                    lock.release()
             log(self.name, "ready for", root)
         except Exception as e:
             self.copy_failed(root, e)
             log(self.name, "prepare", root, "failed:", e)
         self.ready_t[root] = time.time()
         self.d.kick()
+
+    async def seed(self, root, repo):
+        """A first copy starts as a clone of a ready copy of the same repository here (another worktree's), when
+        there is one: True when it did. / 첫 사본은 여기 있는 같은 저장소의 준비된 사본 (다른 워크트리의 것) 의 복제로
+        시작한다. 그랬으면 True."""
+        if not repo:
+            return False
+        rs = [r for r, st in self.ready.items() if st == "ready" and r != root and
+              not r.startswith(root.rstrip("/") + "/") and not root.startswith(r.rstrip("/") + "/")]
+        rs.sort(key=lambda r: -self.used_roots.get(r, 0))
+        for r in rs:
+            if await asyncio.get_event_loop().run_in_executor(None, C.repo_of, r) != repo:
+                continue
+            t0 = time.time()
+            rc, data, err = await self.agent("seed", "--dir", self.rpath(root), "--from", self.rpath(r), timeout=300)
+            if rc == 0 and data.get("seed") == "ok":
+                log(self.name, "seeded", root, "from", r, "%.2fs" % (time.time() - t0),
+                    "%s files, %s installs" % (data.get("files"), data.get("deps")))
+                return True
+            if data.get("why") or rc != 0:
+                log(self.name, "seed", root, "from", r, "failed:", data.get("why") or err.strip()[-200:])
+            return False
+        return False
 
     async def same_path(self, root):
         """A link at the master's own path to the copy, where that path is free in the worker's home: scripts that
@@ -1057,11 +1118,16 @@ class Worker(Node):
                     bad = self.tool_ok(t, root)
                 if bad:
                     raise RuntimeError(_("%s needs %s first (%s)", cmd.split()[0], t, bad))
-            env = C.spec_env(self.d.specs.get(t) for t in tool)
+            # the variables the project's registry settings name (its token), then the tools' own
+            # 프로젝트 저장소 설정이 부르는 변수 (토큰), 그 위에 도구의 것
+            env = dict(self.d.deps_env.get(root) or {})
+            env.update(C.spec_env(self.d.specs.get(t) for t in tool))
             sub = os.path.dirname(lock)   # client/package-lock.json fills client/node_modules
+            # on stdin, not the command line, where the worker's process list would show a token
+            # 명령줄이 아니라 표준 입력으로: 명령줄은 일꾼의 프로세스 목록에 토큰을 드러낸다
             rc, data, err = await self.agent("deps", "--dir", self.rpath(root) + ("/" + sub if sub else ""), "--hash",
-                                             h, "--check", os.path.relpath(d, sub or "."), "--env", json.dumps(env),
-                                             "--", cmd, timeout=1800)
+                                             h, "--check", os.path.relpath(d, sub or "."), "--env", "-",
+                                             "--", cmd, stdin=(json.dumps(env) + "\n").encode(), timeout=1800)
             if rc == 255 and not self.connected:
                 return   # the connection went: tried again when it is back / 연결이 끊겼다: 돌아오면 다시
             if rc != 0:
@@ -1287,6 +1353,7 @@ class Daemon:
         self.queue = []              # Pending, in arrival order / 도착 순서
         self.turn = []               # projects in the order they last got a turn / 마지막으로 차례를 받은 순서
         self.specs = {}              # tool -> install spec on the master / 마스터에서 도구의 설치 방법
+        self.deps_env = {}           # project root -> what its installs need of Claude's environment (memory only)
         self.ports = {}              # master port -> (node name, job or "docker", Relay or None)
         self.jobs = {}               # job id -> dict
         self.docker_homes = C.read_json(C.DOCKER_HOMES, {}) or {}   # project root -> [node, time of its last Docker command]
@@ -1827,6 +1894,9 @@ class Daemon:
         요청을 줄 세우고, 차례가 오면 컴퓨터를 준비해 알린다. 기다리다 떠난 클라이언트의 요청은 줄에서 뺀다."""
         root = msg.get("root")
         settings = msg.get("settings", {}) or {}
+        if root and isinstance(msg.get("deps_env"), dict):
+            # memory only, never saved nor logged: it may hold tokens / 메모리에만. 저장도 기록도 않는다: 토큰일 수 있다
+            self.deps_env[root] = {str(k): str(v) for k, v in msg["deps_env"].items()}
         key = C.cmd_key(msg["cmd"])
         est = self.hist.estimate(msg.get("project", ""), key)
         msg["est"] = est

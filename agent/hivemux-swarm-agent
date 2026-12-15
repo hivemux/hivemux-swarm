@@ -831,7 +831,9 @@ def cmd_install(args):
 
 def cmd_deps(args):
     o, rest = parse_opts(args, {"dir", "hash", "check", "env"})
-    extra = json.loads(o["env"]) if o.get("env") else None
+    # "-": the first line of stdin, kept off the command line (a registry token) / "-": 표준 입력의 첫 줄 (저장소 토큰)
+    raw = read_line(0) if o.get("env") == "-" else (o.get("env") or "").encode()
+    extra = json.loads(raw) if raw.strip() else None
     d, h = os.path.expanduser(o["dir"]), o["hash"]
     cmd = " ".join(rest) if len(rest) != 1 else rest[0]
     stamp = os.path.join(d, o.get("check", ""), ".hivemux-swarm-deps") if o.get("check") else None
@@ -970,6 +972,96 @@ def cmd_same(args):
 
 
 COPY_MARK = ".hivemux-swarm-copy"
+SEED_DEPS = ("node_modules",)    # installs that hold no path of their own copy: carried by a seed / 자기 사본 경로를 담지 않는 설치
+
+
+def _clonefile():
+    """macOS clonefile(2), or None: an APFS clone shares the blocks, so a whole folder costs next to nothing.
+    macOS clonefile(2), 없으면 None: APFS 복제는 블록을 함께 써서 폴더 전체도 거의 들지 않는다."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        f = libc.clonefile
+        f.argtypes, f.restype = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+
+    def clone(src, dst):
+        if f(os.fsencode(src), os.fsencode(dst), 1) != 0:   # CLONE_NOFOLLOW: a link stays a link / 링크는 링크로
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e), dst)
+    return clone
+
+
+def cmd_seed(args):
+    """--dir DIR --from SRC: start DIR's first copy as a clone of SRC, a copy of the same repository on another branch
+    (a worktree's): its synced files and its installs (node_modules) come along as APFS clones, and the sync after it
+    sends only what differs. Nothing when DIR already holds a copy, SRC is not one, or this disk cannot clone.
+    DIR 의 첫 사본을 SRC (같은 저장소의 다른 가지 사본, 워크트리의 것) 의 복제로 시작한다: 맞춘 파일과 설치
+    (node_modules) 가 APFS 복제로 따라오고, 뒤의 맞추기는 다른 것만 보낸다. DIR 에 이미 사본이 있거나, SRC 가 사본이
+    아니거나, 이 디스크가 복제를 못 하면 아무것도 하지 않는다."""
+    o, _x = parse_opts(args, {"dir", "from"})
+    d = os.path.realpath(os.path.expanduser(o["dir"]))
+    src = os.path.realpath(os.path.expanduser(o["from"]))
+    mf = lambda p: os.path.join(MANIFESTS, hashlib.sha1(p.encode()).hexdigest())   # noqa: E731
+    clone = _clonefile()
+    try:
+        here = set(os.listdir(d)) - {COPY_MARK, ".DS_Store"}
+    except OSError:
+        here = {"?"}
+    if not clone or here or os.path.exists(mf(d)) or not os.path.isfile(os.path.join(src, COPY_MARK)) or \
+            not os.path.isfile(mf(src)) or d == src or d.startswith(src + "/") or src.startswith(d + "/"):
+        print(json.dumps({"seed": "no"}))
+        return 0
+    with open(mf(src), encoding="utf-8", errors="surrogateescape") as f:
+        listed = [x for x in f.read().split("\0") if x and not x.startswith("/") and ".." not in x.split("/")]
+    t0, n = time.time(), 0
+    try:
+        for rel in listed:
+            p, s = os.path.join(d, rel), os.path.join(src, rel)
+            if rel.endswith("/"):
+                os.makedirs(p, exist_ok=True)
+                continue
+            if not os.path.lexists(s) or os.path.lexists(p):
+                continue
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            clone(s, p)
+            n += 1
+        # the installs, at the root and up to two levels down (where lock files are read), not inside other copies
+        # 설치들. 루트와 두 단계 아래까지 (잠금 파일을 읽는 곳), 다른 사본 안은 아니다
+        deps = 0
+        for dirpath, dirnames, _files in os.walk(src):
+            rel = os.path.relpath(dirpath, src)
+            depth = 0 if rel == "." else rel.count("/") + 1
+            if dirpath != src and os.path.isfile(os.path.join(dirpath, COPY_MARK)):
+                dirnames[:] = []
+                continue
+            for name in [x for x in dirnames if x in SEED_DEPS]:
+                to = os.path.join(d, rel, name) if rel != "." else os.path.join(d, name)
+                if not os.path.lexists(to):
+                    os.makedirs(os.path.dirname(to), exist_ok=True)
+                    clone(os.path.join(dirpath, name), to)
+                    deps += 1
+            dirnames[:] = [x for x in dirnames if x not in SEED_DEPS and not x.startswith(".") and depth < 2]
+    except OSError as e:
+        # half a seed is worth nothing: back to an empty copy, synced in full / 반쪽 씨앗은 소용없다: 빈 사본으로
+        for x in os.listdir(d):
+            if x != COPY_MARK:
+                p = os.path.join(d, x)
+                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+        print(json.dumps({"seed": "no", "why": str(e)[:200]}))
+        return 0
+    # the source's list is this copy's last one: the sync after deletes what only that branch has
+    # 원본의 목록이 이 사본의 지난 목록이다: 뒤의 맞추기가 그 가지에만 있는 것을 지운다
+    mkdirs(MANIFESTS)
+    shutil.copyfile(mf(src), mf(d))
+    copies = read_json(COPIES, {}) or {}
+    copies[d] = {"t": time.time(), "files": len(listed)}
+    write_json(COPIES, copies)
+    print(json.dumps({"seed": "ok", "files": n, "deps": deps, "secs": round(time.time() - t0, 2)}))
+    return 0
 
 
 def in_copy(d):
@@ -1914,8 +2006,8 @@ def main(argv):
         print(__doc__)
         return 2
     cmds = {"watch": cmd_watch, "exec": cmd_exec, "tools": cmd_tools, "install": cmd_install, "deps": cmd_deps,
-            "prune": cmd_prune, "reap": cmd_reap, "prep": cmd_prep, "samepath": cmd_samepath, "ports": cmd_ports,
-            "docker-sock": cmd_docker_sock, "rmcopy": cmd_rmcopy, "unmade": cmd_unmade,
+            "prune": cmd_prune, "reap": cmd_reap, "prep": cmd_prep, "seed": cmd_seed, "samepath": cmd_samepath,
+            "ports": cmd_ports, "docker-sock": cmd_docker_sock, "rmcopy": cmd_rmcopy, "unmade": cmd_unmade,
             "addrs": cmd_addrs, "beacon-setup": cmd_beacon_setup, "beacon": cmd_beacon, "beacon-remove": cmd_beacon_remove,
             "top": cmd_top, "same": cmd_same, "version": lambda a: print(own_hash()) or 0}
     if argv[0] not in cmds:

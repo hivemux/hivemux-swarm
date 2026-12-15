@@ -219,6 +219,14 @@ Q="$T/q"; mkdir -p "$Q" && cd "$Q" && git init -q && touch .hivemux-swarm.toml &
 used() { python3 -c 'import json, sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1])).get("used_roots", {}))' "$T/home/data/workers/$1.json" "$QR"; }
 check "a copy made for a project is known (to clean up) where no job ran yet" "used pc2 && used pc3"
 
+echo "== a project outside git with a socket in it"
+# a running program's socket (a browser profile's) is walked past: it cannot be made there and means nothing there
+# 도는 프로그램의 소켓 (브라우저 프로필의 것) 은 지나친다: 거기 만들 수 없고 거기서 뜻도 없다
+NG="$T/nogit"; mkdir -p "$NG/prof" && cd "$NG" && touch .hivemux-swarm.toml && echo 'echo nogit-ok' > run.sh
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$NG/prof/SingletonSocket"
+out=$(cap 60 "$S" run --on pc2 -c 'sh run.sh' 2>&1)
+check "a folder outside git with a socket in it is copied all the same" \
+  "echo \"\$out\" | grep -q nogit-ok && [ -f $T/pc2$(pwd -P)/run.sh ] && [ ! -e $T/pc2$(pwd -P)/prof/SingletonSocket ]"
 echo "== a project path with a space"
 SP="$T/my proj"; mkdir -p "$SP" && cd "$SP" && git init -q && echo 'echo spaced-ok' > run.sh && touch .hivemux-swarm.toml
 for i in 1 2 3 4 5 6 7 8 9 10; do out=$("$S" run --on pc2 -c 'sh run.sh' 2>&1) && break; sleep 1; done
@@ -646,6 +654,13 @@ check "  ...and runs on a worker, in the worktree's own copy (its .env too), its
   "[ \"\$out\" = build=0 ] && grep -q \"team test, home=$T/home_1\" $TWP/.hivemux/work/dev2/build.txt && [ -f $T/pc2$DV/t.js ] && [ -f $T/pc2$DV/.env ] && [ -f $T/pc2$DV/.hivemux-swarm-copy ]"
 wt() { python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); sys.exit(not (sys.argv[2] in s.get("used_roots", {})) == (sys.argv[2] in s.get("worktrees", [])) == (sys.argv[3] == "1"))' "$T/home/data/workers/$1.json" "$2" "$3"; }
 check "  ...a copy swarm knows as a worktree's" "wt pc2 $DV 1"
+# another worktree of the same repository starts from dev2's copy there: only what differs is sent, dev2's .env goes
+# 같은 저장소의 다른 워크트리는 거기 dev2 의 사본에서 시작한다: 다른 것만 보내고, dev2 의 .env 는 지운다
+(cd "$TWP/wt" && "$S" run --on pc2 -c 'true' >/dev/null 2>&1)
+if [ "$(uname)" = Darwin ]; then
+  check "a sibling worktree's first copy is seeded from the one there, without what only that one has" \
+    "\"$S\" daemon log 2>/dev/null | grep -q \"pc2 seeded $TWP/wt from $DV\" && [ -f $T/pc2$TWP/wt/t.js ] && [ ! -e $T/pc2$TWP/wt/.env ]"
+fi
 (cd "$TWP" && "$S" run --on pc3 -c 'true' >/dev/null 2>&1)
 check "the project's own copy holds none of its worktrees' files" "[ -f $T/pc3$TWP/t.js ] && [ ! -e $T/pc3$DV ] && [ ! -e $T/pc3$TWP/wt ]"
 # hivemux's project menu: label<TAB>state<TAB>command lines; the switch flips what the next menu says
@@ -873,12 +888,13 @@ if git -C "$HERE/.." rev-parse -q --verify v0.1.3 >/dev/null; then
   cd "$P"; "$S" daemon stop >/dev/null
   python3 "$OLD/libexec/hivemux-swarmd" >/dev/null 2>&1 & op=$!
   for i in $(seq 1 50); do [ -S "$T/home/data/sock" ] && break; sleep 0.2; done; sleep 3
-  (cd / && "$OLD/bin/hivemux-swarm" run -c 'sleep 12') >/dev/null 2>&1 & bp=$!; sleep 1
+  # busy long enough for the two asks below, however long the first takes / 아래 두 물음 동안 바쁘게. 첫 것이 얼마나 걸리든
+  (cd / && "$OLD/bin/hivemux-swarm" run -c 'sleep 30') >/dev/null 2>&1 & bp=$!; sleep 1
   out=$(cap 120 "$S" run --on pc2 -c 'npm test' 2>&1); rc=$?
   check "a busy scheduler of the last release keeps going, and a job placed by it runs with its agent" \
     "[ $rc = 0 ] && echo \"\$out\" | grep -q 'test in' && kill -0 $op"
   t0=$(date +%s); out=$(cap 30 py 'print(load("hs", sys.argv[1]).ask("fetch", need=2, node="pc2", root="/x", paths=[]))' "$S")
-  check "  ...and is asked nothing it would never answer" "echo \"\$out\" | grep -q 'older code' && [ \$(( \$(date +%s) - t0 )) -le 5 ]"
+  check "  ...and is asked nothing it would never answer" "echo \"\$out\" | grep -q 'older code' && [ \$(( \$(date +%s) - t0 )) -le 5 ] || { echo \"\$out (\$(( \$(date +%s) - t0 ))s)\"; false; }"
   upto 60 $bp
   js=""; for i in 1 2 3; do ( "$S" status --json | spid > "$T/up.$i" ) & js="$js $!"; done; upto 60 $js
   check "  ...idle, it is restarted with this code once, by one of three commands at once" \
@@ -1211,6 +1227,67 @@ print(bad or "ok")
 PY
 out=$(HIVEMUX_SWARM_HOME="$T/cuh" py "$(cat $T/cu.py)" "$S" "$UO" "$AGT" "$(mktemp -d "$T/cu.XXXX")" 2>&1)
 check "deps per folder, forwarded env, Python versions, the login item, keys, tcsh, ssh options, the live view, names, Xcode" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+cat > "$T/sd.py" <<'PY'
+import json, os, subprocess
+import swarm_common as C
+tmp, AGT, bad = sys.argv[2], sys.argv[1], []
+def expect(name, ok):
+    if not ok:
+        bad.append(name)
+# an install's environment: what the project's registry settings name, and what package managers read by themselves
+# 설치의 환경: 프로젝트 저장소 설정이 부르는 것과 패키지 관리자가 스스로 읽는 것
+pr = os.path.join(tmp, "proj"); os.makedirs(pr + "/web/node_modules/x")
+open(pr + "/web/.npmrc", "w").write("@co:registry=https://npm.pkg.github.com/\n//npm.pkg.github.com/:_authToken=${CO_TOKEN}\n")
+open(pr + "/web/node_modules/x/.npmrc", "w").write("_authToken=${NOT_THIS}\n")
+open(pr + "/.yarnrc.yml", "w").write('npmAuthToken: "${YARN_TOK:-}"\n')
+home = os.path.expanduser("~")
+e = C.deps_env(pr, {"CO_TOKEN": "t1", "YARN_TOK": "t2", "NPM_TOKEN": "t3", "UV_INDEX_CO_PASSWORD": "t4",
+                    "NOT_THIS": "x", "DATABASE_URL": "postgres://localhost/db", "HOME": home, "PATH": "/usr/bin",
+                    "NODE_AUTH_TOKEN": home + "/secret-file"})
+expect("an install gets the variables the registry settings name and the ones package managers read, nothing else",
+       e == {"CO_TOKEN": "t1", "YARN_TOK": "t2", "NPM_TOKEN": "t3", "UV_INDEX_CO_PASSWORD": "t4"})
+expect("  ...and none outside a project", C.deps_env(None, {"NPM_TOKEN": "x"}) == {})
+# the agent reads it from stdin, never from its command line / 에이전트는 명령줄이 아니라 표준 입력에서 읽는다
+r = subprocess.run([sys.executable, AGT, "deps", "--dir", pr + "/web", "--hash", "h", "--env", "-", "--",
+                    "printf %s \"$CO_TOKEN\" > got"], input='{"CO_TOKEN": "t1"}\n', capture_output=True, text=True,
+                   env=dict(os.environ, HOME=tmp))
+expect("the agent's install takes its environment on stdin", r.returncode == 0 and open(pr + "/web/got").read() == "t1")
+# worktrees of one repository are one project on two branches; a submodule is not
+# 한 저장소의 워크트리들은 가지 둘의 한 프로젝트다. 서브모듈은 아니다
+g = os.path.join(tmp, "g"); os.makedirs(g + "/app")
+run = lambda *a, cwd=g: subprocess.run(["git", "-C", cwd] + list(a), capture_output=True)  # noqa: E731
+run("init", "-q"); open(g + "/app/f", "w").write("x"); run("add", "."); run("-c", "user.name=t", "-c", "user.email=t@t",
+                                                                           "commit", "-qm", "x")
+run("worktree", "add", "-q", os.path.join(tmp, "g-wt"))
+expect("a worktree and the main checkout are the same repository, at the same place in it",
+       C.repo_of(g + "/app") == C.repo_of(os.path.join(tmp, "g-wt/app")) != None and
+       C.repo_of(g + "/app")[1] == "app" and C.repo_of(g) != C.repo_of(g + "/app"))
+expect("  ...and a folder outside git is none", C.repo_of(tmp) is None)
+# a first copy seeded from a sibling's: its files and installs as clones, not what it built, not copies inside it
+# 형제의 것에서 시작한 첫 사본: 파일과 설치는 복제로, 만든 것과 안의 다른 사본은 아니다
+cp = lambda *p: os.path.join(tmp, "w", *p)  # noqa: E731
+for f, t in (("a/f1", "1"), ("a/sub/f2", "2"), ("a/only-a", "o"), ("a/node_modules/m/i.js", "m"), ("a/dist/out.js", "d"),
+             ("a/inner/node_modules/z", "z"), ("a/.hivemux-swarm-copy", ""), ("a/inner/.hivemux-swarm-copy", ""),
+             ("b/.hivemux-swarm-copy", ""), ("a/node_modules/.hivemux-swarm-deps", "H")):
+    os.makedirs(os.path.dirname(cp(f)), exist_ok=True); open(cp(f), "w").write(t)
+ag = lambda *a, inp="": subprocess.run([sys.executable, AGT] + list(a), input=inp, capture_output=True, text=True,  # noqa: E731
+                                       env=dict(os.environ, HOME=tmp))
+ag("prune", "--dir", cp("a"), inp="f1\0sub/f2\0only-a")
+r = json.loads(ag("seed", "--dir", cp("b"), "--from", cp("a")).stdout)
+got = sorted(os.path.relpath(os.path.join(dp, f), cp("b")) for dp, _d, fs in os.walk(cp("b")) for f in fs)
+if sys.platform == "darwin":
+    expect("a seed clones the synced files and the installs, with their stamp", r.get("seed") == "ok" and got == [
+        ".hivemux-swarm-copy", "f1", "node_modules/.hivemux-swarm-deps", "node_modules/m/i.js", "only-a", "sub/f2"])
+    ag("prune", "--dir", cp("b"), inp="f1\0sub/f2")
+    expect("  ...and the sync after it takes away what only the other branch has", not os.path.exists(cp("b/only-a")))
+    expect("  ...once: a copy already there is not seeded again",
+           json.loads(ag("seed", "--dir", cp("b"), "--from", cp("a")).stdout).get("seed") == "no")
+else:
+    expect("no seed where the disk cannot clone", r.get("seed") == "no" and got == [".hivemux-swarm-copy"])
+print(bad or "ok")
+PY
+out=$(HIVEMUX_SWARM_HOME="$T/sdh" py "$(cat $T/sd.py)" "$AGT" "$(mktemp -d "$T/sd.XXXX")" 2>&1)
+check "an install's environment, worktrees of one repository, a first copy seeded from a sibling" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 cat > "$T/rv.py" <<'PY'
 import asyncio, os, subprocess, time, types
 import swarm_common as C

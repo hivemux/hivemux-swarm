@@ -5,7 +5,7 @@ hivemux-swarm (명령) 과 hivemux-swarmd (배정 담당) 가 함께 쓴다: 경
 
 Python 3.9, standard library only (macOS ships 3.9 with the command line tools).
 """
-import fcntl, hashlib, json, os, re, shlex, socket, subprocess, sys, time
+import fcntl, glob, hashlib, json, os, re, shlex, socket, subprocess, sys, time
 
 from swarm_i18n import _
 
@@ -305,6 +305,39 @@ def git_root(d):
         return None
 
 
+def repo_of(root):
+    """(the repository's shared git folder, root's place in its checkout) for a project in a git checkout or a linked
+    worktree, or None: two roots with the same are the same project on different branches, nearly the same files.
+    git 체크아웃이나 연결된 워크트리 안 프로젝트의 (저장소가 함께 쓰는 git 폴더, 체크아웃 안에서 root 의 자리), 아니면
+    None: 같은 값의 두 root 는 가지만 다른 같은 프로젝트로, 파일이 거의 같다."""
+    d = os.path.realpath(root)
+    while True:
+        g = os.path.join(d, ".git")
+        if os.path.isdir(g):
+            common = g
+            break
+        if os.path.isfile(g):
+            try:
+                with open(g, encoding="utf-8", errors="surrogateescape") as f:
+                    line = f.readline().strip()
+                if not line.startswith("gitdir:"):
+                    return None
+                gd = os.path.join(d, line[7:].strip())
+                cf = os.path.join(gd, "commondir")
+                if not os.path.isfile(cf):
+                    return None   # a submodule: its own repository / 서브모듈: 따로인 저장소
+                with open(cf, encoding="utf-8", errors="surrogateescape") as f:
+                    common = os.path.join(gd, f.read().strip())
+            except OSError:
+                return None
+            break
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+    return os.path.realpath(common), os.path.relpath(os.path.realpath(root), d)
+
+
 def registered():
     return read_json(PROJECTS, {"on": [], "off": []})
 
@@ -577,6 +610,42 @@ def forward_env(base, root=None, remote_root=None):
             continue
         out[k] = inside.sub(lambda _m: remote_root, v) if inside and remote_root else v
     return out
+
+
+# what a dependency install may need from Claude's environment: the variables the package managers' settings files in
+# the project name (an .npmrc's //npm.pkg.github.com/:_authToken=${GITHUB_NPM_TOKEN}), and the ones they read by
+# themselves (private registries and indexes)
+# 의존성 설치가 Claude 의 환경에서 필요로 할 수 있는 것: 프로젝트 안 패키지 관리자 설정 파일이 이름으로 부르는 변수
+# (.npmrc 의 ${GITHUB_NPM_TOKEN}), 그리고 그들이 스스로 읽는 변수 (사설 저장소와 인덱스)
+DEPS_SETTINGS = (".npmrc", ".yarnrc.yml", ".yarnrc", "bunfig.toml", "pip.conf", "uv.toml", "poetry.toml", ".bundle/config")
+DEPS_ENV = re.compile(r"^(?:NPM_TOKEN|NODE_AUTH_TOKEN|npm_config_\w+|NPM_CONFIG_\w+|YARN_NPM_\w+|UV_INDEX(?:_\w+)?|"
+                      r"UV_DEFAULT_INDEX|UV_EXTRA_INDEX_URL|PIP_INDEX_URL|PIP_EXTRA_INDEX_URL|POETRY_HTTP_BASIC_\w+|"
+                      r"POETRY_PYPI_TOKEN_\w+|BUNDLE_\w+__\w+|HEX_\w+)$")
+DEPS_ENV_NAMED = re.compile(r"\$\{(?:env\.)?([A-Za-z_]\w*)(?::?-[^}]*)?\}|\$([A-Za-z_]\w*)")
+
+
+def deps_env(root, base):
+    """The part of the caller's environment a dependency install in root's copy gets: the variables named in the
+    package managers' settings files at the root and up to two levels down, and those they read by themselves, as a
+    job there gets them (forward_env). Never kept on disk: it may hold tokens.
+    root 사본의 의존성 설치가 받는 호출한 쪽 환경: root 와 두 단계 아래까지 패키지 관리자 설정 파일이 부르는 변수와
+    그들이 스스로 읽는 변수. 그곳 작업이 받는 그대로 (forward_env). 디스크에 남기지 않는다: 토큰일 수 있다."""
+    if not root:
+        return {}
+    named = set()
+    for pat in ("", "*/", "*/*/"):
+        for f in DEPS_SETTINGS:
+            for p in glob.glob(os.path.join(glob.escape(root), pat + f)):
+                if "/node_modules/" in p:
+                    continue
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        text = fh.read(65536)
+                except OSError:
+                    continue
+                named.update(a or b for a, b in DEPS_ENV_NAMED.findall(text))
+    fwd = forward_env(base, root)
+    return {k: v for k, v in fwd.items() if k in named or DEPS_ENV.match(k)}
 
 
 # dependency installs, by lock file: (lock file, folder it fills, command) / 잠금 파일로 본 의존성 설치

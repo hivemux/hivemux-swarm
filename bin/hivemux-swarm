@@ -1146,7 +1146,11 @@ def cmd_run(argv):
            "follow": follow, "outer": outer,
            # the tmux pane the line came from (Claude's), so hivemux's office can send that Claude's bee out
            # 줄이 나온 tmux 창 (Claude 의 것). hivemux 사무실이 그 Claude 의 벌을 내보낼 수 있게
-           "pane": os.environ.get("TMUX_PANE", "")}
+           "pane": os.environ.get("TMUX_PANE", ""),
+           # what a dependency install in the copy needs of this environment (a private registry's token): the
+           # scheduler keeps it in memory only / 사본의 의존성 설치에 필요한 이 환경 (사설 저장소 토큰): 배정 담당은
+           # 메모리에만 둔다
+           "deps_env": C.deps_env(root, os.environ) if root and kind != "docker" else {}}
     if given:
         # what it needs there: tools, the ignored files it names, where what it writes comes back, this Mac's ports
         # 거기서 필요한 것: 도구, 적은 무시된 파일, 쓴 것이 돌아올 곳, 이 Mac 의 포트
@@ -1730,7 +1734,10 @@ def pick_worker(st, root, names):
         tools = (C.read_json(os.path.join(C.WORKERS, n["name"] + ".json"), {}) or {}).get("tools") or {}
         # a Mac like this one first: what is built there runs here / 이 Mac 과 같은 종류 먼저: 거기서 만든 것이 여기서 돈다
         same = (tools.get("_os"), tools.get("_arch")) == ("darwin", MACHINE)
-        key = (same, (n.get("ready") or {}).get(root) == "ready", room[0], room[1])
+        # one already making copies takes this one after them: another may start it now
+        # 이미 사본을 만드는 일꾼은 이것을 그 뒤에 만든다: 다른 일꾼은 지금 시작할 수 있다
+        busy = sum(1 for v in (n.get("ready") or {}).values() if v == "preparing")
+        key = (same, (n.get("ready") or {}).get(root) == "ready", -busy, room[0], room[1])
         if best is None or key > best[0]:
             best = (key, n["name"])
     return best[1] if best else None

@@ -26,11 +26,17 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
   yarn, bun, uv, poetry, and the root's Bundler and mix); Bundler's and mix's below the root (an `ios/` Gemfile for
   CocoaPods), and those under `examples/`, `docs/` and the like, only when a job that needs them comes. A failed
   install keeps only the jobs that need it (in its folder, above it, or below it; Bundler's and mix's only the jobs
-  that use them) off that worker. `node_modules`, `target`, `.venv` and the like are never copied; each computer has
-  its own. A linked git worktree (`git worktree add`: a hivemux team's `.hivemux/worktrees/*`, Claude's
+  that use them) off that worker. An install gets the variables of Claude's shell that the project's registry
+  settings name (an `.npmrc`'s `${GITHUB_NPM_TOKEN}`) and those package managers read by themselves (`NPM_TOKEN`,
+  `UV_INDEX_*`, ...), as a job there would; they are kept in the scheduler's memory only. `node_modules`, `target`,
+  `.venv` and the like are never copied; each computer has its own. A worker makes two first copies at a time.
+  Outside git the whole folder is copied, past sockets and files that come and go while it is walked. A linked git
+  worktree (`git worktree add`: a hivemux team's `.hivemux/worktrees/*`, Claude's
   `.claude/worktrees/*`) is a project of its own, with its own copy, installs and build home, and the settings and
-  on/off of the project it lies in (or of its main checkout's); the project's copy leaves worktrees out. A worktree's
-  copy goes soon after the worktree is gone on the master, and like any copy after `copy_keep_days` unused.
+  on/off of the project it lies in (or of its main checkout's); the project's copy leaves worktrees out. Its first
+  copy on a worker where another branch of the same repository has one starts as an APFS clone of that copy, with its
+  `node_modules`, so only what differs is sent, and the install is skipped when the lock file is the same; worktrees
+  of one repository get their first copies there one after another for that. A worktree's copy goes soon after the worktree is gone on the master, and like any copy after `copy_keep_days` unused.
 - **The same job as here**: a job on a worker gets the environment of Claude's shell (`settings.json` `env`,
   `DATABASE_URL`, ...; not this Mac's own `PATH`, `HOME`, toolchain settings such as `JAVA_HOME`, `CC`, `LDFLAGS`,
   `RUSTC_WRAPPER`, nor any value naming a path that exists on this Mac outside the project; `/app` of a URL and
