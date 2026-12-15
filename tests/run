@@ -1330,6 +1330,11 @@ expect("inside a folder at its own path: its files and work yes; a team's notes,
        C._outside(W + "/.hivemux/notes/board.md", W) and C._outside(W + "/.hivemux/questions.md", W) and
        C._outside(W + "/wt/app/src/a.js", W) and C._outside(W + "/worktrees/e2e-lock.mjs", W) and
        C._outside(W + "/tools/.chrome/.lock", W) and not C._outside(W + "/e2e/package-lock.json", W))
+expect("a pattern that starts with / (sed's /x/d, a regex) is no path of this Mac; /Users, /tmp and the like are",
+       C.no_such_top('/opacity=".0"/d') and C.no_such_top("/^(alarm)") and not C.no_such_top("/tmp/x") and
+       not C.no_such_top("/Users/x") and not C.no_such_top("/") and not C.no_such_top("//x") and
+       C.here_only("sed -i '/opacity=\".0\"/d' tpl.html", W, W) is None and
+       C.here_only("grep -E '/^(x)' a.txt", W, W) is None and C.here_only("cat /Users/nobody/x", W, W) is not None)
 open(W + "/run", "w").write('#!/usr/bin/env bash\nM="$(command -v mise || echo /opt/homebrew/bin/mise)"\nexec "$M" exec -- "$@"\n')
 expect("what a wrapper runs needs its tools too (bin/run node x, mise exec -- node)",
        C.tools_for("./run node x.mjs", W) == ["node"] and C.tools_for("mise exec -- node -v") == ["mise", "node"] and

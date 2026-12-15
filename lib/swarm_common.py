@@ -2079,7 +2079,7 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
             # 변수만 정한다 (S=/private/tmp/x; ...): 그 값은 줄의 나머지가 쓴다
             for x in raw:
                 c = x.partition("=")[2]
-                if c.startswith("~") or (c.startswith("/") and not c.startswith(SAME_PATHS)):
+                if c.startswith("~") or (c.startswith("/") and not c.startswith(SAME_PATHS) and not no_such_top(c)):
                     return _("it names a path on this Mac")
             continue
         if w[0] in THIS_MAC:
@@ -2093,7 +2093,7 @@ def stays_here(cmd, project_settings=None, cwd=None, root=None, kind="short", ho
             return why
         for x in raw:
             for c in (x, x.partition("=")[2]):
-                if c.startswith("~") or (c.startswith("/") and not c.startswith(SAME_PATHS)):
+                if c.startswith("~") or (c.startswith("/") and not c.startswith(SAME_PATHS) and not no_such_top(c)):
                     return _("it names a path on this Mac")
                 if cwd and root and re.search(r"(^|/)\.\.(/|$)", c):
                     full = os.path.normpath(os.path.join(os.path.realpath(cwd), c))
@@ -3285,6 +3285,17 @@ def tool_path(p):
     return (m.group(1) or m.group(2)) if m else None
 
 
+def no_such_top(word):
+    """A word that starts like an absolute path but whose first part is nothing at this Mac's root: a pattern (sed's
+    /x/d, a regex), not a file here. No one but the system makes new folders at / on a Mac.
+    절대 경로처럼 시작하지만 첫 부분이 이 Mac 의 / 에 없는 낱말: 파일이 아니라 패턴 (sed 의 /x/d, 정규식). Mac 에서
+    / 에 새 폴더는 시스템만 만든다."""
+    if not word.startswith("/") or word.startswith("//"):
+        return False
+    first = word[1:].split("/", 1)[0]
+    return bool(first) and not os.path.lexists("/" + first)
+
+
 def _outside(m_path, same):
     """A path a script names that a worker lacks: any of this Mac's, except a tool's own place, and inside the folder
     when its copy is there at the same path; even then not what a hivemux team keeps together (.hivemux/, but each member's work/), a
@@ -3292,7 +3303,7 @@ def _outside(m_path, same):
     일꾼에 없는, 스크립트가 적은 경로: 이 Mac 의 것 모두. 도구 자신의 자리는 빼고, 사본이 같은 경로에 있으면 폴더 안도
     뺀다. 그래도 hivemux 팀이 함께 두는 것 (.hivemux/. 팀원마다의 work/ 는 빼고), 안쪽 프로젝트 (워크트리), 잠금은 아니다: 잠금은 모두가
     같은 것을 잡는 곳에서만 듣는다."""
-    if tool_path(m_path):
+    if tool_path(m_path) or no_such_top(m_path):
         return False
     if not same:
         return True
@@ -3415,7 +3426,7 @@ def here_only(cmd, cwd, root, project_settings=None, _depth=0, node=None, _child
         if word.startswith("~"):
             return _("it names a path on this Mac")
         if word.startswith("/"):
-            if word.startswith(SAME_PATHS) or word in QUIET_PATHS or tool_path(word):
+            if word.startswith(SAME_PATHS) or word in QUIET_PATHS or tool_path(word) or no_such_top(word):
                 continue
             p = os.path.realpath(word)
             if p != top and not p.startswith(top + "/"):
