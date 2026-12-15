@@ -190,6 +190,7 @@
  "install %s: %s": "安装 %s: %s",
  "installed": "已安装",
  "installed, but %s is still not found": "已安装, 但仍找不到 %s",
+ "installed, without the hooks after a Bash call (run hook install again)": "已安装，但缺少 Bash 调用后的钩子（请再次运行 hook install）",
  "installing": "安装中",
  "installing %s": "正在安装 %s",
  "installing %s on %s (%s); watch with hivemux swarm status": "正在安装 %s: %s (%s)；可用 hivemux swarm status 查看",

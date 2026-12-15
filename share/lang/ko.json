@@ -190,6 +190,7 @@
  "install %s: %s": "설치 %s: %s",
  "installed": "설치됨",
  "installed, but %s is still not found": "설치했지만 %s 가 아직 보이지 않습니다",
+ "installed, without the hooks after a Bash call (run hook install again)": "설치됨, 단 Bash 호출 뒤의 훅은 없음 (hook install 을 다시 실행)",
  "installing": "설치 중",
  "installing %s": "%s 설치 중",
  "installing %s on %s (%s); watch with hivemux swarm status": "%s 설치 중: %s (%s). hivemux swarm status 로 확인하세요",

@@ -190,6 +190,7 @@
  "install %s: %s": "installation %s : %s",
  "installed": "installé",
  "installed, but %s is still not found": "installé, mais %s reste introuvable",
+ "installed, without the hooks after a Bash call (run hook install again)": "installé, sans les hooks après un appel Bash (relancez hook install)",
  "installing": "installation",
  "installing %s": "installation de %s",
  "installing %s on %s (%s); watch with hivemux swarm status": "installation de %s sur %s (%s) ; suivez avec hivemux swarm status",

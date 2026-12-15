@@ -2618,8 +2618,8 @@ def learned(root, cmd):
     try:
         import sqlite3
         db = sqlite3.connect("file:%s?mode=ro" % HISTORY, uri=True, timeout=0.5)
-        rows = db.execute("select secs, cpu from runs where project=? and key=? order by t desc limit 5",
-                          (project_id(root), cmd_key(cmd))).fetchall()
+        rows = db.execute("select secs, cpu from runs where project=? and key=? and cpu >= 0 order by t desc "
+                          "limit 5", (project_id(root), cmd_key(cmd))).fetchall()
         db.close()
     except Exception:
         return None
@@ -2692,7 +2692,7 @@ TOOK = os.path.join(DATA, "took")
 def time_here(call, root, cmd):
     """Remember a line left here by its Bash call's id, so the hook after it keeps how long it took.
     여기 남긴 줄을 Bash 호출의 id 로 적어 둔다. 그 뒤의 훅이 걸린 시간을 남기게."""
-    if not call or not re.match(r"^[\w-]+$", call):
+    if not call or not re.match(r"^[\w-]+$", call) or not took_hooked():
         return
     try:
         os.makedirs(TOOK, exist_ok=True)
@@ -2700,6 +2700,21 @@ def time_here(call, root, cmd):
             json.dump({"project": project_id(root), "key": cmd_key(cmd), "cmd": cmd[:200], "t": time.time()}, f)
     except OSError:
         pass
+
+
+_TOOK_HOOKED = []
+
+
+def took_hooked():
+    """Whether Claude Code runs swarm's hooks after a Bash call (hook install puts them in), which read the marks.
+    Claude Code 가 Bash 호출 뒤에 swarm 의 훅을 돌리는지 (hook install 이 넣는다). 그 훅이 표시를 읽는다."""
+    if not _TOOK_HOOKED:
+        s = read_settings(user_settings_path()) or {}
+        hooks = s.get("hooks", {}) or {}
+        _TOOK_HOOKED.append(all(any("hivemux-swarm-took" in h.get("command", "") for e in hooks.get(ev, []) or []
+                                    for h in e.get("hooks", []) or [])
+                                for ev in ("PostToolUse", "PostToolUseFailure")))
+    return _TOOK_HOOKED[0]
 
 
 def keep_took(data):

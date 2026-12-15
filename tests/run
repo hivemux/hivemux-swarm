@@ -544,15 +544,18 @@ if sys.argv[1] == "PostToolUseFailure": d.update(error="Exit code 2\nboom", is_i
 print(json.dumps(d))' "$@" | "$HERE/../libexec/hivemux-swarm-took"; }
 rows() { python3 -c 'import sys, sqlite3; sys.path.insert(0, sys.argv[3]); import swarm_common as C
 db = sqlite3.connect(C.HISTORY); print(db.execute("select node, round(secs, 1), exit from runs where project = ? and key = ? order by t", (C.project_id(sys.argv[1]), C.cmd_key(sys.argv[2]))).fetchall())' "$(pwd -P)" "$1" "$HERE/../lib"; }
+o0=$(ahid 'python3 src/t.py' toolu_t0); unmarked=$([ ! -e "$T/home/data/took/toolu_t0" ] && echo y)
+HOME="$FH" env -u CLAUDE_CONFIG_DIR "$S" hook install >/dev/null 2>&1
 o1=$(ahid 'python3 src/t.py' toolu_t1); marked=$([ -f "$T/home/data/took/toolu_t1" ] && echo y)
 after PostToolUse toolu_t1 4200; after PostToolUse toolu_never 9000
 o2=$(ahid 'python3 src/t.py' toolu_t2)
 check "hook: a line with nothing known to take long runs here, its time kept after it; one that took 3 s or more goes next" \
-  "[ -z \"\$o1\" ] && [ \"\$marked\" = y ] && [ \"\$(rows 'python3 src/t.py')\" = \"[('master', 4.2, 0)]\" ] && echo \"\$o2\" | grep -q \"run -c 'python3 src/t.py'\" && [ ! -e $T/home/data/took/toolu_t1 ]"
+  "[ -z \"\$o0\$o1\" ] && [ \"\$unmarked\" = y ] && [ \"\$marked\" = y ] && [ \"\$(rows 'python3 src/t.py')\" = \"[('master', 4.2, 0)]\" ] && echo \"\$o2\" | grep -q \"run -c 'python3 src/t.py'\" && [ ! -e $T/home/data/took/toolu_t1 ]"
 o1=$(ahid 'python3 src/u.py' toolu_u1); after PostToolUseFailure toolu_u1 500 0; o2=$(ahid 'python3 src/u.py' toolu_u2)
 o3=$(ahid 'python3 src/v.py' toolu_v1); after PostToolUseFailure toolu_v1 70000 1
 check "  ...a failed one is kept with its exit code (short: it stays); an interrupted one is no time; a call not marked keeps nothing" \
   "[ -z \"\$o1\$o2\$o3\" ] && [ \"\$(rows 'python3 src/u.py')\" = \"[('master', 0.5, 2)]\" ] && [ \"\$(rows 'python3 src/v.py')\" = '[]' ] && [ \"\$(rows 'x')\" = '[]' ]"
+HOME="$FH" env -u CLAUDE_CONFIG_DIR "$S" hook uninstall >/dev/null 2>&1
 check "hook: a leading cd stays here, the rest goes" "onlyheavy \"\$o4\" 'cd src && ' \"'node home.js 2>&1 | tail -1'\""
 o1=$(ah 'for s in a b; do node src/home.js $s > /dev/null; done'); o2=$(ah 'for i in $(seq 1 3); do [ -e f ] && break; sleep 1; done; tail -1 f')
 check "hook: a loop that runs a program goes whole; one that waits for a file stays" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
@@ -1014,26 +1017,28 @@ check "a worker's own older Homebrew hivemux-swarm is pointed out, never a newer
   "HIVEMUX_SWARM_TEST_CELLAR=$T/cellar python3 $T/behind.py $HERE/../agent/hivemux-swarm-agent"
 # a job's shell: the login profile's environment kept from its first read, so it does not run for every job
 # 작업의 셸: 로그인 프로필의 환경은 처음 읽은 것을 쓴다. 작업마다 돌지 않게
-mkdir -p "$T/lp"; printf 'export SWARM_LP=from-profile\nlpfn() { echo fn-here; }\nexport PATH="$HOME/lpbin:$PATH"\n' > "$T/lp/.zprofile"
+mkdir -p "$T/lp"; printf 'export SWARM_LP=from-profile\nlpfn() { echo fn-here; }\nexport PATH="$HOME/lpbin:$PATH"\n[ -z "$SWARM_COND" ] && export SWARM_COND=profile\n' > "$T/lp/.zprofile"
 cat > "$T/lp.py" <<'EOF'
 import importlib.machinery, os, subprocess, sys
 A = importlib.machinery.SourceFileLoader("agent", sys.argv[1]).load_module()
-def run(cmd):
-    env = A.tool_env({}, ["/front"])
+def run(cmd, extra=None):
+    env = A.tool_env(extra or {}, ["/front"])
     argv = A.job_shell(cmd, ["/front"], env)
     out = subprocess.run(argv, env=env, capture_output=True, text=True).stdout.strip()
     return argv[1], out
 f1, o1 = run('echo "$SWARM_LP ${PATH%%:*}"; echo "$PATH" | tr : "\\n" | grep -c lpbin')
 f2, o2 = run("lpfn")
+_x, c1 = run('echo "$SWARM_COND"', {"SWARM_COND": "job"})
+_x, c2 = run('echo "$SWARM_COND"')
 with open(os.path.join(os.environ["HOME"], ".zprofile"), "a") as f:
     f.write("export SWARM_LP=changed\n")
 f3, o3 = run('echo "$SWARM_LP"')
 ok = (f1 == "-c" and o1.split("\n") == ["from-profile /front", "1"] and f2 == "-lc" and o2 == "fn-here"
-      and f3 == "-c" and o3 == "changed")
-print("ok" if ok else (f1, o1, f2, o2, f3, o3))
+      and f3 == "-c" and o3 == "changed" and c1 == "job" and c2 == "profile")
+print("ok" if ok else (f1, o1, f2, o2, f3, o3, c1, c2))
 EOF
 out=$(HOME="$T/lp" SHELL=/bin/zsh env -u ZDOTDIR python3 "$T/lp.py" "$HERE/../agent/hivemux-swarm-agent" 2>&1)
-check "a job runs in the login profile's environment, read once; a line naming a function of it gets the profile itself; an edit is read again" \
+check "a job runs in the login profile's environment, read once (what it sets only when unset keeps the job's value); a line naming a function of it gets the profile itself; an edit is read again" \
   "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 check "this copy knows its release" "py 'import swarm_common as C; sys.exit(not C.own_version())'"
 check "a [ inside a quoted TOML value keeps the rest of the file" \

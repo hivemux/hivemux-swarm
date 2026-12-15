@@ -190,6 +190,7 @@
  "install %s: %s": "インストール %s: %s",
  "installed": "インストール済み",
  "installed, but %s is still not found": "インストールしましたが %s がまだ見つかりません",
+ "installed, without the hooks after a Bash call (run hook install again)": "インストール済み (Bash 呼び出し後のフックなし。hook install を再実行)",
  "installing": "インストール中",
  "installing %s": "%s をインストール中",
  "installing %s on %s (%s); watch with hivemux swarm status": "%s をインストール中: %s (%s)。hivemux swarm status で確認できます",
