@@ -992,6 +992,7 @@ class Worker(Node):
             return
         self.ready[root] = "preparing"
         self.ready_t[root] = time.time()
+        fresh = root not in self.used_roots   # its first copy here / 여기 첫 사본
         # the copy is made now, so housekeeping and remove know it, used or not / 사본은 지금 생긴다: 쓰든 안 쓰든 정리가 안다
         self.used_roots[root] = time.time()
         if C.linked_worktree(root) is not None:
@@ -1027,6 +1028,8 @@ class Worker(Node):
             try:
                 async with self.prep_slots:
                     seeded = await self.seed(root, repo)
+                    if fresh and not seeded:
+                        await self.room_for(root, settings)
                     await self.sync(root, settings, checksum=seeded)
                     await self.install_deps(root)
                     await self.same_path(root)
@@ -1040,6 +1043,22 @@ class Worker(Node):
             log(self.name, "prepare", root, "failed:", e)
         self.ready_t[root] = time.time()
         self.d.kick()
+
+    async def room_for(self, root, settings):
+        """A first copy (its files and installs) must leave the worker min_disk_gb free: else it is not made, and the
+        project's jobs go elsewhere. / 첫 사본 (파일과 설치) 뒤에도 일꾼에 min_disk_gb 가 남아야 한다: 아니면 만들지
+        않고, 프로젝트의 일은 다른 곳으로 간다."""
+        free = (self.m or {}).get("disk_free")
+        if free is None:
+            return
+        need = await asyncio.get_event_loop().run_in_executor(None, C.copy_size, root, settings) / 2**30
+        keep = self.d.cfg["limits"]["min_disk_gb"]
+        if free - need < keep:
+            # the empty copy made for it goes too: nothing of it stays / 이것을 위해 만든 빈 사본도 지운다
+            await self.agent("rmcopy", "--dir", self.rpath(root), timeout=60)
+            self.used_roots.pop(root, None)
+            raise RuntimeError(_("no room for the copy: it takes about %.1f GB, %.1f GB are free, %d GB are kept free",
+                                 need, free, keep))
 
     async def seed(self, root, repo):
         """A first copy starts as a clone of a ready copy of the same repository here (another worktree's), when
@@ -2333,6 +2352,9 @@ class Daemon:
                     "installing_text": {k: str(n.install_said[k]) for k, v in n.installing.items()
                                         if v.startswith("failed") and k in n.install_said},
                     "docker": n.docker_ok, "beacon": n.beacon,
+                    # after how many idle minutes it sleeps (0 never): jobs keep it awake, but not between them
+                    # 몇 분 쉬면 잠드는지 (0 은 안 잠듦): 작업이 깨워 두지만, 작업 사이에는 아니다
+                    "sleeps": n.tools.get("_sleep"),
                     "missing": [t for t in ALL_TOOLS if self.master.tools.get(t) and n.tool_ok(t)]}))
                     for n in self.nodes()],
                 "queue": [{"cmd": p.req["cmd"][:80], "project": p.req["project"], "wait": round(time.time() - p.t, 1),

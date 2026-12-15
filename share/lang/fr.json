@@ -243,6 +243,7 @@
  "no measurements": "aucune mesure",
  "no measurements for %ss": "aucune mesure depuis %ss",
  "no mise, and no brew to install it with": "pas de mise, ni de brew pour l'installer",
+ "no room for the copy: it takes about %.1f GB, %.1f GB are free, %d GB are kept free": "pas de place pour la copie : elle prend environ %.1f Go, %.1f Go sont libres, %d Go restent libres",
  "no worker %s": "aucun worker %s",
  "no worker named %s (hivemux swarm status)": "aucun worker nommé %s (hivemux swarm status)",
  "none": "rien",

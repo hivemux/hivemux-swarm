@@ -596,6 +596,7 @@ def cmd_exec(args):
         t_track = time.time()
         p = subprocess.Popen(shell_argv(run_cmd, front), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                              start_new_session=True)
+        awake(p.pid)   # not asleep halfway through it / 도중에 잠들지 않게
         with open(jf, "w") as f:
             json.dump({"job": job, "pid": p.pid, "pgid": p.pid, "agent": os.getpid(), "cwd": cwd, "cmd": cmd,
                        "root": root, "started": t0, "start": started_at(p.pid), "boot": boot_id()}, f)
@@ -758,6 +759,32 @@ def app_version(app):
         return ""
 
 
+def awake(pid):
+    """Keeps this Mac from sleeping while pid runs (a job, an install): caffeinate -i (idle sleep), -s (any system
+    sleep while on power), gone with pid. Nothing elsewhere. / pid 가 도는 동안 이 Mac 이 잠들지 않게: idle 잠자기와
+    전원에 꽂혀 있을 때의 잠자기를 막고, pid 와 함께 끝난다. 다른 곳에선 아무것도 하지 않는다."""
+    c = shutil.which("caffeinate") if sys.platform == "darwin" else None
+    if c:
+        try:
+            subprocess.Popen([c, "-i", "-s", "-w", str(pid)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+
+
+def sleep_minutes():
+    """After how many idle minutes this Mac sleeps (pmset's sleep: 0 never), or None where it cannot tell.
+    몇 분 쉬면 이 Mac 이 잠드는지 (pmset 의 sleep: 0 은 잠들지 않음). 알 수 없으면 None."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(["pmset", "-g"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"^\s*sleep\s+(\d+)", out, re.M)
+    return int(m.group(1)) if m else None
+
+
 def cmd_tools(args):
     env = tool_env()
     out = {"_os": platform.system().lower(), "_arch": platform.machine()}
@@ -776,6 +803,7 @@ def cmd_tools(args):
     for helper in ("brew", "mise", "rsync", "git", "docker", "orb"):
         out["_" + helper] = shutil.which(helper, path=env["PATH"])
     out["_home"] = HOME
+    out["_sleep"] = sleep_minutes()
     print(json.dumps(out))
     return 0
 
@@ -848,6 +876,7 @@ def cmd_deps(args):
                     print(json.dumps({"deps": "same"}))
                     return 0
         with Activity(_("%s in %s", cmd, d.replace(HOME, "~", 1))):
+            awake(os.getpid())   # the install, then this agent ends / 설치 동안. 그 뒤 이 에이전트가 끝난다
             p = subprocess.run(shell_argv(cmd, front_path(extra)), cwd=d, env=tool_env(extra),
                                stdin=subprocess.DEVNULL)
         if p.returncode == 0 and stamp:

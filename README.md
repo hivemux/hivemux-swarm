@@ -29,7 +29,8 @@ examples below say `hivemux swarm`; without hivemux, type `hivemux-swarm`.
   that use them) off that worker. An install gets the variables of Claude's shell that the project's registry
   settings name (an `.npmrc`'s `${GITHUB_NPM_TOKEN}`) and those package managers read by themselves (`NPM_TOKEN`,
   `UV_INDEX_*`, ...), as a job there would; they are kept in the scheduler's memory only. `node_modules`, `target`,
-  `.venv` and the like are never copied; each computer has its own. A worker makes two first copies at a time.
+  `.venv` and the like are never copied; each computer has its own. A worker makes two first copies at a time, and
+  one only when it leaves `min_disk_gb` free there (its files and installs counted as big as here).
   Outside git the whole folder is copied, past sockets and files that come and go while it is walked. A linked git
   worktree (`git worktree add`: a hivemux team's `.hivemux/worktrees/*`, Claude's
   `.claude/worktrees/*`) is a project of its own, with its own copy, installs and build home, and the settings and
@@ -156,6 +157,9 @@ copy `share/lang/ko.json` to `share/lang/XX.json` and translate the values; anyt
 the master and whether it is connected, its addresses and the last beacon, CPU, memory and disk, the jobs running
 (project, time, CPU, memory, command), installs in progress, copies and when they were synced, and the last jobs
 that finished. `q` or Esc leaves (jobs keep running); `--once` prints it one time.
+
+While a job or an install runs there, the worker is kept awake (`caffeinate`); a Mac set to sleep when idle still
+drops out between jobs, and the office page says so on its card.
 
 <p align="center"><img src="docs/img/worker-en.png" alt="hivemux-swarm-worker on a worker Mac: connected to the master, two jobs running" width="880"></p>
 

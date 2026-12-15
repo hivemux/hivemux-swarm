@@ -243,6 +243,7 @@
  "no measurements": "측정값 없음",
  "no measurements for %ss": "%s초 동안 측정값이 없습니다",
  "no mise, and no brew to install it with": "mise 가 없고, 설치에 쓸 brew 도 없음",
+ "no room for the copy: it takes about %.1f GB, %.1f GB are free, %d GB are kept free": "사본을 둘 자리가 없음: 약 %.1f GB 가 필요한데 %.1f GB 가 비어 있고 %d GB 는 남겨 둠",
  "no worker %s": "그런 일꾼이 없습니다: %s",
  "no worker named %s (hivemux swarm status)": "%s 이라는 일꾼이 없습니다 (hivemux swarm status)",
  "none": "없음",

@@ -243,6 +243,7 @@
  "no measurements": "計測値なし",
  "no measurements for %ss": "%s 秒間計測値がありません",
  "no mise, and no brew to install it with": "mise がなく、インストールに使う brew もなし",
+ "no room for the copy: it takes about %.1f GB, %.1f GB are free, %d GB are kept free": "コピーの空きがありません: 約 %.1f GB 必要、空き %.1f GB、%d GB は残しておきます",
  "no worker %s": "ワーカー %s はありません",
  "no worker named %s (hivemux swarm status)": "%s というワーカーはない (hivemux swarm status)",
  "none": "なし",

@@ -243,6 +243,7 @@
  "no measurements": "没有测量值",
  "no measurements for %ss": "%s 秒没有测量值",
  "no mise, and no brew to install it with": "没有 mise，也没有可用来安装它的 brew",
+ "no room for the copy: it takes about %.1f GB, %.1f GB are free, %d GB are kept free": "没有放副本的空间：约需 %.1f GB，可用 %.1f GB，保留 %d GB",
  "no worker %s": "没有 worker %s",
  "no worker named %s (hivemux swarm status)": "没有名为 %s 的 worker (hivemux swarm status)",
  "none": "无",

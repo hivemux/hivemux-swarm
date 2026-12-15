@@ -811,6 +811,51 @@ def _git_files(root, *args):
     return [f for f in r.stdout.decode("utf-8", "surrogateescape").split("\0") if f]
 
 
+_size_seen = {}
+
+
+def copy_size(root, settings=None):
+    """About how many bytes a first copy of root takes on a worker: the files swarm sends (git's list, or the folder
+    walked past what rsync leaves out) and the installs they get, as big as here. Cached ten minutes.
+    root 의 첫 사본이 일꾼에서 차지할 바이트의 어림: swarm 이 보내는 파일 (git 의 목록, 또는 rsync 가 빼는 것 말고
+    훑은 폴더) 과 그것이 받을 설치, 여기 크기만큼. 10분 동안 기억한다."""
+    hit = _size_seen.get(root)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    settings = settings or {}
+    res = results_paths(root, settings)
+    files = file_list(root, (settings.get("files", {}) or {}).get("env", True), res)
+    total = 0
+    if files is not None:
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    else:
+        skip_names = set(NEVER_SEND) | set(output_dirs())
+        skip_rel = tuple(NEVER_SEND_PATHS) + tuple(r.rstrip("/") + "/" for r in res)
+        for dp, dn, fn in os.walk(root):
+            rel = os.path.relpath(dp, root)
+            rel = "" if rel == "." else rel + "/"
+            dn[:] = [d for d in dn if d not in skip_names and not (rel + d + "/").startswith(skip_rel)]
+            for f in fn:
+                try:
+                    total += os.lstat(os.path.join(dp, f)).st_size
+                except OSError:
+                    pass
+    for lock, d, _cmd, _h in deps_of(root):
+        fill = os.path.join(root, os.path.dirname(lock), d)
+        if os.path.isdir(fill):
+            try:
+                out = subprocess.run(["du", "-sk", fill], capture_output=True, text=True, timeout=60).stdout
+                total += int(out.split()[0]) * 1024
+            except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+                pass
+    _size_seen[root] = (time.time(), total)
+    return total
+
+
 def file_list(root, send_env=True, skip=()):
     """Relative paths to send: what git tracks or would track (.gitignore respected), the files of submodules and
     what repositories inside track, and the .env* files; not skip (what jobs make, such as [results]). Then the

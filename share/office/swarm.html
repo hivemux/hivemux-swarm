@@ -156,6 +156,7 @@ main { max-width: 1440px; margin: 0 auto; padding: 18px 28px 40px; display: flex
 .fact { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--fg2); background: var(--soft2); border-radius: 7px; padding: 2px 8px; white-space: nowrap; }
 .fact b { font-weight: 700; color: var(--fg); font-variant-numeric: tabular-nums; }
 .fact.no { color: var(--muted); }
+.fact.warn { color: var(--warn-fg); background: var(--warn-bg); }
 
 .sub { display: flex; align-items: baseline; gap: 8px; font-size: 12px; font-weight: 700; color: var(--muted); margin-top: 2px; }
 .sub .r { margin-left: auto; font-weight: 500; }
@@ -433,6 +434,8 @@ function nodeCard(n) {
     const alive = (n.conns || []).filter(c => c.alive).length;
     facts.push(`<span class="fact">ssh <b>${alive}</b></span>`);
     facts.push(n.docker ? `<span class="fact">Docker <b>${esc(n.docker)}</b></span>` : `<span class="fact no">${tr('Docker 없음', 'no Docker')}</span>`);
+    // a Mac that sleeps when idle drops out between jobs (jobs keep it awake) / 쉬면 잠드는 Mac 은 작업 사이에 빠진다
+    if (+n.sleeps > 0) facts.push(`<span class="fact warn" title="${esc(tr('작업이 도는 동안은 깨어 있게 합니다. 시스템 설정 → 에너지에서 자동 잠자기를 끄면 작업 사이에도 연결이 유지됩니다', 'Jobs keep it awake while they run. Turn off automatic sleep in System Settings → Energy to keep it connected between them too'))}">${esc(tr(`${n.sleeps}분 쉬면 잠듦`, `sleeps after ${n.sleeps} min idle`))}</span>`);
   }
   h += `<div class="facts">${facts.join('')}</div>`;
   if (js.length) {

@@ -1350,10 +1350,19 @@ expect("a project's link takes the place of the folders its worktree's link left
 os.unlink(H + "/p"); os.makedirs(H + "/p/wt"); open(H + "/p/mine.txt", "w").write("mine")
 expect("  ...never over the worker's own files", ag("samepath", "--link", H + "/p", "--dir", c + H + "/p").get(
        "samepath") == "taken" and open(H + "/p/mine.txt").read() == "mine")
+# a first copy's size: the files sent and the installs, not what is never sent
+# 첫 사본의 크기: 보내는 파일과 설치. 보내지 않는 것은 아니다
+cs = os.path.join(tmp, "cs"); os.makedirs(cs + "/node_modules/x"); os.makedirs(cs + "/dist")
+open(cs + "/a.bin", "wb").write(b"x" * 300000); open(cs + "/dist/o.bin", "wb").write(b"x" * 900000)
+open(cs + "/node_modules/x/i.js", "wb").write(b"x" * 200000); open(cs + "/package-lock.json", "w").write("{}")
+n = C.copy_size(cs)
+expect("a first copy's size counts what is sent and the installs, not build outputs", 480000 < n < 700000)
+a = load("agent", AGT)
+expect("the agent tells how soon a Mac sleeps (a number on a Mac)", sys.platform != "darwin" or isinstance(a.sleep_minutes(), int))
 print(bad or "ok")
 PY
 out=$(HIVEMUX_SWARM_HOME="$T/sth" py "$(cat $T/st.py)" "$AGT" "$(mktemp -d "$T/st.XXXX")" 2>&1)
-check "tools by their place and behind wrappers, what is outside a folder, lines split in a given folder, links that nest" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+check "tools by their place and behind wrappers, what is outside a folder, lines split in a given folder, links that nest, copy sizes, sleep" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 cat > "$T/rv.py" <<'PY'
 import asyncio, os, subprocess, time, types
 import swarm_common as C
