@@ -13,6 +13,7 @@ export HIVEMUX_SWARM_HOME="$T/home"
 # the test's workers are this Mac: how fast their cores are would measure only how busy it is
 # 시험의 일꾼은 이 Mac 이다: 코어 빠르기는 이 Mac 이 얼마나 바쁜지만 잴 것이다
 export HIVEMUX_SWARM_TEST_NOSPEED=1
+export HIVEMUX_SWARM_TEST_AWAY_S=3
 export HIVEMUX_SWARM_LANG=en  # the checks read English / 검사는 영어 문구를 읽는다
 export HIVEMUX_SWARM_TEST_MANAGED_DIR="$T/managed"   # Claude Code's managed settings / 관리 설정
 pass=0; fail=0
@@ -275,8 +276,15 @@ rm -f "$T"/o.* "$T"/r.*
 
 echo "== a worker dies mid-run"
 js=""; for i in $(seq 1 9); do ( HIVEMUX_SWARM_VERBOSE=1 "$S" run -c 'SLOW=5 npm test' >"$T/o.$i" 2>&1; echo $? >"$T/r.$i" ) & js="$js $!"; done
+sa() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; C.set_assigned(sys.argv[2], "pc2", True, sys.argv[3] == "1")' "$HERE/../lib" "$1" "$2"; }
+mkdir -p "$T/away-auto" "$T/away-hand"; sa "$T/away-auto" 1; sa "$T/away-hand" 0
 sleep 2.5; pp=$(cat "$T/sshd_1.pid"); pkill -P "$pp"; kill "$pp"; upto 300 $js
 check "every job still succeeds" "[ \$(cat $T/r.* | grep -c '^0$') = 9 ]"
+for i in $(seq 1 30); do grep -q "released .*away-auto" $T/home/data/swarmd.log && break; sleep 1; done
+asg() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print((C.assigned(sys.argv[2]) or {}).get("node"))' "$HERE/../lib" "$1"; }
+check "a worker gone a while gives back the folders swarm gave it by itself, not those given by hand" \
+  "[ \"\$(asg $T/away-auto)\" = None ] && [ \"\$(asg $T/away-hand)\" = pc2 ]"
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; C.set_assigned(sys.argv[2], None)' "$HERE/../lib" "$T/away-hand"
 check "jobs on the lost worker ran again" "grep -q 'running it again elsewhere' $T/o.* || ! grep -q 'on pc2' $T/o.*"
 check "no orphaned processes" "! pgrep -f 'node src/test.js' >/dev/null"
 /usr/sbin/sshd -f "$T/sshd_1.conf" -E "$T/sshd_1.log"

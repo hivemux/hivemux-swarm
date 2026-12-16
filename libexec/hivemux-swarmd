@@ -123,6 +123,10 @@ def port_free(port):
     return True
 
 
+AWAY_S = int(os.environ.get("HIVEMUX_SWARM_TEST_AWAY_S") or 300)   # a worker gone this long gives back the folders swarm
+# gave it by itself / 이만큼 없는 일꾼은 swarm 이 스스로 맡긴 폴더를 돌려준다
+
+
 # ====================================================================== history / 실행 기록
 class History:
     def __init__(self):
@@ -171,6 +175,7 @@ class Node:
         self.name = name
         self.m = {}                  # last measurements / 마지막 측정값
         self.connected = False
+        self.down_since = time.time()   # when it was last seen going away (or started here) / 마지막으로 떠난 때
         self.reserved = {}           # job id -> Res
         self.tools = {}
         self.last_project = {}       # project root -> last time a job ran here / 프로젝트를 마지막으로 돌린 때
@@ -496,6 +501,7 @@ class Worker(Node):
                     *(self.ssh() + [C.agent_line(C.agent_remote(self.w), ["watch"])]),
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
                 self.connected = True
+                self.down_since = None
                 self.problem = ""
                 backoff = 2
                 log(self.name, "connected")
@@ -530,6 +536,7 @@ class Worker(Node):
                 else:
                     log(self.name, "cannot connect:", e)
             self.connected = False
+            self.down_since = self.down_since or time.time()
             self.stop_loops()
             self.m = {}
             if watch and watch.returncode is None:
@@ -2370,6 +2377,20 @@ class Daemon:
                 log("build homes:", e)
         return {"op": "fetch", "ok": True}
 
+    async def release_away(self):
+        """Every minute: a folder swarm gave by itself to a worker gone for AWAY_S (asleep, off the network) is no
+        longer given: its lines run here at once, not after a wait each, and the next program line gives it a worker
+        that is there. A folder given by hand keeps its worker. / 1분마다: swarm 이 스스로 맡긴 폴더의 일꾼이 AWAY_S
+        동안 없으면 (잠듦, 네트워크 밖) 더는 맡기지 않는다: 그 줄은 기다림 없이 바로 여기서 돌고, 다음 프로그램 줄이
+        있는 일꾼을 맡긴다. 손으로 맡긴 폴더는 그 일꾼을 그대로 둔다."""
+        while True:
+            await asyncio.sleep(min(60, AWAY_S))
+            away = {n.name for n in self.workers.values() if n.down_since and time.time() - n.down_since > AWAY_S}
+            for root, a in list(C.assignments().items()):
+                if (a or {}).get("auto") and a.get("node") in away:
+                    C.set_assigned(root, None)
+                    log("released", root, "from", a["node"], "gone for %ds" % AWAY_S)
+
     async def housekeeping(self):
         """Every 10 minutes: orphans on workers, copies unused for copy_keep_days. / 10분마다: 고아, 오래된 사본"""
         while True:
@@ -2524,7 +2545,7 @@ async def main():
     await d.master_tools()
     await d.load_workers()
     tasks = [asyncio.ensure_future(x) for x in (d.master.watch(), d.dispatch(), d.housekeeping(), d.watch_addrs(),
-                                                d.master_speed())]
+                                                d.master_speed(), d.release_away())]
     beacon_srv = None
     port = int(d.cfg["master"].get("beacon_port") or 0)
     if port:
