@@ -1547,6 +1547,16 @@ for n, t in (("master", 10.0), ("pc2", 30.0), ("master", 11.0), ("pc2", 31.0)):
 db.commit(); db.close()
 expect("  ...and by its last runs on both, whatever the load", "on pc2" in (C.slower_there(W2, "npx svelte-check", "pc2") or "")
        and C.slower_there(W2, "npx svelte-check", "pc3") is None)
+db = sqlite3.connect(C.HISTORY)
+for n, t in (("master", 30.0), ("pc2", 10.0), ("master", 31.0), ("pc2", 11.0)):
+    db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (C.project_id(W1), C.cmd_key("npx eslint src"), n, t, 1,
+                                                                0, 0, 0, time.time()))
+db.commit(); db.close()
+C.os.getloadavg = lambda: (0.5 * (C.os.cpu_count() or 1), 0, 0)
+quiet = C.slower_there(W2, "npx eslint src", "pc2")
+C.os.getloadavg = lambda: (3.0 * (C.os.cpu_count() or 1), 0, 0)
+expect("  ...faster there once, when this Mac was crowded, is not faster while it has room",
+       quiet and "slower" in quiet and C.slower_there(W2, "npx eslint src", "pc2") is None)
 st = {"nodes": [{"name": n, "connected": True, "cpu_cap": c, "cpu_used": 0, "mem_cap": 16, "mem_used": 2,
                  "m": {"disk_free": 100}, "ready": {}, "jobs": []} for n, c in (("big", 11), ("small", 10))]}
 C.set_assigned(W1, "big", ready=True); C.set_assigned(R, "big", ready=True); C.set_assigned(W2, None)

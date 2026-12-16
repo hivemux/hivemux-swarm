@@ -2854,17 +2854,18 @@ TRIP_S = 1.0   # what a job's trip to a worker and back costs, about / 작업이
 
 
 def slower_there(root, cmd, node):
-    """Why this line would end later on node than here, or None. By its last runs on both when there are some;
-    else by how much slower node's cores are against how crowded this Mac's are now (load per core): a line that
+    """Why this line would end later on node than here, or None. By its last runs on both when there are some,
+    and by how much slower node's cores are against how crowded this Mac's are now (load per core): a line that
     leans on one core goes only when this Mac's are busier than node's are slow.
-    이 줄이 node 에서 여기보다 늦게 끝날 까닭, 아니면 None. 둘 다에서 돈 적이 있으면 그 시간으로. 아니면 node 의 코어가
+    이 줄이 node 에서 여기보다 늦게 끝날 까닭, 아니면 None. 둘 다에서 돈 적이 있으면 그 시간으로, 그리고 node 의 코어가
     얼마나 느린지를 지금 이 Mac 코어가 얼마나 붐비는지 (코어당 부하) 와 견준다: 코어 하나에 기대는 줄은 이 Mac 이 node
     가 느린 것보다 더 붐빌 때만 간다."""
     t = node_times(root, cmd)
     here, there = t.get(MASTER_NAME), t.get(node)
-    if here is not None and there is not None:
-        return "it took %.0fs on %s and %.0fs here the last times" % (there, node, here) \
-            if there + TRIP_S > here * 1.1 else None
+    if here is not None and there is not None and there + TRIP_S > here * 1.1:
+        return "it took %.0fs on %s and %.0fs here the last times" % (there, node, here)
+    # faster there once (this Mac crowded then) is not faster now: the cores against the load now too
+    # 한때 거기가 더 빨랐다 (그때 이 Mac 이 붐볐다) 고 지금도 그렇지는 않다: 지금 부하와 코어도 견준다
     f = speed_factor(node)
     if not f or f <= 1.1:
         return None
