@@ -922,7 +922,9 @@ def bring_back(placed, root, ch):
         # a file an earlier bring-back wrote is not this Mac's own change / 앞선 가져오기가 쓴 파일은 이 Mac 의 변경이 아니다
         ours = lambda rel, cur: cur is not None and brought.get(rel, [None])[:2] == cur  # noqa: E731
         for rel, pre, post in ch.get("changed") or []:
-            if not safe(rel):
+            if not safe(rel) or C.is_generated(rel):
+                # what a framework writes for the tools (sent with the copy): this Mac's own stays
+                # 프레임워크가 도구용으로 쓰는 것 (사본과 함께 보냈다): 이 Mac 의 것을 둔다
                 continue
             cur = _stat(os.path.join(root, rel))
             if cur == post:
@@ -1738,9 +1740,16 @@ def cmd_on(argv, on=True):
 
 
 def pick_worker(st, root, names):
-    """The worker to give root to: connected, set up, the most room, one that has its copy first.
-    root 을 맡길 일꾼: 연결되고 준비된, 여유가 가장 많은 것. 사본이 있는 것이 먼저."""
+    """The worker to give root to: connected, set up, the most room for each folder it holds (root among them),
+    one that has its copy first when that is even.
+    root 을 맡길 일꾼: 연결되고 준비된, 맡은 폴더 (root 도 넣어) 하나마다 여유가 가장 많은 것. 같으면 사본이 있는 것."""
     best = None
+    # folders each already holds: their lines come to it too, so the room is shared among them
+    # 저마다 이미 맡은 폴더: 그 줄들도 거기 오므라, 여유는 그것들과 나눈다
+    held = {}
+    for r, v in C.assignments().items():
+        if isinstance(v, dict) and v.get("node") and r != root:
+            held[v["node"]] = held.get(v["node"], 0) + 1
     for n in (st or {}).get("nodes") or []:
         # connected (a copy of another project that failed there does not count) / 연결됨 (다른 프로젝트 사본 실패는 상관없다)
         if n.get("master") or n["name"] not in names or node_state(n)[0] == "bad" or \
@@ -1758,7 +1767,8 @@ def pick_worker(st, root, names):
         # one already making copies takes this one after them: another may start it now
         # 이미 사본을 만드는 일꾼은 이것을 그 뒤에 만든다: 다른 일꾼은 지금 시작할 수 있다
         busy = sum(1 for v in (n.get("ready") or {}).values() if v == "preparing")
-        key = (same, (n.get("ready") or {}).get(root) == "ready", -busy, room[0], room[1])
+        share = 1.0 + held.get(n["name"], 0)
+        key = (same, -busy, room[0] / share, (n.get("ready") or {}).get(root) == "ready", room[1] / share)
         if best is None or key > best[0]:
             best = (key, n["name"])
     return best[1] if best else None
@@ -2103,6 +2113,81 @@ def background_sent(rest, cwd, root, settings, node):
     return "".join(out) + rest[last:]
 
 
+def parts_sent(cmd, cwd):
+    """The line with each of its commands that is worth a worker's time and can run there sent to the worker its
+    folder is given to, by a run in its place; the rest (git, this Mac's sessions, its files, the cds) runs here as
+    written and in the same order, so what one part changes here the next one's copy has. A part is one pipeline
+    (it and the commands it feeds go together), not in the background, a loop, an if or { }, not $( ) or `` and not
+    fed by < or a here-document; the folder it runs in is followed through the line's plain cds, ( ) included. The
+    variables the line set that it uses go with it. (line, [(node, part)]) or None when no part goes.
+    줄의 명령 가운데 일꾼이 할 만하고 거기서 돌 수 있는 것을, 그 폴더를 맡은 일꾼에 그 자리의 run 으로 보낸 줄.
+    나머지 (git, 이 Mac 의 세션과 파일, cd) 는 적힌 대로 같은 순서로 여기서 돈다: 한 부분이 여기서 바꾼 것을 다음
+    부분의 사본이 가진다. 한 부분은 파이프라인 하나 (그것과 그것이 먹이는 명령은 함께 간다). 뒤에서 돌거나 반복, if,
+    { } 안이거나 $( ), `` 이거나 < 나 here-document 로 입력을 받는 것은 아니다. 도는 폴더는 줄의 단순한 cd 를 ( )
+    안까지 따라간다. 줄이 정한 변수 가운데 그 부분이 쓰는 것은 함께 간다. 보낼 부분이 없으면 None."""
+    opens = []
+    segs = C._segments(cmd, opens)
+    if not segs:
+        return None
+    starts = {p for p in opens if p is not None}
+    here = os.path.realpath(cwd)
+    at, group = {0: here}, {0: None}
+    nest, out, last, sent = 0, [], 0, []
+    for (a, b, sep, depth), op in zip(segs, opens):
+        text = cmd[a:b]
+        s = text.strip()
+        if group.get(depth, "-") != op:
+            # a ( ) starts: it begins in the folder around it / ( ) 가 시작: 바깥 폴더에서 시작한다
+            group[depth], at[depth] = op, at.get(depth - 1, here) if depth else here
+        w = s.split(None, 1)
+        w0 = w[0] if w else ""
+        if w0 in C.OPENS or w0.startswith(("function", "{")):
+            nest += 1
+            continue
+        if w0 in C.CLOSES:
+            nest -= 1
+            continue
+        if not s or nest or sep == "&" or any(a <= x < b for x in starts):
+            continue   # a ( ) it holds is judged by its own parts / 품은 ( ) 는 그 부분들로 따진다
+        if op is not None and cmd[op - 1:op] in ("$", "<", ">"):
+            continue
+        words = C._words(s)
+        if words[:1] in (["cd"], ["pushd"], ["popd"]):
+            to = [x for x in words[1:] if not x.startswith("-")]
+            nxt = os.path.realpath(os.path.join(at[depth] or "/", os.path.expanduser(to[0]))) \
+                if words[0] == "cd" and len(to) == 1 and at[depth] and not re.search(r"[$`*?]", s) else None
+            at[depth] = nxt if nxt and os.path.isdir(nxt) else None
+            continue
+        if not at[depth] or "`" in s or "$(" in s or "<" in C._masked(s) or C.light_line(s):
+            continue
+        root, settings = C.project_of(at[depth])
+        a_ = C.assigned(root) if root else None
+        if not a_ or not a_.get("ready") or a_["node"] == C.MASTER_NAME:
+            continue
+        if C.kind_of(s, settings) != "short" or C.docker_line(s) or not C.worth_sending(root, s, settings):
+            continue
+        sets = C.set_before(cmd[:a], s)
+        why = C.here_only("".join(x + "; " for _n, x in sets) + s, at[depth], root, settings, node=a_["node"])
+        if why:
+            # only its program goes; its redirects to this Mac's files are done here
+            # 프로그램만 간다. 이 Mac 의 파일로 보내는 출력은 여기서
+            g = C.given_segment(s, at[depth], root, settings, node=a_["node"])
+            if not g:
+                continue
+            put = "%s%s run -c %s%s" % (g[0], self_command(), shlex.quote(g[1]), g[2])
+            what = g[1]
+        else:
+            carry = "".join('%s="$%s" ' % (n, n) for n, _x in sets)
+            put, what = "%s%s run -c %s" % (carry, self_command(), shlex.quote(s)), s
+        lead = len(text) - len(text.lstrip())
+        out += [cmd[last:a + lead], put]
+        last = a + lead + len(s)
+        sent.append((a_["node"], what))
+    if not sent:
+        return None
+    return "".join(out) + cmd[last:], sent
+
+
 def self_command():
     on_path = shutil.which("hivemux-swarm")
     if on_path and os.path.realpath(on_path) == os.path.realpath(__file__):
@@ -2210,6 +2295,14 @@ def decide(data):
                 C.hook_log("given to %s, only its program goes (%s): %s" % (a["node"], reason, rest[:80]))
                 return answer(ti, cmd, cwd, data, "%s%s%s run -c %s%s" % (pre, part[0], self_command(),
                                                                           shlex.quote(part[1]), part[2]))
+            if reason and reason != _("it runs in the background") and not C.denied_by_rules(cmd, cwd):
+                # its programs go one by one; what has to be here (git, this Mac's files) stays, in order
+                # 프로그램은 하나씩 간다. 여기 있어야 하는 것 (git, 이 Mac 의 파일) 은 순서대로 남는다
+                ps = parts_sent(cmd, cwd)
+                if ps:
+                    C.hook_log("given to %s, its programs go, the rest here (%s): %s" % (
+                        a["node"], reason, " / ".join(x[1][:40] for x in ps[1])))
+                    return answer(ti, cmd, cwd, data, ps[0])
             if reason:
                 C.hook_log("given to %s, stays here (%s): %s" % (a["node"], reason, rest[:80]))
                 if not worth and reason != _("it runs in the background"):
@@ -2227,7 +2320,11 @@ def decide(data):
     away = home if home and home["node"] != C.MASTER_NAME else None
     build = C.is_build(cmd, settings)
     wrap, part = False, None
-    if "HIVEMUX_SWARM=0" not in cmd:
+    # a folder that is no source (a workspace of notes and checkouts): never sent as a whole; what runs in a checkout
+    # given to a worker inside it still goes (parts_sent) / 소스가 아닌 폴더 (메모와 체크아웃을 담은 작업 공간): 통째로는
+    # 보내지 않는다. 그 안의 일꾼에 맡긴 체크아웃에서 도는 것은 그래도 간다 (parts_sent)
+    source = C.source_folder(root)
+    if "HIVEMUX_SWARM=0" not in cmd and source:
         kind = C.kind_of(cmd, settings)
         if away and not build and kind != "docker" and C.opens_output(cmd, cwd, root, away):
             wrap = True   # run brings the app here, or says to build here / run 이 앱을 가져오거나 여기서 빌드하라고 한다
@@ -2262,6 +2359,12 @@ def decide(data):
             if wrap or part:
                 C.hook_log("judged heavy, sent (%s): %s" % ((j or {}).get("why") or "a part of it", cmd[:80]))
     if not wrap and not part and not (build and away):
+        ps = parts_sent(cmd, cwd) if "HIVEMUX_SWARM=0" not in cmd and not C.light_line(cmd) and \
+            not C.runs_in_background(cmd) and not C.denied_by_rules(cmd, cwd) else None
+        if ps:
+            C.hook_log("its programs go to %s, the rest here: %s" % (
+                ", ".join(dict.fromkeys(x[0] for x in ps[1])), " / ".join(x[1][:40] for x in ps[1])))
+            return answer(ti, cmd, cwd, data, ps[0])
         return None
     if C.denied_by_rules(cmd, cwd):
         if build and away:

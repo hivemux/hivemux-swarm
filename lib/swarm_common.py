@@ -898,6 +898,75 @@ def copy_size(root, settings=None):
     return total
 
 
+# what a framework writes for the tools to read (types, the tsconfig they extend), ignored by git: a test or a type
+# check there fails without it (vitest: "Failed to load tsconfig '.svelte-kit/tsconfig.json'"), and made there it
+# could differ from here. Sent as it is here; never a build's output (.svelte-kit/output)
+# 프레임워크가 도구가 읽으라고 쓰는 것 (타입, 그것들이 잇는 tsconfig). git 은 무시한다: 없으면 거기서 테스트나 타입
+# 검사가 실패하고, 거기서 만들면 여기와 다를 수 있다. 여기 있는 그대로 보낸다. 빌드 산출물 (.svelte-kit/output) 은 아니다
+GENERATED = {
+    ("svelte.config.js", "svelte.config.ts", "svelte.config.mjs"):
+        (".svelte-kit/tsconfig.json", ".svelte-kit/ambient.d.ts", ".svelte-kit/non-ambient.d.ts", ".svelte-kit/types",
+         ".svelte-kit/generated"),
+    ("nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"):
+        (".nuxt/tsconfig.json", ".nuxt/tsconfig.server.json", ".nuxt/tsconfig.app.json", ".nuxt/tsconfig.node.json",
+         ".nuxt/tsconfig.shared.json", ".nuxt/nuxt.d.ts", ".nuxt/types"),
+    ("astro.config.mjs", "astro.config.ts", "astro.config.js"): (".astro",),
+    ("react-router.config.ts", "react-router.config.js"): (".react-router/types",),
+}
+GENERATED_MAX = (5000, 32 << 20)   # files, bytes: past this it is not what the tools read / 이보다 크면 도구가 읽는 것이 아니다
+
+
+_GEN_PATHS = tuple(g for paths in GENERATED.values() for g in paths)
+
+
+def is_generated(rel):
+    """Whether rel is one of GENERATED (at the top or in a package inside). / rel 이 GENERATED 가운데 하나인지"""
+    parts = rel.split("/")
+    for i in range(len(parts)):
+        sub = "/".join(parts[i:])
+        if any(sub == g or sub.startswith(g + "/") for g in _GEN_PATHS):
+            return True
+    return False
+
+
+def generated_files(root, files):
+    """The files of GENERATED that are here, for the frameworks whose config is among files (at the top or in a
+    package inside), relative; [] past GENERATED_MAX. / files 에 설정이 있는 프레임워크의 GENERATED 가운데 여기
+    있는 파일들 (상대 경로). GENERATED_MAX 를 넘으면 []."""
+    out, size, have = [], 0, set(files)
+    for f in files:
+        base, d = os.path.basename(f), os.path.dirname(f)
+        for confs, paths in GENERATED.items():
+            if base not in confs:
+                continue
+            for g in paths:
+                rel = os.path.join(d, g)
+                full = os.path.join(root, rel)
+                if os.path.isfile(full):
+                    found = [rel]
+                elif os.path.isdir(full):
+                    found = []
+                    for dp, dn, fn in os.walk(full):
+                        dn[:] = [x for x in dn if not os.path.islink(os.path.join(dp, x))]
+                        found += [os.path.relpath(os.path.join(dp, x), root) for x in fn]
+                        if len(found) > GENERATED_MAX[0]:
+                            return []
+                else:
+                    continue
+                for x in found:
+                    if x in have:
+                        continue
+                    try:
+                        size += os.lstat(os.path.join(root, x)).st_size
+                    except OSError:
+                        continue
+                    out.append(x)
+                    have.add(x)
+                if len(out) > GENERATED_MAX[0] or size > GENERATED_MAX[1]:
+                    return []
+    return out
+
+
 def file_list(root, send_env=True, skip=()):
     """Relative paths to send: what git tracks or would track (.gitignore respected), the files of submodules and
     what repositories inside track, and the .env* files; not skip (what jobs make, such as [results]). Then the
@@ -925,6 +994,7 @@ def file_list(root, send_env=True, skip=()):
     files = [f for f in files if not f.startswith(NEVER_SEND_PATHS) and os.path.lexists(os.path.join(root, f))]
     skip = [x.strip("/") for x in skip if x.strip("/")]
     files = [f for f in files if not any(f == x or f.startswith(x + "/") for x in skip)]
+    files += generated_files(root, files)
     if not send_env:
         # untracked .env.local or .envrc that .gitignore misses stay here too (committed ones are the repository's)
         # .gitignore 가 놓친 추적 안 된 .env.local, .envrc 도 여기 남는다 (커밋된 것은 저장소의 것)
@@ -2175,7 +2245,7 @@ def copy_cannot(raw, w, root):
 # commands about this Mac itself: its terminal sessions, windows, processes, clipboard and settings
 # 이 Mac 자신에 대한 명령: 터미널 세션, 창, 프로세스, 클립보드, 설정
 THIS_MAC = {"tmux", "screen", "osascript", "pbcopy", "pbpaste", "launchctl", "pkill", "kill", "killall", "lsof",
-            "say", "defaults", "caffeinate", "hivemux"}
+            "say", "defaults", "caffeinate", "hivemux", "ps", "pgrep", "top", "vm_stat", "uptime", "netstat"}
 
 
 # a command's own redirects at its end: what stays on this Mac when only the command goes out (heavy_segment)
@@ -2462,15 +2532,18 @@ def docker_binds_here(cmd, cwd):
 
 
 def cmd_key(cmd):
-    """What history groups runs by: the first words of each command, flags and paths dropped.
-    실행 기록을 묶는 열쇠: 명령마다 앞 단어들. 옵션과 경로는 뺀다."""
+    """What history groups runs by: the first words of each command, flags and paths dropped, a + when it is given
+    more (files, tests). / 실행 기록을 묶는 열쇠: 명령마다 앞 단어들. 옵션과 경로는 빼고, 더 받으면 (파일, 테스트) +."""
     keys = []
     for part in _simple_parts(cmd):
         # a script a runner runs keeps its path: node a.mjs and node b.mjs are not one thing
         # 실행기가 돌리는 스크립트는 경로를 남긴다: node a.mjs 와 node b.mjs 는 같은 것이 아니다
-        w = [x for x in _words(part) if not x.startswith("-") and ("/" not in x or x.endswith(SCRIPT_EXT))][:3]
+        words = [x for x in _words(part) if not x.startswith("-")]
+        w = [x for x in words if "/" not in x or x.endswith(SCRIPT_EXT)][:3]
         if w and w[0] not in SKIP_WORDS:
-            keys.append(" ".join(w))
+            # what it is given beyond them (files, tests) marked: vitest run a.test.ts is not the whole suite
+            # 그 뒤에 받는 것 (파일, 테스트) 은 표시만: vitest run a.test.ts 는 전체가 아니다
+            keys.append(" ".join(w) + (" +" if len(words) > len(w) and words[:len(w)] == w else ""))
     return " | ".join(keys)[:120] or cmd[:120]
 
 
@@ -2679,18 +2752,85 @@ def learned(root, cmd):
 QUICK_S = 3.0   # a line that ends sooner than this runs here: sending it would cost about as long / 이보다 빨리 끝나는 줄은 여기서
 
 
+def family_of(root):
+    """The checkouts of root's repository that are there now: its main checkout first, then its linked worktrees
+    (root itself among them). [root] for a folder outside git or a plain checkout without worktrees.
+    root 의 저장소에서 지금 있는 체크아웃들: 본 체크아웃 먼저, 그다음 연결된 워크트리 (root 도 그 가운데). git 밖의
+    폴더나 워크트리 없는 체크아웃이면 [root]."""
+    root = os.path.realpath(root)
+    main = linked_worktree(root)
+    main = main if main else (root if os.path.isdir(os.path.join(root, ".git")) else None)
+    if not main:
+        return [root]
+    out = [main]
+    wt = os.path.join(main, ".git", "worktrees")
+    try:
+        names = sorted(os.listdir(wt))
+    except OSError:
+        names = []
+    for n in names:
+        try:
+            with open(os.path.join(wt, n, "gitdir"), encoding="utf-8", errors="surrogateescape") as f:
+                d = os.path.dirname(f.read().strip())
+        except OSError:
+            continue
+        if os.path.isdir(d):
+            out.append(os.path.realpath(d))
+    if root not in out:
+        out.append(root)
+    return out
+
+
+def _history_rows(db, ids, key, limit=5):
+    q = ",".join("?" * len(ids))
+    return db.execute("select secs from runs where project in (%s) and key=? order by t desc limit %d" % (q, limit),
+                      list(ids) + [key]).fetchall()
+
+
 def took(root, cmd):
-    """How long this line took in root the last times: the middle of up to five runs (here or on a worker), or None.
-    이 줄이 root 에서 지난번에 걸린 시간: 최대 다섯 번 (여기든 일꾼이든) 의 가운데 값. 없으면 None."""
+    """How long this line took the last times: the middle of up to five runs (here or on a worker), in root, else in
+    the other checkouts of its repository (each worktree is a project of its own, and new ones come all the time);
+    else from its commands: a command that every line holding it took long with (two at least, none waiting with
+    sleep) is long. From elsewhere than root only a long time counts. None when nothing is known.
+    이 줄이 지난번에 걸린 시간: 최대 다섯 번 (여기든 일꾼이든) 의 가운데 값. root 에서, 없으면 같은 저장소의 다른
+    체크아웃에서 (워크트리마다 따로인 프로젝트이고, 새것이 늘 생긴다). 그래도 없으면 명령마다: 그 명령이 든 줄이 모두
+    (적어도 둘, sleep 으로 기다린 것은 빼고) 오래 걸렸으면 길다. root 밖의 것은 긴 시간만 친다. 아는 것이 없으면 None."""
     try:
         import sqlite3
         db = sqlite3.connect("file:%s?mode=ro" % HISTORY, uri=True, timeout=0.5)
-        rows = db.execute("select secs from runs where project=? and key=? order by t desc limit 5",
-                          (project_id(root), cmd_key(cmd))).fetchall()
-        db.close()
+        try:
+            key = cmd_key(cmd)
+            rows = _history_rows(db, [project_id(root)], key)
+            if rows:
+                return sorted(r[0] for r in rows)[len(rows) // 2]
+            # from elsewhere only that it is long: the key drops paths, so a quick run of one file in another
+            # checkout must not keep the whole suite here / 다른 곳에서는 길다는 것만: 열쇠가 경로를 빼므로, 다른
+            # 체크아웃에서 파일 하나를 빨리 돌린 것이 전체를 여기 붙잡으면 안 된다
+            fam = [project_id(r) for r in family_of(root)]
+            rows = _history_rows(db, fam, key) if len(fam) > 1 else []
+            if rows:
+                t = sorted(r[0] for r in rows)[len(rows) // 2]
+                return t if t >= QUICK_S else None
+            best = None
+            for part in _simple_parts(without_heredocs(cmd)):
+                if light_line(part):
+                    continue
+                k = cmd_key(part)
+                if not k or " | " in k:
+                    continue
+                pat = [k, k + " | %", "% | " + k, "% | " + k + " | %"]
+                q = ",".join("?" * len(fam))
+                got = [r[0] for r in db.execute(
+                    "select secs, key from runs where project in (%s) and (key=? or key like ? or key like ? or key "
+                    "like ?) order by t desc limit 8" % q, fam + pat).fetchall()
+                    if not re.search(r"(^| )sleep( |$)", r[1])]
+                if len(got) >= 2 and min(got) >= QUICK_S:
+                    best = max(best or 0.0, min(got))
+            return best
+        finally:
+            db.close()
     except Exception:
         return None
-    return sorted(r[0] for r in rows)[len(rows) // 2] if rows else None
 
 
 def quick(root, cmd):
@@ -2826,16 +2966,19 @@ OPENS = {"for", "while", "until", "if", "case", "select", "function", "{"}
 CLOSES = {"done", "fi", "esac", "}"}
 
 
-def _segments(cmd):
+def _segments(cmd, opens=None):
     """The simple lists of a line in order, as (start, end, ends_with, depth): ends_with is ; newline && || & ) or
     "" at the end; depth counts the ( it is in. Quotes, comments and here-document bodies are not split. None when
-    the line does not close (an open quote, case patterns).
+    the line does not close (an open quote, case patterns). opens, a list, gets for each one where the ( it is in
+    starts (None at depth 0).
     줄의 단순 목록들을 순서대로 (시작, 끝, 끝난 기호, 깊이). 따옴표, 주석, here-document 본문은 나누지 않는다. 줄이 닫히지
     않으면 (열린 따옴표, case 패턴) None."""
-    n, i, starts, out, docs = len(cmd), 0, [0], [], []
+    n, i, starts, out, docs, paren = len(cmd), 0, [0], [], [], [None]
 
     def cut(b, sep):
         out.append((starts[-1], b, sep, len(starts) - 1))
+        if opens is not None:
+            opens.append(paren[-1])
 
     while i < n:
         c = cmd[i]
@@ -2868,11 +3011,13 @@ def _segments(cmd):
                 continue
         if c == "(":
             starts.append(i + 1)
+            paren.append(i)
         elif c == ")":
             if len(starts) < 2:
                 return None   # case patterns / case 의 패턴
             cut(i, ")")
             starts.pop()
+            paren.pop()
         elif c == "\n":
             cut(i, "\n")
             i += 1

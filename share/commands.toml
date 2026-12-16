@@ -12,6 +12,14 @@ send = [
   "python3 -m pytest", "uv run pytest", "poetry run pytest", "tox", "cargo test", "cargo nextest", "go test",
   "swift test", "mvn test", "gradle test", "./gradlew test", "bundle exec rspec", "rspec", "mix test",
   "dotnet test",
+  # checks and linters: a type check reads the whole project / 검사와 린트: 타입 검사는 프로젝트 전체를 읽는다
+  "npm run check*", "npm run lint*", "npm run typecheck*", "npm run type-check*", "npm run tsc*",
+  "pnpm check*", "pnpm run check*", "pnpm lint*", "pnpm run lint*", "pnpm typecheck*", "pnpm run typecheck*",
+  "yarn check*", "yarn run check*", "yarn lint*", "yarn run lint*", "yarn typecheck*", "yarn run typecheck*",
+  "bun run check*", "bun run lint*", "bun run typecheck*",
+  "npx svelte-check", "svelte-check", "npx vue-tsc", "vue-tsc", "npx eslint", "eslint", "npx biome", "biome",
+  "npx oxlint", "oxlint", "npx astro check", "mypy", "pyright", "npx pyright", "uv run mypy", "uv run pyright",
+  "golangci-lint", "swiftlint", "rubocop", "bundle exec rubocop",
   # builds / 빌드
   "npm run build*", "pnpm build", "pnpm run build*", "yarn build", "yarn run build*", "bun run build*",
   "npx tsc", "tsc", "cargo build", "cargo check", "cargo clippy", "go build", "go vet", "make", "cmake --build",

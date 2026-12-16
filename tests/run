@@ -164,6 +164,12 @@ check "  ...and stay: nothing changed skips rsync, through a sync, back when gon
   "[ $same = 1 ] && [ \"$back\" = y ] && [ -d $CP2/ed/deep ] && [ ! -e $CP2/ed/deep/f ]"
 rm -rf ed src/ed2 src/two.txt ign dist inner; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
 check "  ...and go with the folders here" "[ ! -e $CP2/ed ] && [ ! -e $CP2/src/ed2 ]"
+echo 'export default {}' > svelte.config.js; mkdir -p .svelte-kit/types .svelte-kit/output; echo '.svelte-kit/' >> .git/info/exclude
+echo '{}' > .svelte-kit/tsconfig.json; echo t > .svelte-kit/types/a.d.ts; echo o > .svelte-kit/output/x.js
+"$S" run --on pc2 -c 'echo changed > .svelte-kit/tsconfig.json' >/dev/null 2>&1
+check "what a framework writes for the tools goes with the copy, not its build output; rewritten there, it stays there" \
+  "[ -f $CP2/.svelte-kit/types/a.d.ts ] && [ ! -e $CP2/.svelte-kit/output ] && [ \"\$(cat .svelte-kit/tsconfig.json)\" = '{}' ]"
+rm -rf svelte.config.js .svelte-kit; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
 FL="$T/fl"; mkdir -p "$FL/.claude/worktrees/feat" "$FL/sub/inner" && git -C "$FL" init -q && git -C "$FL/sub/inner" init -q
 echo S=1 > "$FL/.env"; echo S=2 > "$FL/.claude/worktrees/feat/.env"; echo S=3 > "$FL/sub/inner/.env"; echo S=4 > "$FL/.env.local"
 fl() { python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(" ".join(sorted(f for f in C.file_list(sys.argv[2], sys.argv[3] == "1") if ".env" in f)))' "$HERE/../lib" "$FL" "$1"; }
@@ -1458,6 +1464,76 @@ print(bad or "ok")
 PY
 out=$(HIVEMUX_SWARM_HOME="$T/sth" py "$(cat $T/st.py)" "$AGT" "$(mktemp -d "$T/st.XXXX")" 2>&1)
 check "tools by their place and behind wrappers, what is outside a folder, lines split in a given folder, links that nest, copy sizes, sleep" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+cat > "$T/pp.py" <<'PY'
+import os, sqlite3, subprocess, time
+import swarm_common as C
+hs = load("hs", sys.argv[1]); tmp = os.path.realpath(sys.argv[2]); bad = []
+def expect(name, ok):
+    if not ok:
+        bad.append(name)
+g = lambda *a: subprocess.run(["git"] + list(a), capture_output=True, text=True)  # noqa: E731
+R = tmp + "/repo"; os.makedirs(R + "/src")
+open(R + "/package.json", "w").write('{"scripts": {"check": "svelte-check"}}'); open(R + "/src/a.ts", "w").write("1\n")
+open(R + "/.hivemux-swarm.toml", "w").write("")
+g("-C", R, "init", "-q"); g("-C", R, "add", "-A"); g("-C", R, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x")
+W1, W2 = tmp + "/wt/one", tmp + "/wt/two"
+g("-C", R, "worktree", "add", "-q", W1); g("-C", R, "worktree", "add", "-q", W2)
+W1, W2 = os.path.realpath(W1), os.path.realpath(W2)
+expect("a repository's checkouts are its main one and its worktrees", set(C.family_of(W2)) == {R, W1, W2} and
+       C.family_of(tmp) == [tmp])
+os.makedirs(C.DATA, exist_ok=True)
+db = sqlite3.connect(C.HISTORY)
+db.execute("create table if not exists runs (project text, key text, node text, secs real, cpu real, rss real, "
+           "disk real, exit int, t real)")
+for i in range(3):
+    db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (C.project_id(W1), C.cmd_key("npx tsc --noEmit"), "master",
+                                                                40.0, -1, 0, 0, 0, time.time() - i))
+    db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (C.project_id(W1), C.cmd_key("npx vitest run a.test.ts"),
+                                                                "master", 0.8, -1, 0, 0, 0, time.time() - i))
+    db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (C.project_id(W1), C.cmd_key(
+        "git status | head; node gen.mjs | tail -%d" % i), "master", 30.0 + i, -1, 0, 0, 0, time.time() - i))
+db.commit(); db.close()
+expect("a worktree new to swarm knows a line's long time from another checkout of its repository",
+       C.took(W2, "npx tsc --noEmit") == 40.0 and C.took(tmp, "npx tsc --noEmit") is None)
+expect("  ...but not a short one: the whole suite is not one file's run",
+       C.took(W2, "npx vitest run a.test.ts") is None and C.cmd_key("npx vitest run") != C.cmd_key("npx vitest run a.test.ts"))
+expect("  ...and a command every line holding it was long with is long", C.took(W2, "node gen.mjs") == 30.0)
+C.set_assigned(W2, "pc2", ready=True)
+P = hs.self_command()
+r = hs.parts_sent('git status --short | head; (npx svelte-check --x 2>&1 | grep -E "E") ; ls src | head -3', W2)
+expect("a line mixing git and a check: the check goes, git stays, in order", r and r[0] ==
+       'git status --short | head; (%s run -c \'npx svelte-check --x 2>&1 | grep -E "E"\') ; ls src | head -3' % P and
+       r[1] == [("pc2", 'npx svelte-check --x 2>&1 | grep -E "E"')])
+r = hs.parts_sent('git stash -q; npm run check 2>&1 | tail -3; git stash pop -q; npx eslint src/a.ts', W2)
+expect("  ...each of several programs, around what changes files here",
+       r and r[0] == "git stash -q; %s run -c 'npm run check 2>&1 | tail -3'; git stash pop -q; %s run -c 'npx eslint "
+       "src/a.ts'" % (P, P))
+r = hs.parts_sent('P="src/a.ts"; F=$(git diff --name-only); npx eslint "$P" $F', W2)
+expect("  ...with the variables the line set", r and r[0].endswith(
+       'P="$P" F="$F" %s run -c \'npx eslint "$P" $F\'' % P))
+r = hs.parts_sent('cd %s && node e.mjs; cd %s; (npx vitest run 2>&1 | head)' % (tmp, W2), tmp)
+expect("  ...followed through its cds, from a folder not given",
+       r and r[1] == [("pc2", "npx vitest run 2>&1 | head")] and r[0].startswith("cd %s && node e.mjs; cd %s; (" % (tmp, W2)))
+r = hs.parts_sent('npx tsc --noEmit > /tmp/o.log 2>&1; grep x /tmp/o.log', W2)
+expect("  ...its output to this Mac's file done here", r and r[0] == "%s run -c 'npx tsc --noEmit' > /tmp/o.log 2>&1; grep x "
+       "/tmp/o.log" % P)
+expect("  ...nothing in the background, a loop, $( ), fed by <, after a cd swarm cannot follow, or in a folder not given",
+       hs.parts_sent("npx eslint src/a.ts &", W2) is None and
+       hs.parts_sent("for f in a b; do npx eslint $f; done", W2) is None and
+       hs.parts_sent("echo $(npx eslint src/a.ts)", W2) is None and
+       hs.parts_sent("npx eslint --stdin < src/a.ts", W2) is None and
+       hs.parts_sent("cd $X; npx eslint src/a.ts", W2) is None and
+       hs.parts_sent("git status; npx eslint src/a.ts", W1) is None and
+       hs.parts_sent("git status; ps -ax | grep vite", W2) is None)
+st = {"nodes": [{"name": n, "connected": True, "cpu_cap": c, "cpu_used": 0, "mem_cap": 16, "mem_used": 2,
+                 "m": {"disk_free": 100}, "ready": {}, "jobs": []} for n, c in (("big", 11), ("small", 10))]}
+C.set_assigned(W1, "big", ready=True); C.set_assigned(R, "big", ready=True); C.set_assigned(W2, None)
+expect("a folder goes to the worker with the most room for each folder it holds",
+       hs.pick_worker(st, W2, {"big", "small"}) == "small" and hs.pick_worker(st, W2, {"big"}) == "big")
+print(bad or "ok")
+PY
+out=$(HIVEMUX_SWARM_HOME="$T/pph" py "$(cat $T/pp.py)" "$S" "$(mktemp -d "$T/pp.XXXX")" 2>&1)
+check "a line's history across a repository's worktrees, its programs sent one by one, folders spread over workers" "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
 cat > "$T/rv.py" <<'PY'
 import asyncio, os, subprocess, time, types
 import swarm_common as C
