@@ -904,66 +904,103 @@ def copy_size(root, settings=None):
 # 프레임워크가 도구가 읽으라고 쓰는 것 (타입, 그것들이 잇는 tsconfig). git 은 무시한다: 없으면 거기서 테스트나 타입
 # 검사가 실패하고, 거기서 만들면 여기와 다를 수 있다. 여기 있는 그대로 보낸다. 빌드 산출물 (.svelte-kit/output) 은 아니다
 GENERATED = {
-    ("svelte.config.js", "svelte.config.ts", "svelte.config.mjs"):
-        (".svelte-kit/tsconfig.json", ".svelte-kit/ambient.d.ts", ".svelte-kit/non-ambient.d.ts", ".svelte-kit/types",
-         ".svelte-kit/generated"),
-    ("nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"):
-        (".nuxt/tsconfig.json", ".nuxt/tsconfig.server.json", ".nuxt/tsconfig.app.json", ".nuxt/tsconfig.node.json",
-         ".nuxt/tsconfig.shared.json", ".nuxt/nuxt.d.ts", ".nuxt/types"),
-    ("astro.config.mjs", "astro.config.ts", "astro.config.js"): (".astro",),
-    ("react-router.config.ts", "react-router.config.js"): (".react-router/types",),
+    ("svelte.config.js", "svelte.config.ts", "svelte.config.mjs"): (".svelte-kit", ("output",)),
+    ("nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"): (".nuxt", ("dist", "cache", "analyze")),
+    ("astro.config.mjs", "astro.config.ts", "astro.config.js"): (".astro", ()),
+    ("react-router.config.ts", "react-router.config.js"): (".react-router", ("build",)),
 }
 GENERATED_MAX = (5000, 32 << 20)   # files, bytes: past this it is not what the tools read / 이보다 크면 도구가 읽는 것이 아니다
+# a folder git ignores inside the sources that tools write for the code to import (i18n messages, an API client,
+# a schema's types): sent as here; not caches, logs, reports or a build's outputs
+# 소스 안에서 git 이 무시하는, 도구가 코드더러 가져다 쓰라고 쓰는 폴더 (다국어 문구, API 클라이언트, 스키마 타입):
+# 여기 있는 그대로 보낸다. 캐시, 로그, 보고서, 빌드 산출물은 아니다
+NOT_GENERATED = re.compile(r"(^|[._-])(caches?|tmp|temp|logs?|coverage|reports?|test-results|snapshots?-?diffs?)"
+                           r"($|[._-])|\.log$|^\.DS_Store$|^\.env", re.I)
 
 
-_GEN_PATHS = tuple(g for paths in GENERATED.values() for g in paths)
+def _walk_files(root, rel, skip=()):
+    out = []
+    full = os.path.join(root, rel)
+    if os.path.isfile(full):
+        return [rel]
+    for dp, dn, fn in os.walk(full):
+        dn[:] = [x for x in dn if not os.path.islink(os.path.join(dp, x)) and
+                 not (dp == full and x in skip) and x not in NEVER_SEND]
+        out += [os.path.relpath(os.path.join(dp, x), root) for x in fn]
+        if len(out) > GENERATED_MAX[0]:
+            return None
+    return out
+
+
+def _gen_dirs(files):
+    """(folder, kept-out subfolders) of GENERATED for the frameworks whose config is among files.
+    files 에 설정이 있는 프레임워크의 GENERATED 폴더 (폴더, 빼는 하위 폴더)."""
+    out = []
+    for f in files:
+        base, d = os.path.basename(f), os.path.dirname(f)
+        for confs, (g, skip) in GENERATED.items():
+            if base in confs:
+                out.append((os.path.join(d, g), skip))
+    return out
 
 
 def is_generated(rel):
-    """Whether rel is one of GENERATED (at the top or in a package inside). / rel 이 GENERATED 가운데 하나인지"""
+    """Whether rel lies in a GENERATED folder (at the top or in a package inside), not a kept-out part of it.
+    rel 이 GENERATED 폴더 안인지 (맨 위나 안쪽 패키지), 그 가운데 빼는 부분이 아니고."""
     parts = rel.split("/")
-    for i in range(len(parts)):
-        sub = "/".join(parts[i:])
-        if any(sub == g or sub.startswith(g + "/") for g in _GEN_PATHS):
-            return True
+    for confs, (g, skip) in GENERATED.items():
+        for i, p in enumerate(parts[:-1]):
+            if p == g:
+                return not (i + 1 < len(parts) - 1 and parts[i + 1] in skip)
     return False
 
 
 def generated_files(root, files):
-    """The files of GENERATED that are here, for the frameworks whose config is among files (at the top or in a
-    package inside), relative; [] past GENERATED_MAX. / files 에 설정이 있는 프레임워크의 GENERATED 가운데 여기
-    있는 파일들 (상대 경로). GENERATED_MAX 를 넘으면 []."""
-    out, size, have = [], 0, set(files)
-    for f in files:
-        base, d = os.path.basename(f), os.path.dirname(f)
-        for confs, paths in GENERATED.items():
-            if base not in confs:
+    """What tools wrote for the code that git ignores, relative: the GENERATED folders of the frameworks whose
+    config is among files, and folders git ignores inside the sources (below a folder that holds tracked files, not
+    at the top) that are no cache, log or output. [] past GENERATED_MAX.
+    git 이 무시하는, 도구가 코드용으로 쓴 것 (상대 경로): files 에 설정이 있는 프레임워크의 GENERATED 폴더, 그리고
+    소스 안 (추적하는 파일이 있는 폴더 아래, 맨 위는 아니고) 에서 git 이 무시하는, 캐시나 로그나 산출물이 아닌 폴더.
+    GENERATED_MAX 를 넘으면 []."""
+    found = []
+    for d, skip in _gen_dirs(files):
+        if os.path.isdir(os.path.join(root, d)):
+            got = _walk_files(root, d, skip)
+            if got is None:
+                return []
+            found += got
+    ign = _git_files(root, "--others", "--ignored", "--exclude-standard", "--directory") or []
+    if ign:
+        dirs = set()
+        for f in files:
+            d = os.path.dirname(f)
+            while d and d not in dirs:
+                dirs.add(d)
+                d = os.path.dirname(d)
+        outs = set(output_dirs()) | set(NEVER_SEND)
+        for x in ign:
+            x = x.rstrip("/")
+            parent = os.path.dirname(x)
+            names = x.split("/")
+            if not parent or parent not in dirs or any(n in outs or NOT_GENERATED.search(n) for n in names) or \
+                    x.startswith(NEVER_SEND_PATHS) or any(x == g or x.startswith(g + "/") for g, _s in _gen_dirs(files)):
                 continue
-            for g in paths:
-                rel = os.path.join(d, g)
-                full = os.path.join(root, rel)
-                if os.path.isfile(full):
-                    found = [rel]
-                elif os.path.isdir(full):
-                    found = []
-                    for dp, dn, fn in os.walk(full):
-                        dn[:] = [x for x in dn if not os.path.islink(os.path.join(dp, x))]
-                        found += [os.path.relpath(os.path.join(dp, x), root) for x in fn]
-                        if len(found) > GENERATED_MAX[0]:
-                            return []
-                else:
-                    continue
-                for x in found:
-                    if x in have:
-                        continue
-                    try:
-                        size += os.lstat(os.path.join(root, x)).st_size
-                    except OSError:
-                        continue
-                    out.append(x)
-                    have.add(x)
-                if len(out) > GENERATED_MAX[0] or size > GENERATED_MAX[1]:
-                    return []
+            got = _walk_files(root, x)
+            if got is None:
+                return []
+            found += got
+    out, size, have = [], 0, set(files)
+    for x in found:
+        if x in have:
+            continue
+        try:
+            size += os.lstat(os.path.join(root, x)).st_size
+        except OSError:
+            continue
+        out.append(x)
+        have.add(x)
+        if len(out) > GENERATED_MAX[0] or size > GENERATED_MAX[1]:
+            return []
     return out
 
 
@@ -2747,6 +2784,96 @@ def learned(root, cmd):
     if secs < 3 and cpu < 0.5:
         return "light"
     return None
+
+
+SPEED = os.path.join(DATA, "speed.json")   # each Mac's core_time, the best seen / Mac 마다 core_time, 본 것 가운데 가장 빠른 것
+
+
+def core_time():
+    """Seconds one core takes for a fixed piece of work, the best of five (the agent's core_time does the same).
+    정해진 일에 코어 하나가 걸리는 초, 다섯 번 가운데 가장 빠른 것 (에이전트의 core_time 과 같은 일)."""
+    best = None
+    for _i in range(5):
+        t, x = time.perf_counter(), 0
+        for i in range(1500000):
+            x += i * i % 7
+        d = time.perf_counter() - t
+        best = d if best is None else min(best, d)
+    return best
+
+
+def keep_speed(name, core, py):
+    """Keep a Mac's core_time, the best seen: a busy moment measures the Mac's load, not its cores.
+    Mac 의 core_time 을 남긴다. 본 것 가운데 가장 빠른 것: 바쁜 때 잰 것은 코어가 아니라 부하를 잰다."""
+    with lock_file(SPEED + ".lock"):
+        s = read_json(SPEED, {}) or {}
+        old = s.get(name) or {}
+        if not old.get("core") or old.get("py") != py or core < old["core"]:
+            s[name] = {"core": core, "py": py, "t": time.time()}
+        else:
+            s[name] = dict(old, t=time.time())
+        write_json(SPEED, s)
+
+
+def speed_factor(node):
+    """How many times slower a core of node is than one of this Mac (core_time, the same Python), or None.
+    node 의 코어가 이 Mac 것보다 몇 배 느린지 (core_time, 같은 Python). 모르면 None."""
+    s = read_json(SPEED, {}) or {}
+    m, w = s.get(MASTER_NAME) or {}, s.get(node) or {}
+    if m.get("core") and w.get("core") and m.get("py") == w.get("py"):
+        return w["core"] / m["core"]
+    return None
+
+
+def node_times(root, cmd):
+    """{computer: the middle of its last runs of this line}, in root, else in the other checkouts of its repository.
+    {컴퓨터: 이 줄의 지난 실행 가운데 값}. root 에서, 없으면 같은 저장소의 다른 체크아웃에서."""
+    try:
+        import sqlite3
+        db = sqlite3.connect("file:%s?mode=ro" % HISTORY, uri=True, timeout=0.5)
+        try:
+            key = cmd_key(cmd)
+            for ids in ([project_id(root)], [project_id(r) for r in family_of(root)]):
+                q = ",".join("?" * len(ids))
+                rows = db.execute("select node, secs from runs where project in (%s) and key=? order by t desc "
+                                  "limit 40" % q, ids + [key]).fetchall()
+                by = {}
+                for n, t in rows:
+                    if len(by.setdefault(n, [])) < 5:
+                        by[n].append(t)
+                if len(by) > 1:
+                    return {n: sorted(v)[len(v) // 2] for n, v in by.items()}
+            return {}
+        finally:
+            db.close()
+    except Exception:
+        return {}
+
+
+TRIP_S = 1.0   # what a job's trip to a worker and back costs, about / 작업이 일꾼까지 갔다 오는 데 드는 시간, 어림
+
+
+def slower_there(root, cmd, node):
+    """Why this line would end later on node than here, or None. By its last runs on both when there are some;
+    else by how much slower node's cores are against how crowded this Mac's are now (load per core): a line that
+    leans on one core goes only when this Mac's are busier than node's are slow.
+    이 줄이 node 에서 여기보다 늦게 끝날 까닭, 아니면 None. 둘 다에서 돈 적이 있으면 그 시간으로. 아니면 node 의 코어가
+    얼마나 느린지를 지금 이 Mac 코어가 얼마나 붐비는지 (코어당 부하) 와 견준다: 코어 하나에 기대는 줄은 이 Mac 이 node
+    가 느린 것보다 더 붐빌 때만 간다."""
+    t = node_times(root, cmd)
+    here, there = t.get(MASTER_NAME), t.get(node)
+    if here is not None and there is not None:
+        return "it took %.0fs on %s and %.0fs here the last times" % (there, node, here) \
+            if there + TRIP_S > here * 1.1 else None
+    f = speed_factor(node)
+    if not f or f <= 1.1:
+        return None
+    try:
+        crowd = os.getloadavg()[0] / (os.cpu_count() or 1)
+    except OSError:
+        return None
+    return "a core of %s is %.1fx slower and this Mac has room (load %.1f per core)" % (node, f, crowd) \
+        if crowd < f else None
 
 
 QUICK_S = 3.0   # a line that ends sooner than this runs here: sending it would cost about as long / 이보다 빨리 끝나는 줄은 여기서

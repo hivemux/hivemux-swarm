@@ -563,9 +563,23 @@ class Worker(Node):
             t.cancel()
         self.loops = []
 
+    async def measure_speed(self):
+        """How fast a core is there (agent speed), at most once a day; the best seen is kept: what the hook weighs a
+        line by before it sends it. / 거기 코어가 얼마나 빠른지 (agent speed), 하루에 많아야 한 번. 본 것 가운데 가장
+        빠른 것을 남긴다: 훅이 줄을 보내기 전에 따지는 것."""
+        if os.environ.get("HIVEMUX_SWARM_TEST_NOSPEED"):
+            return
+        had = (C.read_json(C.SPEED, {}) or {}).get(self.name) or {}
+        if time.time() - (had.get("t") or 0) < 86400:
+            return
+        rc, d, _e = await self.agent("speed", timeout=120)
+        if rc == 0 and d.get("core"):
+            await asyncio.get_event_loop().run_in_executor(None, C.keep_speed, self.name, d["core"], d.get("py"))
+
     async def after_connect(self):
         # orphans from before the drop, extra connections, eager installs / 끊기기 전 고아, 연결 더 열기, 미리 설치
         self.loops.append(asyncio.ensure_future(self.install_loop()))
+        self.loops.append(asyncio.ensure_future(self.measure_speed()))
         await self.agent("reap", timeout=30)
         await self.move_copies()
         await self.learn_addrs()
@@ -1512,6 +1526,15 @@ class Daemon:
                 wk = Worker(self, w)
                 self.workers[name] = wk
                 wk.task = asyncio.ensure_future(wk.life())
+
+    async def master_speed(self):
+        """This Mac's core_time every hour, the best seen kept (a quiet hour finds its cores' own speed).
+        한 시간마다 이 Mac 의 core_time. 본 것 가운데 가장 빠른 것을 남긴다 (조용한 때 코어 자체의 빠르기를 찾는다)."""
+        py = "%d.%d" % sys.version_info[:2]
+        while not os.environ.get("HIVEMUX_SWARM_TEST_NOSPEED"):
+            core = await asyncio.get_event_loop().run_in_executor(None, C.core_time)
+            await asyncio.get_event_loop().run_in_executor(None, C.keep_speed, C.MASTER_NAME, core, py)
+            await asyncio.sleep(3600)
 
     async def master_tools(self):
         loop = asyncio.get_event_loop()
@@ -2500,7 +2523,8 @@ async def main():
     log("started, pid", os.getpid())
     await d.master_tools()
     await d.load_workers()
-    tasks = [asyncio.ensure_future(x) for x in (d.master.watch(), d.dispatch(), d.housekeeping(), d.watch_addrs())]
+    tasks = [asyncio.ensure_future(x) for x in (d.master.watch(), d.dispatch(), d.housekeeping(), d.watch_addrs(),
+                                                d.master_speed())]
     beacon_srv = None
     port = int(d.cfg["master"].get("beacon_port") or 0)
     if port:

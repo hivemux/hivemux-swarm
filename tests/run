@@ -10,6 +10,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 S="$HERE/../bin/hivemux-swarm"
 T="${T:-$(mktemp -d /tmp/swarm-test.XXXX)}"
 export HIVEMUX_SWARM_HOME="$T/home"
+# the test's workers are this Mac: how fast their cores are would measure only how busy it is
+# 시험의 일꾼은 이 Mac 이다: 코어 빠르기는 이 Mac 이 얼마나 바쁜지만 잴 것이다
+export HIVEMUX_SWARM_TEST_NOSPEED=1
 export HIVEMUX_SWARM_LANG=en  # the checks read English / 검사는 영어 문구를 읽는다
 export HIVEMUX_SWARM_TEST_MANAGED_DIR="$T/managed"   # Claude Code's managed settings / 관리 설정
 pass=0; fail=0
@@ -166,10 +169,13 @@ rm -rf ed src/ed2 src/two.txt ign dist inner; "$S" run --on pc2 -c 'true' >/dev/
 check "  ...and go with the folders here" "[ ! -e $CP2/ed ] && [ ! -e $CP2/src/ed2 ]"
 echo 'export default {}' > svelte.config.js; mkdir -p .svelte-kit/types .svelte-kit/output; echo '.svelte-kit/' >> .git/info/exclude
 echo '{}' > .svelte-kit/tsconfig.json; echo t > .svelte-kit/types/a.d.ts; echo o > .svelte-kit/output/x.js
+echo e > .svelte-kit/env.d.ts; mkdir -p src/i18n/msg src/i18n-cache; echo m > src/i18n/msg/ko.js; echo c > src/i18n-cache/c
+cp .git/info/exclude "$T/exclude.before"; printf 'src/i18n/\nsrc/i18n-cache/\n' >> .git/info/exclude
 "$S" run --on pc2 -c 'echo changed > .svelte-kit/tsconfig.json' >/dev/null 2>&1
 check "what a framework writes for the tools goes with the copy, not its build output; rewritten there, it stays there" \
-  "[ -f $CP2/.svelte-kit/types/a.d.ts ] && [ ! -e $CP2/.svelte-kit/output ] && [ \"\$(cat .svelte-kit/tsconfig.json)\" = '{}' ]"
-rm -rf svelte.config.js .svelte-kit; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+  "[ -f $CP2/.svelte-kit/types/a.d.ts ] && [ -f $CP2/.svelte-kit/env.d.ts ] && [ ! -e $CP2/.svelte-kit/output ] && [ \"\$(cat .svelte-kit/tsconfig.json)\" = '{}' ]"
+check "  ...and code a tool wrote in the sources that git ignores, not a cache" "[ -f $CP2/src/i18n/msg/ko.js ] && [ ! -e $CP2/src/i18n-cache ]"
+rm -rf svelte.config.js .svelte-kit src/i18n src/i18n-cache; cp "$T/exclude.before" .git/info/exclude; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
 FL="$T/fl"; mkdir -p "$FL/.claude/worktrees/feat" "$FL/sub/inner" && git -C "$FL" init -q && git -C "$FL/sub/inner" init -q
 echo S=1 > "$FL/.env"; echo S=2 > "$FL/.claude/worktrees/feat/.env"; echo S=3 > "$FL/sub/inner/.env"; echo S=4 > "$FL/.env.local"
 fl() { python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(" ".join(sorted(f for f in C.file_list(sys.argv[2], sys.argv[3] == "1") if ".env" in f)))' "$HERE/../lib" "$FL" "$1"; }
@@ -1525,6 +1531,22 @@ expect("  ...nothing in the background, a loop, $( ), fed by <, after a cd swarm
        hs.parts_sent("cd $X; npx eslint src/a.ts", W2) is None and
        hs.parts_sent("git status; npx eslint src/a.ts", W1) is None and
        hs.parts_sent("git status; ps -ax | grep vite", W2) is None)
+C.write_json(C.SPEED, {"master": {"core": 1.0, "py": "3.9"}, "pc2": {"core": 2.0, "py": "3.9"},
+                        "pc9": {"core": 2.0, "py": "3.12"}})
+C.os.getloadavg = lambda: (0.5 * (C.os.cpu_count() or 1), 0, 0)
+calm = C.slower_there(W2, "npx eslint src/a.ts", "pc2")
+C.os.getloadavg = lambda: (3.0 * (C.os.cpu_count() or 1), 0, 0)
+busy = C.slower_there(W2, "npx eslint src/a.ts", "pc2")
+expect("a line goes to a worker of slower cores only when this Mac's are busier than they are slow",
+       calm and "2.0x slower" in calm and busy is None and C.speed_factor("pc9") is None and
+       C.slower_there(W2, "npx eslint src/a.ts", "pc9") is None)
+db = sqlite3.connect(C.HISTORY)
+for n, t in (("master", 10.0), ("pc2", 30.0), ("master", 11.0), ("pc2", 31.0)):
+    db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (C.project_id(W1), C.cmd_key("npx svelte-check"), n, t, 1,
+                                                                0, 0, 0, time.time()))
+db.commit(); db.close()
+expect("  ...and by its last runs on both, whatever the load", "on pc2" in (C.slower_there(W2, "npx svelte-check", "pc2") or "")
+       and C.slower_there(W2, "npx svelte-check", "pc3") is None)
 st = {"nodes": [{"name": n, "connected": True, "cpu_cap": c, "cpu_used": 0, "mem_cap": 16, "mem_used": 2,
                  "m": {"disk_free": 100}, "ready": {}, "jobs": []} for n, c in (("big", 11), ("small", 10))]}
 C.set_assigned(W1, "big", ready=True); C.set_assigned(R, "big", ready=True); C.set_assigned(W2, None)

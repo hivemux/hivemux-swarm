@@ -2164,7 +2164,8 @@ def parts_sent(cmd, cwd):
         a_ = C.assigned(root) if root else None
         if not a_ or not a_.get("ready") or a_["node"] == C.MASTER_NAME:
             continue
-        if C.kind_of(s, settings) != "short" or C.docker_line(s) or not C.worth_sending(root, s, settings):
+        if C.kind_of(s, settings) != "short" or C.docker_line(s) or not C.worth_sending(root, s, settings) or \
+                C.slower_there(root, s, a_["node"]):
             continue
         sets = C.set_before(cmd[:a], s)
         why = C.here_only("".join(x + "; " for _n, x in sets) + s, at[depth], root, settings, node=a_["node"])
@@ -2268,6 +2269,12 @@ def decide(data):
             # 프로그램을 돌리는 줄. 파일 보기와 작은 고치기는 파일이 있는 여기 남는다
             reason = C.here_only(rest, at, r2, s2, node=a["node"], follow=True)
             worth = C.worth_sending(r2, rest, s2)
+            slow = C.slower_there(r2, rest, a["node"]) if worth and not reason else None
+            if slow:
+                # it would end later there: here, and its time kept / 거기서 더 늦게 끝난다: 여기서, 시간은 남긴다
+                C.hook_log("given to %s, runs here (%s): %s" % (a["node"], slow, rest[:80]))
+                C.time_here(data.get("tool_use_id"), r2, rest)
+                return None
             if not reason and not worth:
                 # nothing in it worth the trip there (about a second): here, sooner; its time kept for next time
                 # 거기까지 갈 (1초쯤) 만한 것이 없다: 여기서 더 빨리. 걸린 시간은 다음을 위해 남긴다
@@ -2289,6 +2296,8 @@ def decide(data):
                 return None
             part = C.given_segment(rest, at, r2, s2, a["node"]) if reason and reason != _("it changes folder") \
                 and worth else None
+            if part and C.slower_there(r2, part[1], a["node"]):
+                part = None
             if part and not C.denied_by_rules(cmd, cwd):
                 # only its program goes; what the line writes and reads around it stays here
                 # 프로그램만 간다. 줄이 그 앞뒤로 쓰고 읽는 것은 여기 남는다

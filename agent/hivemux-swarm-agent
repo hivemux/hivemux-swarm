@@ -784,6 +784,25 @@ def cmd_exec(args):
     return code
 
 
+def core_time():
+    """Seconds one core takes for a fixed piece of work, the best of five: how fast a core of this Mac is next to
+    another's (the same work in swarm_common.core_time). / 정해진 일에 코어 하나가 걸리는 초, 다섯 번 가운데 가장
+    빠른 것: 이 Mac 코어가 다른 Mac 것에 견줘 얼마나 빠른지 (swarm_common.core_time 과 같은 일)."""
+    best = None
+    for _i in range(5):
+        t, x = time.perf_counter(), 0
+        for i in range(1500000):
+            x += i * i % 7
+        d = time.perf_counter() - t
+        best = d if best is None else min(best, d)
+    return best
+
+
+def cmd_speed(_args):
+    print(json.dumps({"core": core_time(), "py": "%d.%d" % sys.version_info[:2]}))
+    return 0
+
+
 def cmd_reap(_args):
     n = 0
     try:
@@ -2192,7 +2211,7 @@ def main(argv):
             "prune": cmd_prune, "reap": cmd_reap, "prep": cmd_prep, "seed": cmd_seed, "samepath": cmd_samepath,
             "ports": cmd_ports, "docker-sock": cmd_docker_sock, "rmcopy": cmd_rmcopy, "unmade": cmd_unmade,
             "addrs": cmd_addrs, "beacon-setup": cmd_beacon_setup, "beacon": cmd_beacon, "beacon-remove": cmd_beacon_remove,
-            "top": cmd_top, "same": cmd_same, "version": lambda a: print(own_hash()) or 0}
+            "top": cmd_top, "same": cmd_same, "speed": cmd_speed, "version": lambda a: print(own_hash()) or 0}
     if argv[0] not in cmds:
         sys.stderr.write(_("unknown: %s", argv[0]) + "\n")
         return 2
