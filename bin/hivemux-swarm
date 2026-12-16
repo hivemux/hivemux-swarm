@@ -1287,19 +1287,36 @@ def cmd_run(argv):
             link.close()
             return rc
         held = {"out": io.BytesIO(), "err": io.BytesIO()} if again else None
+        first, rest = C.first_stage(run_cmd) if again else (run_cmd, "")
+        if rest:
+            # the check's own exit code comes back on stderr: what it feeds (tail) decides the line's
+            # 검사 자신의 종료 코드는 표준 에러로 온다: 줄의 것은 그것이 먹이는 것 (tail) 이 정한다
+            run_cmd = "{ %s\necho \"%s$?\" >&2; }%s" % (first, FIRST_MARK, rest)
         state, code, stats = run_remote(link, placed, run_cmd, kind, root, quiet_nodir=not on or bool(given), held=held)
         if held is not None and state in ("exit", "lost") and not STOP["sig"]:
-            if state == "lost" or code != 0:
-                # a check that failed there may have failed for the copy (a file or a tool it lacks): its result is
-                # this Mac's / 거기서 실패한 검사는 사본 탓 (없는 파일이나 도구) 일 수 있다: 결과는 이 Mac 의 것으로
+            outb, errb = held["out"].getvalue(), held["err"].getvalue()
+            said = re.findall(FIRST_RE, errb) + re.findall(FIRST_RE, outb)   # |& feeds it to tail / |& 는 tail 로
+            outb, errb = re.sub(FIRST_RE, b"", outb), re.sub(FIRST_RE, b"", errb)
+            check_rc = int(said[-1]) if said else code
+            if state == "lost" or check_rc != 0:
+                # a check that failed there may have failed for the copy (git, a file or a tool it lacks): its result
+                # is this Mac's, and one that passes here runs here from now on
+                # 거기서 실패한 검사는 사본 탓 (없는 git, 파일, 도구) 일 수 있다: 결과는 이 Mac 의 것. 여기서 통과하면
+                # 앞으로 여기서 돈다
                 send_quiet(link, {"op": "lost"} if state == "lost" else
                            dict(stats or {"exit": code}, op="done", record=bool(stats)))
                 link.close()
                 note(_("it failed on %s; running it again here", placed["node"]))
-                return run_local(cmd)
-            for buf, to in ((held["out"], sys.stdout.buffer), (held["err"], sys.stderr.buffer)):
+                rc, here_rc = run_checked(cmd)
+                tool = C.check_line(cmd, cwd, root) if root and state == "exit" and here_rc == 0 else None
+                if tool:
+                    C.mark_differs(root, tool)
+                    C.hook_log("%s failed on %s and passed here: %s of this project runs here for %d days (%s)" % (
+                        tool, placed["node"], tool, C.DIFFERS_DAYS, root))
+                return rc
+            for buf, to in ((outb, sys.stdout.buffer), (errb, sys.stderr.buffer)):
                 try:
-                    to.write(buf.getvalue())
+                    to.write(buf)
                     to.flush()
                 except (BrokenPipeError, ValueError):
                     pass
@@ -1353,6 +1370,34 @@ def cmd_run(argv):
             return 255
         note(_("lost %s during the run: running it again elsewhere", placed["node"]))
         req = dict(req, exclude=req["exclude"] + [placed["node"]], id=req["id"] + "r%d" % tries)
+
+
+FIRST_MARK = "__hivemux_swarm_check="
+FIRST_RE = re.escape(FIRST_MARK.encode()) + rb"(\d+)\r?\n"
+
+
+def run_checked(cmd):
+    """Run a check's line here: (the line's exit code, the check's own). The check is the pipeline's first command.
+    검사 줄을 여기서 돌린다: (줄의 종료 코드, 검사 자신의 것). 검사는 파이프라인의 첫 명령이다."""
+    first, rest = C.first_stage(cmd)
+    if not rest:
+        rc = run_local(cmd)
+        return rc, rc
+    fd, path = tempfile.mkstemp(prefix="hivemux-swarm-check.")
+    os.close(fd)
+    try:
+        rc = run_local("{ %s\necho $? > %s; }%s" % (first, shlex.quote(path), rest))
+        try:
+            with open(path) as f:
+                own = int(f.read().strip() or rc)
+        except (OSError, ValueError):
+            own = rc
+        return rc, own
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def built_here(cmd, cwd):
@@ -2187,7 +2232,8 @@ def parts_sent(cmd, cwd, checks=False):
         if not a_ or not a_.get("ready") or a_["node"] == C.MASTER_NAME:
             continue
         if checks:
-            if not C.check_line(s, at[depth], root):
+            tool = C.check_line(s, at[depth], root)
+            if not tool or C.differs(root, tool):
                 continue
         elif C.kind_of(s, settings) != "short" or C.docker_line(s) or not C.worth_sending(root, s, settings) or \
                 C.slower_there(root, s, a_["node"]):

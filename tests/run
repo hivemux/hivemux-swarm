@@ -642,6 +642,17 @@ check "  ...one that fails there runs again here, and only this Mac's output is 
 echo "$out" | grep -q 'failed on pc2' || echo "  (it said: $(echo "$out" | head -4 | tr '\n' '|'))"
 out=$("$S" run --again-here -c 'node src/home.js once' 2>&1); rc=$?
 check "  ...one that ends well there shows its output once" "[ $rc = 0 ] && [ \"\$(echo \"\$out\" | grep -c \"home=$T/home_1 arg=once\")\" = 1 ]"
+out=$("$S" run --on pc2 --again-here -c 'node src/fails.js 2>&1 | tail -1' 2>&1); rc=$?
+check "  ...one that fails there while its line ends well (| tail) runs again here too" \
+  "[ $rc = 0 ] && echo \"\$out\" | grep -q 'failed on pc2' && ! echo \"\$out\" | grep -q \"home=$T/home_1\" && ! echo \"\$out\" | grep -q __hivemux"
+out=$("$S" run --on pc2 --again-here -c 'node src/home.js piped | tail -1' 2>&1); rc=$?
+check "  ...one that ends well there, piped, shows its output once and no mark of swarm's" \
+  "[ $rc = 0 ] && [ \"\$(echo \"\$out\" | grep -c \"home=$T/home_1 arg=piped\")\" = 1 ] && ! echo \"\$out\" | grep -q __hivemux"
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; C.mark_differs(sys.argv[2], "vitest")' "$HERE/../lib" "$(pwd -P)"
+c6=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx vitest run src'); c7=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx eslint src')
+check "  ...a check that failed there and passed here runs here from then on; the project's others still go" \
+  "[ -z \"\$c6\" ] && echo \"\$c7\" | grep -q 'run --again-here'"
+rm -f "$T/home/data/differs.json"
 sed -i '' 's/^send = "checks"/send = "lines"/' "$T/home/config/config.toml"
 o1=$(ah 'for s in a b; do node src/home.js $s > /dev/null; done'); o2=$(ah 'for i in $(seq 1 3); do [ -e f ] && break; sleep 1; done; tail -1 f')
 check "hook: a loop that runs a program goes whole; one that waits for a file stays" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"

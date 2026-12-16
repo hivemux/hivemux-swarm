@@ -3140,6 +3140,44 @@ def check_line(cmd, cwd, root):
     return checker(_words(parts[0]), cwd, root)
 
 
+def first_stage(cmd):
+    """(its first command, the rest from the | on) of a pipeline, or (cmd, "") when nothing is piped: the check is the
+    first command, and what it feeds (tail, grep) decides the line's exit code, not whether the check passed.
+    파이프라인의 (첫 명령, | 부터 나머지). 파이프가 없으면 (cmd, ""). 검사는 첫 명령이고, 그것이 먹이는 것 (tail, grep)
+    이 줄의 종료 코드를 정한다. 검사가 통과했는지는 아니다."""
+    m = _masked(cmd)
+    if "||" in m:
+        return cmd, ""
+    for i, ch in enumerate(m):
+        if ch == "|" and m[i - 1:i] != ">":
+            return cmd[:i].rstrip(), cmd[i:]
+    return cmd, ""
+
+
+# checks that failed on a worker and passed here, by project: they run here for a while
+# 일꾼에서 실패하고 여기서 통과한 검사 (프로젝트별): 한동안 여기서 돈다
+DIFFERS = os.path.join(DATA, "differs.json")
+DIFFERS_DAYS = 7
+
+
+def mark_differs(root, tool):
+    d = read_json(DIFFERS, {}) or {}
+    d.setdefault(project_id(root), {})[tool] = time.time()
+    try:
+        write_json(DIFFERS, d)
+    except OSError:
+        pass
+
+
+def differs(root, tool):
+    """True when this project's check (its tool) failed on a worker and passed here in the last DIFFERS_DAYS: what
+    the copy lacks (git, a file, a tool) makes it fail there, so it runs here.
+    이 프로젝트의 검사 (도구) 가 최근 DIFFERS_DAYS 안에 일꾼에서 실패하고 여기서 통과했으면 True: 사본에 없는 것 (git,
+    파일, 도구) 때문에 거기서 실패한다. 그래서 여기서 돈다."""
+    t = ((read_json(DIFFERS, {}) or {}).get(project_id(root)) or {}).get(tool)
+    return isinstance(t, (int, float)) and time.time() - t < DIFFERS_DAYS * 86400
+
+
 # this Mac's idle cores, kept by the scheduler from its own measurements every 2 s / 이 Mac 의 노는 코어.
 # 배정 담당이 2초마다 잰 값으로 적어 둔다
 CPU = os.path.join(DATA, "cpu.json")
