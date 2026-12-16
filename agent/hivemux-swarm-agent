@@ -51,7 +51,7 @@ hivemux swarm 일꾼 에이전트: 파일 하나. 마스터가 ssh 로 보내며
 
 Python 3.9 (macOS command line tools), standard library only.
 """
-import fcntl, hashlib, json, os, platform, re, resource, select, shlex, shutil, signal, subprocess, sys, threading, time
+import fcntl, hashlib, json, os, platform, re, resource, select, shlex, shutil, signal, stat, subprocess, sys, threading, time
 
 HOME = os.path.expanduser("~")
 
@@ -1024,7 +1024,47 @@ def cmd_prune(args):
     o, _x = parse_opts(args, {"dir"})
     d = os.path.realpath(os.path.expanduser(o["dir"]))
     data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
-    new = set(x for x in data.split("\0") if x)
+    print(json.dumps({"pruned": prune_copy(d, set(x for x in data.split("\0") if x))}))
+    return 0
+
+
+def file_sig(p):
+    """What rsync -a keeps of a file and its quick check looks at: kind, mtime (seconds), size, mode; a link's target.
+    rsync -a 가 지키고 빠른 비교가 보는 것: 종류, 수정 시각 (초), 크기, 권한. 링크는 가리키는 곳."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return "-"
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return "l:" + os.readlink(p)
+        except OSError:
+            return "-"
+    if stat.S_ISDIR(st.st_mode):
+        return "d"
+    return "f:%d:%d:%o" % (int(st.st_mtime), st.st_size, stat.S_IMODE(st.st_mode))
+
+
+def cmd_fix(args):
+    """stdin: path, its file_sig on the master, path, ... (NUL separated). Prunes DIR's copy to that list (as prune),
+    then names the files whose sig differs here: only those need rsync. 표준 입력: 경로, 마스터에서의 file_sig, ...
+    DIR 사본을 그 목록에 맞게 치우고 (prune 처럼), 여기서 sig 가 다른 파일을 댄다: rsync 는 그것만 보내면 된다."""
+    o, _x = parse_opts(args, {"dir"})
+    d = os.path.realpath(os.path.expanduser(o["dir"]))
+    data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0")
+    pairs = list(zip(data[0::2], data[1::2]))
+    gone = prune_copy(d, set(x for x, _s in pairs if x))
+    send = [x for x, sig in pairs if x and not x.endswith("/") and not x.startswith("/") and
+            ".." not in x.split("/") and file_sig(os.path.join(d, x)) != sig]
+    print(json.dumps({"pruned": gone, "send": send}))
+    return 0
+
+
+def prune_copy(d, new):
+    """Make the copy d hold no more than the list new: what the last list had and new does not goes, and what stands
+    in the way of a listed path. Keeps new as the copy's list. The number of files removed.
+    사본 d 를 목록 new 만큼으로: 지난 목록에만 있던 것을 지우고, 목록의 경로를 막는 것을 치운다. new 를 사본의 목록으로
+    둔다. 지운 파일 수."""
     mkdirs(MANIFESTS)
     mf = os.path.join(MANIFESTS, hashlib.sha1(d.encode()).hexdigest())
     old = set()
@@ -1087,8 +1127,7 @@ def cmd_prune(args):
     copies = read_json(COPIES, {}) or {}
     copies[d] = {"t": time.time(), "files": len(new)}
     write_json(COPIES, copies)
-    print(json.dumps({"pruned": gone}))
-    return 0
+    return gone
 
 
 def print_of(d, files):
@@ -2211,7 +2250,7 @@ def main(argv):
             "prune": cmd_prune, "reap": cmd_reap, "prep": cmd_prep, "seed": cmd_seed, "samepath": cmd_samepath,
             "ports": cmd_ports, "docker-sock": cmd_docker_sock, "rmcopy": cmd_rmcopy, "unmade": cmd_unmade,
             "addrs": cmd_addrs, "beacon-setup": cmd_beacon_setup, "beacon": cmd_beacon, "beacon-remove": cmd_beacon_remove,
-            "top": cmd_top, "same": cmd_same, "speed": cmd_speed, "version": lambda a: print(own_hash()) or 0}
+            "top": cmd_top, "same": cmd_same, "fix": cmd_fix, "speed": cmd_speed, "version": lambda a: print(own_hash()) or 0}
     if argv[0] not in cmds:
         sys.stderr.write(_("unknown: %s", argv[0]) + "\n")
         return 2

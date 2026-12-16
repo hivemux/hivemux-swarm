@@ -981,30 +981,48 @@ class Worker(Node):
                 self.trust[root] = fp
                 log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged (the job checks it there)")
                 return True
-            listing = "\0".join(order).encode("utf-8", "surrogateescape")
-            src, same, _x = await self.agent("same", "--dir", dest, stdin=fp.encode() + b"\n" + listing, timeout=60)
-            if src == 0 and same.get("same"):
-                self.verified[root] = fp
-                log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged")
-                return True
+            # the copy pruned to the list and asked which files differ there, in one call: rsync then goes over those
+            # only, not over every file of the list on both sides (which a crowded Mac makes slow) / 사본을 목록에
+            # 맞게 치우고 거기서 다른 파일을 한 번에 묻는다: rsync 는 그것만 본다. 목록의 모든 파일을 양쪽에서 보지
+            # 않는다 (붐비는 Mac 에서 느리다)
+            send = None
+            if not checksum:
+                sigs = await asyncio.get_event_loop().run_in_executor(None, C.file_sigs, root, order)
+                frc, fixed, _x = await self.agent("fix", "--dir", dest, stdin=sigs, timeout=120)
+                if frc == 0 and isinstance(fixed.get("send"), list):
+                    send = fixed["send"]
+                    if not send:
+                        self.verified[root] = fp
+                        log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged")
+                        return True
+            else:
+                listing = "\0".join(order).encode("utf-8", "surrogateescape")
+                src, same, _x = await self.agent("same", "--dir", dest, stdin=fp.encode() + b"\n" + listing,
+                                                 timeout=60)
+                if src == 0 and same.get("same"):
+                    self.verified[root] = fp
+                    log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "unchanged")
+                    return True
             self.verified.pop(root, None)
             with tempfile.NamedTemporaryFile("wb", delete=False, dir=C.DATA, prefix="files-") as f:
-                f.write(rsync_list(files))
+                f.write(rsync_list(files if send is None else send))
                 lst = f.name
             try:
                 # prune first: what the last list had and this one does not goes, and a folder that is now a file
-                # or a link (or the other way) is out of rsync's way / 먼저 지운다: 지난 목록에만 있던 것, 그리고 파일이나
-                # 링크가 된 폴더 (또는 반대) 를 rsync 앞에서 치운다
-                rc, err = await self.prune(dest, files)
+                # or a link (or the other way) is out of rsync's way (fix did that already) / 먼저 지운다: 지난
+                # 목록에만 있던 것, 그리고 파일이나 링크가 된 폴더 (또는 반대) 를 rsync 앞에서 치운다 (fix 가 이미 했다)
+                rc, err = (0, b"") if send is not None else await self.prune(dest, files)
                 argv = base + ["-0", "--files-from=" + lst, root + "/", C.rsync_remote(self.w["host"], dest + "/")]
                 if rc == 0:
                     rc, _x, err = await run(argv, timeout=900)
                 if rc != 0 and b"No such file" in err:
-                    # a file went away between the list and the copy (a build, an editor): list again, once
-                    # 목록과 복사 사이에 파일이 사라졌다 (빌드, 편집기): 한 번 다시 목록을 만든다
+                    # a file went away between the list and the copy (a build, an editor): list again, once, and
+                    # send the whole list / 목록과 복사 사이에 파일이 사라졌다 (빌드, 편집기): 한 번 다시 목록을
+                    # 만들고 목록 전체를 보낸다
                     files = await asyncio.get_event_loop().run_in_executor(None, C.file_list, root, send_env, res)
                     if files is None:
                         raise RuntimeError("sync failed: could not list the files again")
+                    send = None
                     with open(lst, "wb") as f:
                         f.write(rsync_list(files))
                     rc, err = await self.prune(dest, files)
@@ -1016,7 +1034,8 @@ class Worker(Node):
             raise RuntimeError("sync failed: %s" % err.decode(errors="replace").strip()[-300:])
         if files is not None and not checksum:
             self.verified[root] = fp
-        log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "%s files" % (len(files) if files else "walk"))
+        log(self.name, "sync", root, "%.2fs" % (time.time() - t0), "%s files" % (len(files) if files else "walk") +
+            ("" if files is None or send is None else ", %d sent" % len(send)))
         return files is not None
 
     async def prune(self, dest, files):
@@ -2153,6 +2172,9 @@ class Daemon:
         try:
             if msg.get("record", True) and job["kind"] == "short":
                 self.hist.add(job["project"], job["key"], job["node"], msg, job.get("cmd"))
+                # not the empty line that makes a copy ready (making it is no trip) / 사본을 준비하는 빈 줄은 빼고
+                if job["node"] != C.MASTER_NAME and msg.get("secs") is not None and job["key"] != "true":
+                    C.keep_trip(job["node"], time.time() - job["t"] - float(msg["secs"]))
         except Exception as e:
             log("history:", e)
         b = msg.get("build")

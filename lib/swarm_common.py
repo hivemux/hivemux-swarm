@@ -5,7 +5,7 @@ hivemux-swarm (명령) 과 hivemux-swarmd (배정 담당) 가 함께 쓴다: 경
 
 Python 3.9, standard library only (macOS ships 3.9 with the command line tools).
 """
-import fcntl, glob, hashlib, json, os, re, shlex, socket, subprocess, sys, time
+import fcntl, glob, hashlib, json, os, re, shlex, socket, stat, subprocess, sys, time
 
 from swarm_i18n import _
 
@@ -958,17 +958,23 @@ def is_generated(rel):
 def generated_files(root, files):
     """What tools wrote for the code that git ignores, relative: the GENERATED folders of the frameworks whose
     config is among files, and folders git ignores inside the sources (below a folder that holds tracked files, not
-    at the top) that are no cache, log or output. [] past GENERATED_MAX.
+    at the top) that are no cache, log or output. Taken a part at a time (a file or a folder at the top of a GENERATED
+    folder, or one such ignored folder), smallest first, while the whole stays within GENERATED_MAX: a part past it
+    on its own (a build an adapter left there) is no source the tools read, and stays out without the rest.
     git 이 무시하는, 도구가 코드용으로 쓴 것 (상대 경로): files 에 설정이 있는 프레임워크의 GENERATED 폴더, 그리고
     소스 안 (추적하는 파일이 있는 폴더 아래, 맨 위는 아니고) 에서 git 이 무시하는, 캐시나 로그나 산출물이 아닌 폴더.
-    GENERATED_MAX 를 넘으면 []."""
-    found = []
-    for d, skip in _gen_dirs(files):
-        if os.path.isdir(os.path.join(root, d)):
-            got = _walk_files(root, d, skip)
-            if got is None:
-                return []
-            found += got
+    한 부분씩 (GENERATED 폴더 바로 아래 파일이나 폴더, 또는 무시하는 폴더 하나), 작은 것부터, 전체가 GENERATED_MAX
+    안에 있는 동안 넣는다: 혼자서 그것을 넘는 부분 (어댑터가 남긴 빌드) 은 도구가 읽는 소스가 아니므로 그것만 뺀다."""
+    parts = []
+    gens = _gen_dirs(files)
+    for d, skip in gens:
+        full = os.path.join(root, d)
+        try:
+            names = sorted(os.listdir(full))
+        except OSError:
+            continue
+        parts += [os.path.join(d, x) for x in names if x not in skip and x not in NEVER_SEND and
+                  not os.path.islink(os.path.join(full, x))]
     ign = _git_files(root, "--others", "--ignored", "--exclude-standard", "--directory") or []
     if ign:
         dirs = set()
@@ -983,24 +989,31 @@ def generated_files(root, files):
             parent = os.path.dirname(x)
             names = x.split("/")
             if not parent or parent not in dirs or any(n in outs or NOT_GENERATED.search(n) for n in names) or \
-                    x.startswith(NEVER_SEND_PATHS) or any(x == g or x.startswith(g + "/") for g, _s in _gen_dirs(files)):
+                    x.startswith(NEVER_SEND_PATHS) or any(x == g or x.startswith(g + "/") for g, _s in gens):
                 continue
-            got = _walk_files(root, x)
-            if got is None:
-                return []
-            found += got
-    out, size, have = [], 0, set(files)
-    for x in found:
-        if x in have:
+            parts.append(x)
+    have, sized = set(files), []
+    for part in parts:
+        got = _walk_files(root, part)
+        if got is None:
             continue
-        try:
-            size += os.lstat(os.path.join(root, x)).st_size
-        except OSError:
+        mine, size = [], 0
+        for x in got:
+            if x in have:
+                continue
+            try:
+                size += os.lstat(os.path.join(root, x)).st_size
+            except OSError:
+                continue
+            mine.append(x)
+        if mine and size <= GENERATED_MAX[1]:
+            sized.append((size, len(mine), part, mine))
+    out, size = [], 0
+    for n, count, _p, mine in sorted(sized):
+        if len(out) + count > GENERATED_MAX[0] or size + n > GENERATED_MAX[1]:
             continue
-        out.append(x)
-        have.add(x)
-        if len(out) > GENERATED_MAX[0] or size > GENERATED_MAX[1]:
-            return []
+        out += mine
+        size += n
     return out
 
 
@@ -1181,6 +1194,29 @@ def files_print(root, files):
         except OSError:
             h.update(("%s\t-\0" % f).encode("utf-8", "surrogateescape"))
     return h.hexdigest()
+
+
+def file_sigs(root, files):
+    """The agent's fix input: each listed path and what rsync -a keeps of it (the agent's file_sig), NUL separated.
+    에이전트 fix 의 입력: 목록의 경로마다 rsync -a 가 지키는 것 (에이전트의 file_sig), NUL 로 나눈다."""
+    out = []
+    for f in files:
+        p = os.path.join(root, f)
+        if f.endswith("/"):
+            sig = "d"
+        else:
+            try:
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode):
+                    sig = "l:" + os.readlink(p)
+                elif stat.S_ISDIR(st.st_mode):
+                    sig = "d"
+                else:
+                    sig = "f:%d:%d:%o" % (int(st.st_mtime), st.st_size, stat.S_IMODE(st.st_mode))
+            except OSError:
+                sig = "?"   # gone since the list: rsync says so / 목록 뒤에 사라졌다: rsync 가 알린다
+        out += [f, sig]
+    return "\0".join(out).encode("utf-8", "surrogateescape")
 
 
 def _opt_path(p):
@@ -2851,6 +2887,21 @@ def node_times(root, cmd):
 
 
 TRIP_S = 1.0   # what a job's trip to a worker and back costs, about / 작업이 일꾼까지 갔다 오는 데 드는 시간, 어림
+TRIP = os.path.join(DATA, "trip.json")   # {computer: the trips of its last jobs} / {컴퓨터: 지난 작업들이 오간 시간}
+
+
+def keep_trip(node, secs):
+    """What a job on node cost besides its run (waiting, the copy made in step, coming back): its last seven.
+    node 의 작업이 실행 말고 든 시간 (기다림, 사본 맞추기, 돌아오기): 마지막 일곱."""
+    s = read_json(TRIP, {}) or {}
+    s[node] = ((s.get(node) or [])[-6:]) + [round(max(0.0, secs), 2)]
+    write_json(TRIP, s)
+
+
+def trip_of(node):
+    """The middle of node's last trips, or TRIP_S when none is known. / node 의 지난 오간 시간 가운데 값, 모르면 TRIP_S."""
+    xs = sorted((read_json(TRIP, {}) or {}).get(node) or [])
+    return xs[len(xs) // 2] if xs else TRIP_S
 
 
 def slower_there(root, cmd, node):
@@ -2862,16 +2913,23 @@ def slower_there(root, cmd, node):
     가 느린 것보다 더 붐빌 때만 간다."""
     t = node_times(root, cmd)
     here, there = t.get(MASTER_NAME), t.get(node)
-    if here is not None and there is not None and there + TRIP_S > here * 1.1:
+    trip = trip_of(node)
+    if here is not None and there is not None and there + trip > here * 1.1:
         return "it took %.0fs on %s and %.0fs here the last times" % (there, node, here)
     # faster there once (this Mac crowded then) is not faster now: the cores against the load now too
     # 한때 거기가 더 빨랐다 (그때 이 Mac 이 붐볐다) 고 지금도 그렇지는 않다: 지금 부하와 코어도 견준다
     f = speed_factor(node)
-    if not f or f <= 1.1:
-        return None
     try:
         crowd = os.getloadavg()[0] / (os.cpu_count() or 1)
     except OSError:
+        return None
+    # its length known: here it stretches with the crowd, there with the slower cores plus the trip
+    # 길이를 알면: 여기서는 붐비는 만큼, 거기서는 느린 코어만큼 늘고 오가는 시간이 더해진다
+    long_ = took(root, cmd) if f else None
+    if long_ is not None and long_ * f + trip >= long_ * max(1.0, crowd):
+        return "about %.0fs here (load %.1f per core) against %.0fs on %s with its trip (%.0fs)" % (
+            long_ * max(1.0, crowd), crowd, long_ * f + trip, node, trip)
+    if not f or f <= 1.1:
         return None
     return "a core of %s is %.1fx slower and this Mac has room (load %.1f per core)" % (node, f, crowd) \
         if crowd < f else None

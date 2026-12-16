@@ -152,6 +152,10 @@ check "nothing changed: rsync is skipped" "tail -3 $T/home/data/swarmd.log | gre
 echo "console.log('edited on the worker')" > "$T/pc2$(pwd -P)/src/test.js"
 out=$("$S" run --on pc2 -c 'npm test' 2>&1)
 check "a file changed on the worker is put back" "echo \"\$out\" | grep -q 'test in' && ! echo \"\$out\" | grep -q 'edited on the worker'"
+echo n > src/new.txt; chmod +x src/test.js; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+check "  ...and only what differs is sent: a new file, a mode changed here" \
+  "tail -5 $T/home/data/swarmd.log | grep -q ', 2 sent' && [ -x $T/pc2$(pwd -P)/src/test.js ] && [ -f $T/pc2$(pwd -P)/src/new.txt ]"
+chmod -x src/test.js; rm src/new.txt
 mkdir -p .hivemux/work && echo x > .hivemux/work/profile.txt
 "$S" run --on pc2 -c 'npm test' >/dev/null 2>&1
 check "hivemux's own work folder is not sent" "[ ! -e $T/pc2$(pwd -P)/.hivemux/work/profile.txt ]"
@@ -160,7 +164,8 @@ mkdir -p ed/deep src/ed2 ign/sub dist/ed3 inner/repo && git -C inner/repo init -
 "$S" run --on pc2 -c 'true' >/dev/null 2>&1; CP2="$T/pc2$(pwd -P)"
 check "empty folders reach the copy, in a folder of files too; not ignored or never-sent ones, nor a repository inside" \
   "[ -d $CP2/ed/deep ] && [ -d $CP2/src/ed2 ] && [ ! -e $CP2/ign ] && [ ! -e $CP2/dist ] && [ ! -e $CP2/inner/repo ]"
-"$S" run --on pc2 -c 'true' >/dev/null 2>&1; same=$(tail -3 $T/home/data/swarmd.log | grep -c 'unchanged')
+n0=$(wc -l < $T/home/data/swarmd.log); "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+same=$(tail -n +$((n0 + 1)) $T/home/data/swarmd.log | grep -c 'unchanged')
 echo 2 > src/two.txt; "$S" run --on pc2 -c 'true' >/dev/null 2>&1; rm -rf "$CP2/ed"; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
 back=$([ -d "$CP2/ed/deep" ] && [ -d "$CP2/src/ed2" ] && echo y)
 echo f > ed/deep/f; "$S" run --on pc2 -c 'true' >/dev/null 2>&1; rm ed/deep/f; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
@@ -176,6 +181,10 @@ cp .git/info/exclude "$T/exclude.before"; printf 'src/i18n/\nsrc/i18n-cache/\n' 
 check "what a framework writes for the tools goes with the copy, not its build output; rewritten there, it stays there" \
   "[ -f $CP2/.svelte-kit/types/a.d.ts ] && [ -f $CP2/.svelte-kit/env.d.ts ] && [ ! -e $CP2/.svelte-kit/output ] && [ \"\$(cat .svelte-kit/tsconfig.json)\" = '{}' ]"
 check "  ...and code a tool wrote in the sources that git ignores, not a cache" "[ -f $CP2/src/i18n/msg/ko.js ] && [ ! -e $CP2/src/i18n-cache ]"
+mkdir -p .svelte-kit/adapter-node; python3 -c "open('.svelte-kit/adapter-node/big.js','wb').truncate(33<<20)"
+echo t2 > .svelte-kit/types/b.d.ts; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
+check "  ...and a build too big to be sources (an adapter's) stays out alone, the rest still goes" \
+  "[ -f $CP2/.svelte-kit/types/b.d.ts ] && [ -f $CP2/.svelte-kit/tsconfig.json ] && [ -f $CP2/src/i18n/msg/ko.js ] && [ ! -e $CP2/.svelte-kit/adapter-node ]"
 rm -rf svelte.config.js .svelte-kit src/i18n src/i18n-cache; cp "$T/exclude.before" .git/info/exclude; "$S" run --on pc2 -c 'true' >/dev/null 2>&1
 FL="$T/fl"; mkdir -p "$FL/.claude/worktrees/feat" "$FL/sub/inner" && git -C "$FL" init -q && git -C "$FL/sub/inner" init -q
 echo S=1 > "$FL/.env"; echo S=2 > "$FL/.claude/worktrees/feat/.env"; echo S=3 > "$FL/sub/inner/.env"; echo S=4 > "$FL/.env.local"
@@ -1564,7 +1573,18 @@ C.os.getloadavg = lambda: (0.5 * (C.os.cpu_count() or 1), 0, 0)
 quiet = C.slower_there(W2, "npx eslint src", "pc2")
 C.os.getloadavg = lambda: (3.0 * (C.os.cpu_count() or 1), 0, 0)
 expect("  ...faster there once, when this Mac was crowded, is not faster while it has room",
-       quiet and "slower" in quiet and C.slower_there(W2, "npx eslint src", "pc2") is None)
+       quiet and ("slower" in quiet or "against" in quiet) and C.slower_there(W2, "npx eslint src", "pc2") is None)
+C.keep_trip("pc2", 9.0); C.keep_trip("pc2", 8.0); C.keep_trip("pc2", 7.0)
+db = sqlite3.connect(C.HISTORY)
+for c, t in (("npx tsc --noEmit", 2.0), ("npx tsc --noEmit", 2.0), ("npx vue-tsc --noEmit", 100.0), ("npx vue-tsc --noEmit", 100.0)):
+    db.execute("insert into runs values (?,?,?,?,?,?,?,?,?)", (C.project_id(W2), C.cmd_key(c), "master", t, 1, 0, 0, 0,
+                                                                time.time()))
+db.commit(); db.close()
+short_ = C.slower_there(W2, "npx tsc --noEmit", "pc2")
+expect("  ...a short line stays even on a crowded Mac when the trip there costs more than the crowd; a long one goes",
+       C.trip_of("pc2") == 8.0 and short_ and "trip (8s)" in short_ and
+       C.slower_there(W2, "npx vue-tsc --noEmit", "pc2") is None)
+os.remove(C.TRIP)
 st = {"nodes": [{"name": n, "connected": True, "cpu_cap": c, "cpu_used": 0, "mem_cap": 16, "mem_used": 2,
                  "m": {"disk_free": 100}, "ready": {}, "jobs": []} for n, c in (("big", 11), ("small", 10))]}
 C.set_assigned(W1, "big", ready=True); C.set_assigned(R, "big", ready=True); C.set_assigned(W2, None)
