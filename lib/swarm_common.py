@@ -191,7 +191,11 @@ def read_toml(path):
 
 # ------------------------------------------------------------------ settings / 설정
 DEFAULTS = {
-    "master": {"reserve_cores": 2, "reserve_mem_gb": 4, "use": True, "beacon_port": 47321},
+    "master": {"reserve_cores": 2, "reserve_mem_gb": 4, "use": True, "beacon_port": 47321,
+               # what the hook sends: "checks" (tests, type checks, lints, when this Mac is busy) or "lines" (the
+               # older way: every line of a folder given to a worker that can run there)
+               # 훅이 보내는 것: "checks" (이 Mac 이 바쁠 때 테스트, 타입 검사, 린트) 또는 "lines" (예전 방식)
+               "send": "checks"},
     "limits": {"min_disk_gb": 10, "sessions_per_conn": 8, "max_conns": 6, "start_conns": 2, "queue_wait_s": 10,
                "copy_keep_days": 14, "stale_s": 10, "answer_s": 1.0},
     "install": {"mode": "on-demand"},
@@ -3050,6 +3054,121 @@ def worth_sending(root, cmd, settings=None):
                 if p:
                     break
     return p and _("it is %s", p)
+
+
+# what the hook sends to a worker: checks, lines that only read the project and print (a test run, a type check, a
+# lint, a format check). Nothing they make is used here, so only their output comes back; every other line runs here
+# as written, with no judging of what it touches. / 훅이 일꾼에 보내는 것: 검사. 프로젝트를 읽고 출력만 하는 줄
+# (테스트, 타입 검사, 린트, 포맷 검사). 만든 것을 여기서 쓰지 않으니 출력만 돌아온다. 다른 줄은 무엇을 건드리는지 따지지
+# 않고 적힌 대로 여기서 돈다
+CHECKS = {
+    # tool: (words that make it write or keep running, words one of which it needs)
+    # 도구: (쓰게 하거나 계속 돌게 하는 말, 그 가운데 하나가 있어야 하는 말)
+    "vitest": (("-u", "--update", "--coverage", "--ui", "--watch", "-w", "watch", "dev", "bench", "--outputFile",
+                "init", "list"), ()),
+    "jest": (("-u", "--updateSnapshot", "--coverage", "--watch", "--watchAll", "--outputFile", "--init"), ()),
+    "svelte-check": (("--watch", "-w"), ()),
+    "tsc": (("--watch", "-w", "--build", "-b", "--init"), ("--noEmit", "-noEmit")),
+    "vue-tsc": (("--watch", "-w", "--build", "-b"), ("--noEmit", "-noEmit")),
+    "eslint": (("--fix", "--fix-type", "-o", "--output-file", "--init"), ()),
+    "prettier": (("--write", "-w"), ("--check", "-c", "--list-different", "-l")),
+    "stylelint": (("--fix", "-o", "--output-file"), ()),
+    "biome": (("--write", "--apply", "--apply-unsafe", "--fix", "--unsafe", "init", "migrate"), ("check", "lint", "ci")),
+}
+# what a package.json script may do around its checks: files only the copy there keeps
+# package.json 스크립트가 검사 앞뒤로 해도 되는 것: 거기 사본에만 남는 파일
+CHECK_PREP = (["svelte-kit", "sync"],)
+
+
+def checker(words, cwd, root, seen=()):
+    """The check a command runs (its tool's name) when all it does is read the project and print, else None.
+    Wrappers (env, timeout), npx, npm exec, node_modules/.bin and package.json scripts made only of checks are
+    followed: `npm run check` is svelte-check when its script is `svelte-kit sync && svelte-check`.
+    명령이 프로젝트를 읽고 출력만 하는 검사면 그 도구 이름, 아니면 None. 감싸는 말 (env, timeout), npx, npm exec,
+    node_modules/.bin, 검사로만 된 package.json 스크립트를 따라간다."""
+    w = unwrapped(words)
+    if not w or len(seen) > 4:
+        return None
+    body = package_script(w, cwd, root) if root else None
+    if body is not None:
+        # what follows the script's name (npm test -- -u) goes to its last command / 스크립트 이름 뒤의 말은 마지막 명령으로
+        name = [x for x in w[1:] if not x.startswith("-")]
+        name = name[1] if name[:1] in (["run"], ["run-script"]) and len(name) > 1 else name[0]
+        extra = [x for x in w[w.index(name) + 1:] if x != "--"] if name in w else []
+        if re.search(r"[|<>`$(){}]|(?<!&)&(?!&)", body):
+            return None
+        parts = [x for x in re.split(r"&&|;", body) if x.strip()]
+        found = None
+        for i, part in enumerate(parts):
+            pw = _words(part) + (extra if i == len(parts) - 1 else [])
+            if pw in CHECK_PREP:
+                continue
+            c = checker(pw, cwd, root, seen + (body,))
+            if not c:
+                return None
+            found = found or c
+        return found
+    if w[0] in ("npx", "bunx") or w[:2] in (["npm", "exec"], ["pnpm", "exec"], ["pnpm", "dlx"], ["yarn", "exec"],
+                                             ["yarn", "dlx"], ["bun", "x"]):
+        w = w[1:] if w[0] in ("npx", "bunx") else w[2:]
+        while w and w[0].startswith("-"):
+            w = w[1:]   # npx --yes, npm exec -- / npx --yes, npm exec --
+    elif w[0] in ("pnpm", "yarn") and len(w) > 1:
+        w = w[1:]       # pnpm vitest (no script of that name) / 그 이름의 스크립트가 없는 pnpm vitest
+    if not w:
+        return None
+    tool = os.path.basename(w[0])
+    rule = CHECKS.get(tool)
+    if not rule or (os.sep in w[0] and os.path.basename(os.path.dirname(w[0])) != ".bin"):
+        return None
+    bad, need = rule
+    args = w[1:]
+    if any(a == b or a.startswith(b + "=") or (b.startswith("--") and a.startswith(b + ".")) for a in args
+           for b in bad):
+        return None
+    if need and not any(a in need or a.split("=")[0] in need for a in args):
+        return None
+    return tool
+
+
+def check_line(cmd, cwd, root):
+    """The check one pipeline runs (its first command; what it feeds, like tail or grep, goes along), else None.
+    파이프라인 하나가 돌리는 검사 (첫 명령. tail, grep 처럼 그것이 먹이는 것은 함께 간다). 아니면 None."""
+    parts = [p for p in _simple_parts(cmd)]
+    if not parts or re.search(r"(^|[^<])<(?!\()|`|\$\(", _masked(cmd)):
+        return None
+    return checker(_words(parts[0]), cwd, root)
+
+
+# this Mac's idle cores, kept by the scheduler from its own measurements every 2 s / 이 Mac 의 노는 코어.
+# 배정 담당이 2초마다 잰 값으로 적어 둔다
+CPU = os.path.join(DATA, "cpu.json")
+
+
+def free_cores():
+    """Cores of this Mac idle over the last seconds, or None when the scheduler has not measured lately.
+    최근 몇 초 동안 노는 이 Mac 의 코어 수. 배정 담당이 최근에 재지 않았으면 None."""
+    test = os.environ.get("HIVEMUX_SWARM_TEST_FREE")
+    if test:
+        return float(test)
+    d = read_json(CPU, None) or {}
+    if not isinstance(d.get("t"), (int, float)) or time.time() - d["t"] > 30 or d.get("busy") is None:
+        return None
+    return max(0.0, float(d.get("cores") or os.cpu_count() or 1) - float(d["busy"]))
+
+
+def busy_here():
+    """Why a check goes to a worker now: this Mac has fewer idle cores than a third of them (4 at least), as a test
+    run or a type check would want. None when it has room, or nobody measured.
+    지금 검사가 일꾼으로 가는 이유: 이 Mac 의 노는 코어가 전체의 3분의 1 (적어도 4개) 보다 적다. 테스트나 타입 검사가
+    쓸 만큼이 없다. 여유가 있거나 잰 값이 없으면 None."""
+    free = free_cores()
+    if free is None:
+        return None
+    want = max(4.0, (os.cpu_count() or 8) / 3.0)
+    if free >= want:
+        return None
+    return _("this Mac has %.0f idle cores", free)
 
 
 # lines the hook left here to time (by the Bash call's id): what they were, for the history

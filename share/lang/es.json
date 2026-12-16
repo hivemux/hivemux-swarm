@@ -336,5 +336,7 @@
  "which one? [1-%d] ": "¿cuál? [1-%d] ",
  "▸ %d running": "▸ %d en ejecución",
  "● %s connected": "● %s conectado",
- "● %s not connected": "● %s no conectado"
+ "● %s not connected": "● %s no conectado",
+ "this Mac has %.0f idle cores": "este Mac solo tiene %.0f núcleos libres",
+ "it failed on %s; running it again here": "falló en %s; se vuelve a ejecutar aquí"
 }

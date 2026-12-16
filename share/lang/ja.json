@@ -336,5 +336,7 @@
  "which one? [1-%d] ": "どれにしますか? [1-%d] ",
  "▸ %d running": "▸ %d 件実行中",
  "● %s connected": "● %s 接続中",
- "● %s not connected": "● %s 未接続"
+ "● %s not connected": "● %s 未接続",
+ "this Mac has %.0f idle cores": "この Mac の空きコアは %.0f 個だけ",
+ "it failed on %s; running it again here": "%s で失敗しました。ここでもう一度実行します"
 }

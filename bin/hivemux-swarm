@@ -22,7 +22,7 @@ Usage (`hivemux swarm ...` with hivemux installed; `hivemux-swarm ...` works wit
                                   the scheduler (started on demand; install = launchd at login)
 Off for one command: HIVEMUX_SWARM=0.
 """
-import contextlib, errno, fcntl, filecmp, glob, json, os, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import contextlib, errno, fcntl, filecmp, glob, io, json, os, re, select, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
@@ -510,9 +510,10 @@ def listen_here(port, sock):
     return True
 
 
-def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
+def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False, held=None):
     """Run on a worker over the pooled connection; ('exit', code, stats) or ('lost', None, None). quiet_nodir: the
-    worker's "no folder" line is not shown (the job runs here instead).
+    worker's "no folder" line is not shown (the job runs here instead). held: {"out", "err"} buffers the output is
+    kept in instead of shown (a check shows it only when it ended well there).
     풀 연결로 일꾼에서 실행. ('exit', 코드, 통계) 또는 ('lost', None, None). quiet_nodir: 일꾼의 "폴더 없음" 줄을
     보이지 않는다 (작업은 대신 여기서 돈다)."""
     # the job gets this shell's environment, as it would here, with the scheduler's on top
@@ -621,8 +622,8 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False):
                         except ProcessLookupError:
                             pass
 
-    out = Filter(p.stdout, sys.stdout.buffer, placed.get("map"), marks=False)
-    err = Filter(p.stderr, sys.stderr.buffer, placed.get("map"), marks=True)
+    out = Filter(p.stdout, held["out"] if held else sys.stdout.buffer, placed.get("map"), marks=False)
+    err = Filter(p.stderr, held["err"] if held else sys.stderr.buffer, placed.get("map"), marks=True)
     err.on_mark = mark
     if kind == "long" or placed.get("given"):
         threading.Thread(target=replies, daemon=True).start()
@@ -1024,11 +1025,15 @@ def bring_back(placed, root, ch):
 
 
 def cmd_run(argv):
-    on, kind, cmd = None, None, None
+    on, kind, cmd, again = None, None, None, False
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a == "--on":
+        if a == "--again-here":
+            # a check the hook sent: if it fails there it runs again here, and only this Mac's result is shown
+            # 훅이 보낸 검사: 거기서 실패하면 여기서 다시 돌고, 이 Mac 의 결과만 보인다
+            again, i = True, i + 1
+        elif a == "--on":
             on, i = argv[i + 1], i + 2
         elif a == "--kind":
             kind, i = argv[i + 1], i + 2
@@ -1281,7 +1286,23 @@ def cmd_run(argv):
             send_quiet(link, {"op": "done", "exit": rc, "record": False})
             link.close()
             return rc
-        state, code, stats = run_remote(link, placed, run_cmd, kind, root, quiet_nodir=not on or bool(given))
+        held = {"out": io.BytesIO(), "err": io.BytesIO()} if again else None
+        state, code, stats = run_remote(link, placed, run_cmd, kind, root, quiet_nodir=not on or bool(given), held=held)
+        if held is not None and state in ("exit", "lost") and not STOP["sig"]:
+            if state == "lost" or code != 0:
+                # a check that failed there may have failed for the copy (a file or a tool it lacks): its result is
+                # this Mac's / 거기서 실패한 검사는 사본 탓 (없는 파일이나 도구) 일 수 있다: 결과는 이 Mac 의 것으로
+                send_quiet(link, {"op": "lost"} if state == "lost" else
+                           dict(stats or {"exit": code}, op="done", record=bool(stats)))
+                link.close()
+                note(_("it failed on %s; running it again here", placed["node"]))
+                return run_local(cmd)
+            for buf, to in ((held["out"], sys.stdout.buffer), (held["err"], sys.stderr.buffer)):
+                try:
+                    to.write(buf.getvalue())
+                    to.flush()
+                except (BrokenPipeError, ValueError):
+                    pass
         if state == "stale" and not req.get("fresh"):
             # the copy there was not as the scheduler trusted: nothing ran; once more, with the copy synced first
             # 거기 사본이 배정 담당이 믿은 대로가 아니었다: 아무것도 돌지 않았다. 사본을 먼저 맞춰 한 번 더
@@ -2113,13 +2134,14 @@ def background_sent(rest, cwd, root, settings, node):
     return "".join(out) + rest[last:]
 
 
-def parts_sent(cmd, cwd):
+def parts_sent(cmd, cwd, checks=False):
     """The line with each of its commands that is worth a worker's time and can run there sent to the worker its
     folder is given to, by a run in its place; the rest (git, this Mac's sessions, its files, the cds) runs here as
     written and in the same order, so what one part changes here the next one's copy has. A part is one pipeline
     (it and the commands it feeds go together), not in the background, a loop, an if or { }, not $( ) or `` and not
     fed by < or a here-document; the folder it runs in is followed through the line's plain cds, ( ) included. The
-    variables the line set that it uses go with it. (line, [(node, part)]) or None when no part goes.
+    variables the line set that it uses go with it. (line, [(node, part)]) or None when no part goes. checks: only
+    the checks go (tests, type checks, lints: C.check_line), each run again here if it fails there.
     줄의 명령 가운데 일꾼이 할 만하고 거기서 돌 수 있는 것을, 그 폴더를 맡은 일꾼에 그 자리의 run 으로 보낸 줄.
     나머지 (git, 이 Mac 의 세션과 파일, cd) 는 적힌 대로 같은 순서로 여기서 돈다: 한 부분이 여기서 바꾼 것을 다음
     부분의 사본이 가진다. 한 부분은 파이프라인 하나 (그것과 그것이 먹이는 명령은 함께 간다). 뒤에서 돌거나 반복, if,
@@ -2164,9 +2186,13 @@ def parts_sent(cmd, cwd):
         a_ = C.assigned(root) if root else None
         if not a_ or not a_.get("ready") or a_["node"] == C.MASTER_NAME:
             continue
-        if C.kind_of(s, settings) != "short" or C.docker_line(s) or not C.worth_sending(root, s, settings) or \
+        if checks:
+            if not C.check_line(s, at[depth], root):
+                continue
+        elif C.kind_of(s, settings) != "short" or C.docker_line(s) or not C.worth_sending(root, s, settings) or \
                 C.slower_there(root, s, a_["node"]):
             continue
+        flag = " --again-here" if checks else ""
         sets = C.set_before(cmd[:a], s)
         why = C.here_only("".join(x + "; " for _n, x in sets) + s, at[depth], root, settings, node=a_["node"])
         if why:
@@ -2175,11 +2201,11 @@ def parts_sent(cmd, cwd):
             g = C.given_segment(s, at[depth], root, settings, node=a_["node"])
             if not g:
                 continue
-            put = "%s%s run -c %s%s" % (g[0], self_command(), shlex.quote(g[1]), g[2])
+            put = "%s%s run%s -c %s%s" % (g[0], self_command(), flag, shlex.quote(g[1]), g[2])
             what = g[1]
         else:
             carry = "".join('%s="$%s" ' % (n, n) for n, _x in sets)
-            put, what = "%s%s run -c %s" % (carry, self_command(), shlex.quote(s)), s
+            put, what = "%s%s run%s -c %s" % (carry, self_command(), flag, shlex.quote(s)), s
         lead = len(text) - len(text.lstrip())
         out += [cmd[last:a + lead], put]
         last = a + lead + len(s)
@@ -2264,6 +2290,14 @@ def decide(data):
                                  start_new_session=True)
             except OSError:
                 pass
+        home = C.build_home(root)
+        if C.load_config()["master"].get("send", "checks") == "checks" and not C.docker_line(cmd) and \
+                not (home and home["node"] != C.MASTER_NAME and not home.get("gone")):
+            # only checks go (tests, type checks, lints), and only when this Mac is busy; every other line runs here
+            # as written. The rest below is the older way, kept for `send = "lines"` and Docker
+            # 검사만 간다 (테스트, 타입 검사, 린트). 이 Mac 이 바쁠 때만. 다른 줄은 모두 적힌 대로 여기서 돈다. 아래는 예전
+            # 방식: `send = "lines"` 와 Docker 를 위해 남겨 둔다
+            return checks_sent(ti, cmd, cwd, data)
         if a and a.get("ready") and C.kind_of(rest, s2) != "docker" and not C.light_line(rest):
             # a line that runs a program; looks at and small edits of files stay here, where the files are
             # 프로그램을 돌리는 줄. 파일 보기와 작은 고치기는 파일이 있는 여기 남는다
@@ -2393,6 +2427,25 @@ def decide(data):
         return None
     return answer(ti, cmd, cwd, data, "%s\n__swarm_rc=$?; [ \"$__swarm_rc\" != 0 ] || %s built --cwd %s -c %s >/dev/null "
                   "2>&1; (exit \"$__swarm_rc\")" % (cmd, self_command(), shlex.quote(os.path.realpath(cwd)), shlex.quote(cmd)))
+
+
+def checks_sent(ti, cmd, cwd, data):
+    """The hook's answer for a line whose checks (C.check_line) are worth a worker now, or None: it runs here.
+    검사 (C.check_line) 를 지금 일꾼에 보낼 만한 줄의 훅 답. 아니면 None: 여기서 돈다."""
+    if C.denied_by_rules(cmd, cwd):
+        return None
+    ps = parts_sent(cmd, cwd, checks=True)
+    if not ps:
+        return None
+    what = " / ".join(x[1][:40] for x in ps[1])
+    busy = C.busy_here()
+    if not busy:
+        free = C.free_cores()
+        C.hook_log("checks run here (%s): %s" % (
+            "%.0f cores idle" % free if free is not None else "this Mac not measured lately", what))
+        return None
+    C.hook_log("checks go to %s (%s): %s" % (", ".join(dict.fromkeys(x[0] for x in ps[1])), busy, what))
+    return answer(ti, cmd, cwd, data, ps[0])
 
 
 def answer(ti, cmd, cwd, data, line):

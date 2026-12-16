@@ -54,7 +54,7 @@ echo "== setup ($T)"
 # beacon files under $T instead of ~/.config and no login item; its own beacon port
 # 알림 파일은 ~/.config 대신 $T 아래, 로그인 항목 없음, 알림 포트도 따로
 export HIVEMUX_SWARM_TEST_BEACON_DIR="$T/beacon"
-mkdir -p "$T/home/config" && printf '[master]\nbeacon_port = 47399\n\n[assign]\nauto = false\n' > "$T/home/config/config.toml"
+mkdir -p "$T/home/config" && printf '[master]\nbeacon_port = 47399\nsend = "lines"\n\n[assign]\nauto = false\n' > "$T/home/config/config.toml"
 # an upload cut short earlier left half an agent on pc2 / 앞서 끊긴 전송이 pc2 에 에이전트 반쪽을 남겼다
 AR=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(C.agent_remote({}), len(C.agent_body()))' "$HERE/../lib")
 mkdir -p "$(dirname "$T/home_1/${AR% *}")" && head -c 1000 "$HERE/../agent/hivemux-swarm-agent" > "$T/home_1/${AR% *}"
@@ -598,6 +598,51 @@ check "  ...a failed one is kept with its exit code (short: it stays); an interr
   "[ -z \"\$o1\$o2\$o3\" ] && [ \"\$(rows 'python3 src/u.py')\" = \"[('master', 0.5, 2)]\" ] && [ \"\$(rows 'python3 src/v.py')\" = '[]' ] && [ \"\$(rows 'x')\" = '[]' ]"
 HOME="$FH" env -u CLAUDE_CONFIG_DIR "$S" hook uninstall >/dev/null 2>&1
 check "hook: a leading cd stays here, the rest goes" "onlyheavy \"\$o4\" 'cd src && ' \"'node home.js 2>&1 | tail -1'\""
+# checks only (send = "checks", the default): of a line only its tests, type checks and lints go, and only when this
+# Mac has few idle cores; everything else runs here as written. A check that fails there runs again here
+# 검사만 (send = "checks", 기본값): 줄에서 테스트, 타입 검사, 린트만, 그것도 이 Mac 의 노는 코어가 적을 때만 간다. 나머지는
+# 모두 적힌 대로 여기서. 거기서 실패한 검사는 여기서 다시 돈다
+sed -i '' 's/^send = "lines"/send = "checks"/' "$T/home/config/config.toml"
+c1=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx vitest run src 2>&1 | tail -3; git status; ls')
+c2=$(HIVEMUX_SWARM_TEST_FREE=99 ah 'npx vitest run src 2>&1 | tail -3; git status; ls')
+c3=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'node src/home.js'); c4=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx vitest run -u')
+c5=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'cd src && npx tsc --noEmit')
+check "checks: a busy Mac sends a line's test run only; git and looks stay, in order" \
+  "echo \"\$c1\" | grep -q \"run --again-here -c 'npx vitest run src 2>&1 | tail -3'; git status; ls\""
+check "  ...with idle cores here it runs here; a program not a check, or a check that writes (-u), always does" \
+  "[ -z \"\$c2\$c3\$c4\" ]"
+check "  ...a cd before it is followed" "echo \"\$c5\" | grep -q \"cd src && .*run --again-here -c 'npx tsc --noEmit'\""
+cat > "$T/checks.py" <<'PYEOF'
+import json, os, sys
+sys.path.insert(0, sys.argv[1]); import swarm_common as C
+d = sys.argv[2]
+with open(os.path.join(d, "package.json"), "w") as f:
+    json.dump({"scripts": {"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json", "test": "vitest run",
+                           "lint:all": "npm run fmt && eslint src", "fmt": "prettier --check .", "build": "vite build",
+                           "both": "vitest run && vite build", "fix": "eslint src --fix", "piped": "vitest run | tee x"}}, f)
+want = {"npm run check": "svelte-check", "npm test": "vitest", "npm test -- src/a.test.ts": "vitest",
+        "npm test -- -u": None, "npm run lint:all": "prettier", "npm run build": None, "npm run both": None,
+        "npm run fix": None, "npm run piped": None, "npx tsc --noEmit": "tsc", "npx tsc": None,
+        "npx prettier --write .": None, "timeout 600 npx vitest run": "vitest", "CI=1 pnpm vitest run": "vitest",
+        "npx eslint src": "eslint", "npx eslint src --fix": None, "vitest run < in": None, "./vitest run": None,
+        "git status": None, "npx svelte-check --watch": None}
+bad = {c: (C.check_line(c, d, d), w) for c, w in want.items() if C.check_line(c, d, d) != w}
+os.remove(os.path.join(d, "package.json"))
+print(bad or "")
+sys.exit(1 if bad else 0)
+PYEOF
+mkdir -p "$T/chk"
+check "  ...a check is known by its tool, through npx, wrappers and package.json scripts made only of checks" \
+  "python3 $T/checks.py $HERE/../lib $T/chk"
+printf 'console.log("home=" + process.env.HOME + " arg=again"); process.exit(/home_1$/.test(process.env.HOME) ? 3 : 0);\n' > src/fails.js
+git add -A >/dev/null 2>&1
+out=$("$S" run --on pc2 --again-here -c 'node src/fails.js' 2>&1); rc=$?
+check "  ...one that fails there runs again here, and only this Mac's output is shown" \
+  "[ $rc = 0 ] && echo \"\$out\" | grep -q 'arg=again' && ! echo \"\$out\" | grep -q \"home=$T/home_1\" && echo \"\$out\" | grep -q 'failed on pc2'"
+echo "$out" | grep -q 'failed on pc2' || echo "  (it said: $(echo "$out" | head -4 | tr '\n' '|'))"
+out=$("$S" run --again-here -c 'node src/home.js once' 2>&1); rc=$?
+check "  ...one that ends well there shows its output once" "[ $rc = 0 ] && [ \"\$(echo \"\$out\" | grep -c \"home=$T/home_1 arg=once\")\" = 1 ]"
+sed -i '' 's/^send = "checks"/send = "lines"/' "$T/home/config/config.toml"
 o1=$(ah 'for s in a b; do node src/home.js $s > /dev/null; done'); o2=$(ah 'for i in $(seq 1 3); do [ -e f ] && break; sleep 1; done; tail -1 f')
 check "hook: a loop that runs a program goes whole; one that waits for a file stays" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
 out=$("$S" run -c 'node src/home.js' 2>&1)

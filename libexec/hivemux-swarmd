@@ -244,8 +244,11 @@ class Master(Node):
                         break
                     try:
                         self.measured(json.loads(line))
+                        # the hook reads how busy this Mac is from here / 훅이 이 Mac 이 얼마나 바쁜지 여기서 읽는다
+                        C.write_json(C.CPU, {"busy": self.m.get("cpu_busy"), "cores": self.m.get("cores"),
+                                             "t": self.m["t"]})
                         self.d.kick()
-                    except (ValueError, AttributeError):
+                    except (ValueError, AttributeError, OSError):
                         pass
             except Exception as e:
                 log("master watch:", e)

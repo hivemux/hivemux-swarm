@@ -336,5 +336,7 @@
  "which one? [1-%d] ": "어느 것인가요? [1-%d] ",
  "▸ %d running": "▸ %d개 실행 중",
  "● %s connected": "● %s 연결됨",
- "● %s not connected": "● %s 연결 안 됨"
+ "● %s not connected": "● %s 연결 안 됨",
+ "this Mac has %.0f idle cores": "이 Mac 의 노는 코어가 %.0f개뿐",
+ "it failed on %s; running it again here": "%s 에서 실패했습니다. 여기서 다시 돌립니다"
 }
