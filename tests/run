@@ -1183,6 +1183,20 @@ sys.exit(not ok)
 EOF
 check "a line starting with timeout runs on a worker that has no timeout command: the limit is dropped, the exit code kept" \
   "python3 $T/to.py $HERE/../agent/hivemux-swarm-agent"
+cat > "$T/cr.py" <<'PY'
+b = load("hs", sys.argv[1])
+def nd(name, cap, used, ready="ready"):
+    return {"name": name, "connected": True, "m": {"cores": cap}, "ready": {"/p": ready}, "jobs": [], "cpu_cap": cap,
+            "cpu_used": used, "mem_cap": 16, "mem_used": 1}
+busy = nd("a", 10, 9.1)
+ok = (b.crowded(busy, {"nodes": [busy, nd("b", 11, 0.9)]}, "/p")
+      and not b.crowded(busy, {"nodes": [busy, nd("b", 11, 0.9, "preparing")]}, "/p")
+      and not b.crowded(busy, {"nodes": [busy, nd("b", 10, 7.5)]}, "/p")
+      and not b.crowded(nd("a", 10, 5), {"nodes": [nd("b", 11, 0)]}, "/p"))
+sys.exit(not ok)
+PY
+check "a folder's worker that is mostly used hands a line over when another with its copy has 3 cores more free" \
+  "py \"\$(cat $T/cr.py)\" $S"
 check "this copy knows its release" "py 'import swarm_common as C; sys.exit(not C.own_version())'"
 check "a [ inside a quoted TOML value keeps the rest of the file" \
   "py 'import swarm_common as C; sys.exit([w[\"name\"] for w in C.parse_toml(open(sys.argv[1]).read())[\"worker\"]] != [\"a\", \"b\"])' $T/toml.txt"

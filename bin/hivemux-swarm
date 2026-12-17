@@ -1122,6 +1122,8 @@ def cmd_run(argv):
                 # its worker is full now: wherever the scheduler finds room, not a wait for it
                 # 맡은 일꾼이 지금 꽉 찼다: 기다리지 않고 배정 담당이 자리를 찾는 곳으로
                 on = None
+            elif crowded(n, st, root):
+                on = None
         if not given:
             rc = run_local(cmd)
             if rc == 0 and not STOP["sig"]:
@@ -1835,6 +1837,26 @@ def cmd_on(argv, on=True):
     C.write_json(C.PROJECTS, reg)
     print("%s: %s" % (d, _("commands go to the swarm") if on else _("commands stay here")))
     return 0
+
+
+def crowded(n, st, root):
+    """True when the worker a folder is given to is mostly used (under a quarter of its cores free) while another
+    connected worker that already has root's copy ready has at least 3 cores more free: the line goes where the
+    scheduler finds room, as when the worker is full. The folder stays given to the first.
+    폴더를 맡은 일꾼이 거의 찼는데 (빈 코어 4분의 1 미만) 이 폴더의 사본이 준비된 다른 일꾼이 3코어 이상 더 비었으면
+    배정 담당이 자리를 찾는 곳으로 간다. 폴더는 처음 일꾼에 맡긴 채로 둔다."""
+    cap = n.get("cpu_cap") or 0
+    free = cap - n.get("cpu_used", 0)
+    if not cap or free >= cap / 4.0:
+        return False
+    for o in (st or {}).get("nodes") or []:
+        if o.get("master") or o["name"] == n["name"] or node_state(o)[0] == "bad" or \
+                (o.get("ready") or {}).get(root) != "ready":
+            continue
+        if (o.get("cpu_cap") or 0) - o.get("cpu_used", 0) >= free + 3 and \
+                o.get("mem_cap", 0) - o.get("mem_used", 0) >= 1:
+            return True
+    return False
 
 
 def pick_worker(st, root, names):
