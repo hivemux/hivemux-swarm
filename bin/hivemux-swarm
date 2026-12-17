@@ -2574,6 +2574,12 @@ def stays_log(cmd, why):
     검사처럼 보이는 줄이 이 Mac 이 바쁠 때 여기 남았다: 샌 곳이 로그에 보이도록 이유를 적는다."""
     if CHECKISH.search(cmd) and C.busy_here():
         C.hook_log("check stays here (%s): %s" % (why, cmd[:80]))
+        try:   # the whole line, to see what really stays (kept short: 300 lines) / 줄 전체: 무엇이 남는지 보려고
+            f = os.path.join(C.DATA, "stays.jsonl")
+            old = open(f).read().splitlines()[-299:] if os.path.exists(f) else []
+            open(f, "w").write("\n".join(old + [json.dumps({"t": time.time(), "why": why, "cmd": cmd[:1500]})]) + "\n")
+        except OSError:
+            pass
 
 
 def checks_sent(ti, cmd, cwd, data):
