@@ -2076,6 +2076,14 @@ PY
 )
 check "every language has every line, with the same placeholders" "[ \"\$langs\" = ok ] || { echo \"\$langs\"; false; }"
 
+echo "== a worktree hivemux made itself is on without its checkout listed"
+MW="$T/mw"; mkdir -p "$MW/main" "$MW/managed" && git -C "$MW/main" init -q && git -C "$MW/main" -c user.name=t -c user.email=t@t commit -q --allow-empty -m i
+git -C "$MW/main" worktree add -q "$MW/managed/wt" 2>/dev/null; git -C "$MW/main" worktree add -q "$MW/other-wt" 2>/dev/null
+pw() { HIVEMUX_WORKTREES_DIR="$MW/managed" python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(C.project_of(sys.argv[2])[0] or "none")' "$HERE/../lib" "$1"; }
+check "a worktree in hivemux's worktrees folder is a project, its checkout not listed" "[ \"\$(pw $MW/managed/wt)\" = \"\$(cd $MW/managed/wt && pwd -P)\" ]"
+check "  ...a worktree elsewhere is not" "[ \"\$(pw $MW/other-wt)\" = none ]"
+check "  ...nor is the checkout itself" "[ \"\$(pw $MW/main)\" = none ]"
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

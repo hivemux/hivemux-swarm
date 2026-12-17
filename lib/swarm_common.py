@@ -350,6 +350,17 @@ def _off(path, reg):
     return any(path == off or path.startswith(off.rstrip("/") + "/") for off in reg.get("off", []))
 
 
+def managed_worktrees():
+    """Where `hivemux worktree add` puts worktrees (HIVEMUX_WORKTREES_DIR moves it, for tests).
+    `hivemux worktree add` 가 워크트리를 두는 곳 (HIVEMUX_WORKTREES_DIR 로 옮긴다. 시험용)."""
+    return os.path.realpath(os.environ.get("HIVEMUX_WORKTREES_DIR") or
+                            os.path.expanduser("~/.local/share/hivemux/worktrees"))
+
+
+def under(path, top):
+    return path == top or path.startswith(top.rstrip("/") + "/")
+
+
 def _project_up(d, reg):
     """The nearest folder from d up that is on (a .hivemux-swarm.toml, or listed by `on`), and its settings.
     d 에서 위로 가장 가까운 켜진 폴더 (.hivemux-swarm.toml, 또는 `on` 으로 등록) 와 그 설정."""
@@ -415,7 +426,11 @@ def project_where(cwd):
             return None, {}, None
         outer, settings = _project_up(main, reg)
         if not outer:
-            return None, {}, None
+            # a worktree hivemux made itself (`hivemux worktree add`) is on without its checkout being listed
+            # hivemux 가 만든 워크트리 (`hivemux worktree add`) 는 본 체크아웃을 등록하지 않아도 켜진다
+            if not under(d, managed_worktrees()):
+                return None, {}, None
+            outer, settings = main, read_toml(os.path.join(main, PROJECT_FILE))
         root = d
     # worktrees inside, each the root of what lies in it; in a folder outside git, any checkout inside
     # 안의 워크트리: 저마다 그 안의 루트. git 밖 폴더 안이면 어느 체크아웃이든

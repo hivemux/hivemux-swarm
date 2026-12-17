@@ -2350,6 +2350,7 @@ def decide(data):
         return None
     root, settings = C.project_of(cwd)
     if not root:
+        stays_log(cmd, "this folder is not in a project swarm sends out: " + cwd)
         return None
     if "HIVEMUX_SWARM=0" not in cmd:
         # a folder given to a worker (or kept here): every line goes there unless it can only run here, a leading cd
@@ -2507,13 +2508,25 @@ def decide(data):
                   "2>&1; (exit \"$__swarm_rc\")" % (cmd, self_command(), shlex.quote(os.path.realpath(cwd)), shlex.quote(cmd)))
 
 
+CHECKISH = re.compile(r"\b(vitest|svelte-check|tsc|eslint|prettier|jest|pytest|npm (run )?(test|check|lint)\w*|npx)\b")
+
+
+def stays_log(cmd, why):
+    """A line that looks like a check, met while this Mac is busy and left here: say why, so a leak is seen in the log.
+    검사처럼 보이는 줄이 이 Mac 이 바쁠 때 여기 남았다: 샌 곳이 로그에 보이도록 이유를 적는다."""
+    if CHECKISH.search(cmd) and C.busy_here():
+        C.hook_log("check stays here (%s): %s" % (why, cmd[:80]))
+
+
 def checks_sent(ti, cmd, cwd, data):
     """The hook's answer for a line whose checks (C.check_line) are worth a worker now, or None: it runs here.
     검사 (C.check_line) 를 지금 일꾼에 보낼 만한 줄의 훅 답. 아니면 None: 여기서 돈다."""
     if C.denied_by_rules(cmd, cwd):
+        stays_log(cmd, "the permission rules do not allow the rewritten line")
         return None
     ps = parts_sent(cmd, cwd, checks=True)
     if not ps:
+        stays_log(cmd, "no check in it can go: in the background, in a loop or a script, fed by <, or its copy is not ready")
         return None
     what = " / ".join(x[1][:40] for x in ps[1])
     busy = C.busy_here()
