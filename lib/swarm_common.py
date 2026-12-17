@@ -2701,7 +2701,7 @@ def unwrapped(words):
     while w and w[0] in ("timeout", "gtimeout", "env", "nice", "nohup", "time", "command", "exec", "caffeinate"):
         first, w = w[0], w[1:]
         while w and w[0].startswith("-") and w[0] != "--":
-            takes = (first, w[0]) in (("timeout", "-s"), ("timeout", "-k"), ("gtimeout", "-s"), ("gtimeout", "-k"), ("nice", "-n"), ("env", "-u"),
+            takes = (first, w[0]) in (("timeout", "-s"), ("timeout", "-k"), ("timeout", "--signal"), ("timeout", "--kill-after"), ("gtimeout", "-s"), ("gtimeout", "-k"), ("gtimeout", "--signal"), ("gtimeout", "--kill-after"), ("nice", "-n"), ("env", "-u"),
                                       ("env", "-C"), ("caffeinate", "-t"), ("caffeinate", "-w"))
             w = w[2:] if takes else w[1:]
         if w[:1] == ["--"]:

@@ -123,7 +123,7 @@ def front_path(extra=None):
 
 TIMEOUT_FALLBACK = (
     "command -v timeout >/dev/null 2>&1 || timeout() {\n"
-    "  while :; do case \"$1\" in -s|-k) shift 2;; --) shift; break;; -*) shift;; *) break;; esac; done\n"
+    "  while :; do case \"$1\" in -s|-k|--signal|--kill-after) shift 2;; --) shift; break;; -*) shift;; *) break;; esac; done\n"
     "  shift; \"$@\"\n"
     "}\n"
     "command -v gtimeout >/dev/null 2>&1 || gtimeout() { timeout \"$@\"; }\n")
