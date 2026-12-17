@@ -1123,6 +1123,8 @@ def cmd_run(argv):
                 # 맡은 일꾼이 지금 꽉 찼다: 기다리지 않고 배정 담당이 자리를 찾는 곳으로
                 on = None
             elif crowded(n, st, root):
+                C.hook_log("spill: %s has %d of %d cores free, this line goes where the scheduler finds room" %
+                           (a["node"], n["cpu_cap"] - n.get("cpu_used", 0), n["cpu_cap"]))
                 on = None
         if not given:
             rc = run_local(cmd)
