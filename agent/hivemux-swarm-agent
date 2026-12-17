@@ -121,6 +121,13 @@ def front_path(extra=None):
             for b in BREW_PREFIXES] + EXTRA_PATH
 
 
+TIMEOUT_FALLBACK = (
+    "command -v timeout >/dev/null 2>&1 || timeout() {\n"
+    "  while :; do case \"$1\" in -s|-k) shift 2;; --) shift; break;; -*) shift;; *) break;; esac; done\n"
+    "  shift; \"$@\"\n"
+    "}\n")
+
+
 def shell_argv(cmd, front):
     """A login shell running cmd with front back before PATH once the profile ran: macOS's path_helper puts
     /usr/bin first again, and Apple's python3 or the java stub would win over the tools the probe found.
@@ -129,7 +136,12 @@ def shell_argv(cmd, front):
     sh = login_shell()
     if os.path.basename(sh) not in POSIX_SHELLS:
         sh = "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh"   # Claude's commands are POSIX shell
-    return [sh, "-lc", "PATH=%s:\"$PATH\"; export PATH\n%s" % (shlex.quote(":".join(front)), cmd)]
+    pre = "PATH=%s:\"$PATH\"; export PATH\n" % shlex.quote(":".join(front))
+    if re.search(r"\btimeout\b", cmd):
+        # no timeout command here (macOS): run the rest without the limit instead of failing with 127
+        # 여기에 timeout 명령이 없으면 (macOS) 127 로 실패하지 않고 제한 없이 나머지를 돌린다
+        pre += TIMEOUT_FALLBACK
+    return [sh, "-lc", pre + cmd]
 
 
 LOGIN_ENV = os.path.join(STATE, "login-env.json")

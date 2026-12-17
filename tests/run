@@ -1169,6 +1169,20 @@ EOF
 out=$(HOME="$T/lp" SHELL=/bin/zsh env -u ZDOTDIR python3 "$T/lp.py" "$HERE/../agent/hivemux-swarm-agent" 2>&1)
 check "a job runs in the login profile's environment, read once (what it sets only when unset keeps the job's value); a line naming a function of it gets the profile itself; an edit is read again" \
   "[ \"\$out\" = ok ] || { echo \"\$out\"; false; }"
+cat > "$T/to.py" <<'EOF'
+import importlib.machinery, subprocess, sys
+A = importlib.machinery.SourceFileLoader("agent", sys.argv[1]).load_module()
+A.TIMEOUT_FALLBACK = A.TIMEOUT_FALLBACK.replace("command -v timeout ", "command -v timeout_none ")
+def run(cmd):
+    a = A.shell_argv(cmd, [])
+    r = subprocess.run(["/bin/sh", "-c", a[2]], capture_output=True, text=True)
+    return r.returncode, r.stdout.strip()
+ok = run("timeout 550 echo hi") == (0, "hi") and run("timeout -s KILL 5 sh -c 'exit 3'")[0] == 3 and \
+    "timeout()" not in A.shell_argv("echo hi", [])[2]
+sys.exit(not ok)
+EOF
+check "a line starting with timeout runs on a worker that has no timeout command: the limit is dropped, the exit code kept" \
+  "python3 $T/to.py $HERE/../agent/hivemux-swarm-agent"
 check "this copy knows its release" "py 'import swarm_common as C; sys.exit(not C.own_version())'"
 check "a [ inside a quoted TOML value keeps the rest of the file" \
   "py 'import swarm_common as C; sys.exit([w[\"name\"] for w in C.parse_toml(open(sys.argv[1]).read())[\"worker\"]] != [\"a\", \"b\"])' $T/toml.txt"
