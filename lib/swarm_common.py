@@ -195,7 +195,10 @@ DEFAULTS = {
                # what the hook sends: "checks" (tests, type checks, lints, when this Mac is busy) or "lines" (the
                # older way: every line of a folder given to a worker that can run there)
                # 훅이 보내는 것: "checks" (이 Mac 이 바쁠 때 테스트, 타입 검사, 린트) 또는 "lines" (예전 방식)
-               "send": "checks"},
+               "send": "checks",
+               # shims = true: a check inside a script (npx, npm run check) is sent too, by shims first on PATH
+               # shims = true: 스크립트 안의 검사 (npx, npm run check) 도 PATH 앞의 shim 으로 보낸다
+               "shims": False},
     "limits": {"min_disk_gb": 10, "sessions_per_conn": 8, "max_conns": 6, "start_conns": 2, "queue_wait_s": 10,
                "copy_keep_days": 14, "stale_s": 10, "answer_s": 1.0},
     "install": {"mode": "on-demand"},

@@ -2320,6 +2320,60 @@ def cmd_took(_argv):
     return 0
 
 
+SHIM_ENV = re.compile(r"^(NODE_OPTIONS|NODE_ENV|CI|TZ|FORCE_COLOR|NO_COLOR|VITEST\w*|VITE_\w*|PUBLIC_\w*|TEST_\w*|E2E_\w*)$")
+SCRIPTISH = re.compile(r"(^|[;&|(]\s*|\n\s*)(bash|sh|zsh|nohup|setsid|source|exec|env|time)\s|\./\S|\.sh\b")
+
+
+def shims_dir():
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "share", "shims")
+
+
+def cmd_shim(argv):
+    """npx / npm met on PATH (the shims): a check goes to a worker when this Mac is busy, else, and on any doubt, the
+    real tool runs as it would have. Never returns. / PATH 에서 만난 npx / npm: 검사는 이 Mac 이 바쁠 때 일꾼으로, 아니면
+    그리고 조금이라도 의심되면 진짜 도구가 평소처럼 돈다. 돌아오지 않는다."""
+    tool, args = argv[0], argv[1:]
+    try:
+        cwd = os.getcwd()
+        cmd = " ".join(shlex.quote(x) for x in argv)
+        root, settings = C.project_of(cwd)
+        if os.environ.get("HIVEMUX_SWARM") != "0" and root and C.load_config()["worker"] and \
+                C.load_config()["master"].get("shims") and C.load_config()["master"].get("send", "checks") == "checks" and \
+                C.check_line(cmd, cwd, root) and C.busy_here() and not C.denied_by_rules(cmd, cwd):
+            env = "".join("%s=%s " % (k, shlex.quote(v)) for k, v in sorted(os.environ.items()) if SHIM_ENV.match(k))
+            ps = parts_sent(env + cmd, cwd, checks=True)
+            if ps:
+                C.hook_log("a shimmed check goes to %s (%s): %s" % (
+                    ", ".join(dict.fromkeys(x[0] for x in ps[1])), C.busy_here(), cmd[:80]))
+                os.execv("/bin/sh", ["sh", "-c", ps[0]])
+            C.hook_log("a shimmed check stays here (no worker holds its copy yet): %s" % cmd[:80])
+    except Exception as e:   # any doubt: the real tool / 조금이라도 의심되면: 진짜 도구
+        try:
+            C.hook_log("shim: %s: %s" % (type(e).__name__, e))
+        except Exception:
+            pass
+    os.execvp(tool, [tool] + args)
+
+
+def shim_path(data):
+    """The hook's answer for a script line that no other rule took: it runs with the shims first on PATH, so a check
+    inside it meets cmd_shim. None when shims are off, this Mac has room, or the line is no script.
+    다른 규칙이 맡지 않은 스크립트 줄에 대한 훅의 답: 줄은 shim 을 PATH 맨 앞에 두고 돈다. 안의 검사가 cmd_shim 을 만난다."""
+    if data.get("tool_name") != "Bash" or os.environ.get("HIVEMUX_SWARM") == "0":
+        return None
+    ti = data.get("tool_input") or {}
+    cmd = (ti.get("command") or "").strip()
+    cwd = data.get("cwd") or os.getcwd()
+    if not cmd or "HIVEMUX_SWARM=0" in cmd or "hivemux-swarm/share/shims" in cmd or not SCRIPTISH.search(cmd):
+        return None
+    cfg = C.load_config()
+    if not cfg["worker"] or not cfg["master"].get("shims") or cfg["master"].get("send", "checks") != "checks":
+        return None
+    if not C.project_of(cwd)[0] or not C.busy_here() or C.denied_by_rules(cmd, cwd):
+        return None
+    return answer(ti, cmd, cwd, data, 'export PATH=%s:"$PATH"\n%s' % (shlex.quote(shims_dir()), cmd))
+
+
 def cmd_hook(argv):
     if argv and argv[0] in ("install", "uninstall", "status"):
         return hook_settings(argv[0])
@@ -2327,7 +2381,7 @@ def cmd_hook(argv):
         data = json.load(sys.stdin)
     except ValueError:
         return 0
-    out = decide(data)
+    out = decide(data) or shim_path(data)
     if out:
         _print(json.dumps(out))   # as it is: no rewording of the command / 그대로: 명령의 말을 바꾸지 않는다
     return 0
@@ -2673,7 +2727,7 @@ def main(argv):
         return 0
     cmd, rest = argv[0], argv[1:]
     table = {"run": cmd_run, "add": cmd_add, "remove": cmd_remove, "status": cmd_status, "doctor": cmd_doctor,
-             "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook, "took": cmd_took,
+             "on": cmd_on, "off": lambda a: cmd_on(a, on=False), "install": cmd_install, "hook": cmd_hook, "shim": cmd_shim, "took": cmd_took,
              "daemon": cmd_daemon, "join": join, "built": cmd_built, "menu": cmd_menu,
              "office": cmd_office, "assign": cmd_assign}
     if cmd not in table:

@@ -1,0 +1,15 @@
+#!/bin/sh
+# hivemux swarm shim: a check (npx vitest, ...) met while this Mac is busy goes to a worker; anything else, or any doubt,
+# runs the real tool at once. Only on PATH when `[master] shims = true` and the hook put it there.
+# hivemux swarm shim: 이 Mac 이 바쁠 때 만난 검사는 일꾼으로 간다. 그 밖의 것, 또는 조금이라도 의심되면 진짜 도구를 바로 돌린다.
+me=$(basename "$0"); here=$(cd "$(dirname "$0")" && pwd)
+# PATH without this folder, however it is spelled (../ and links): else the real-tool lookup finds this shim again
+np=; oldifs=$IFS; IFS=:
+for d in $PATH; do [ "$(cd "$d" 2>/dev/null && pwd)" = "$here" ] || np="${np:+$np:}$d"; done
+IFS=$oldifs; PATH=$np; export PATH
+if [ "${HIVEMUX_SWARM:-}" != 0 ] && [ -z "${HIVEMUX_SWARM_SHIM:-}" ]; then
+  case "$me $1" in
+    "npx "*|"npm test"|"npm t"|"npm run"|"npm exec") HIVEMUX_SWARM_SHIM=1 exec "$here/../../bin/hivemux-swarm" shim "$me" "$@" ;;
+  esac
+fi
+exec "$me" "$@"
