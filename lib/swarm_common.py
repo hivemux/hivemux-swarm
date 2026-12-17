@@ -2698,15 +2698,15 @@ def unwrapped(words):
         w = ([w[0].lstrip("({")] if w[0].lstrip("({") else []) + w[1:]   # (node x) / (A=1 node x)
     while w and re.match(r"^[A-Za-z_]\w*=", w[0]):
         w = w[1:]
-    while w and w[0] in ("timeout", "env", "nice", "nohup", "time", "command", "exec", "caffeinate"):
+    while w and w[0] in ("timeout", "gtimeout", "env", "nice", "nohup", "time", "command", "exec", "caffeinate"):
         first, w = w[0], w[1:]
         while w and w[0].startswith("-") and w[0] != "--":
-            takes = (first, w[0]) in (("timeout", "-s"), ("timeout", "-k"), ("nice", "-n"), ("env", "-u"),
+            takes = (first, w[0]) in (("timeout", "-s"), ("timeout", "-k"), ("gtimeout", "-s"), ("gtimeout", "-k"), ("nice", "-n"), ("env", "-u"),
                                       ("env", "-C"), ("caffeinate", "-t"), ("caffeinate", "-w"))
             w = w[2:] if takes else w[1:]
         if w[:1] == ["--"]:
             w = w[1:]
-        if first == "timeout" and w:
+        if first in ("timeout", "gtimeout") and w:
             w = w[1:]   # the duration / 시간
         while w and re.match(r"^[A-Za-z_]\w*=", w[0]):
             w = w[1:]

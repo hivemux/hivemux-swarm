@@ -125,7 +125,8 @@ TIMEOUT_FALLBACK = (
     "command -v timeout >/dev/null 2>&1 || timeout() {\n"
     "  while :; do case \"$1\" in -s|-k) shift 2;; --) shift; break;; -*) shift;; *) break;; esac; done\n"
     "  shift; \"$@\"\n"
-    "}\n")
+    "}\n"
+    "command -v gtimeout >/dev/null 2>&1 || gtimeout() { timeout \"$@\"; }\n")
 
 
 def shell_argv(cmd, front):
@@ -137,7 +138,7 @@ def shell_argv(cmd, front):
     if os.path.basename(sh) not in POSIX_SHELLS:
         sh = "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh"   # Claude's commands are POSIX shell
     pre = "PATH=%s:\"$PATH\"; export PATH\n" % shlex.quote(":".join(front))
-    if re.search(r"\btimeout\b", cmd):
+    if re.search(r"\bg?timeout\b", cmd):
         # no timeout command here (macOS): run the rest without the limit instead of failing with 127
         # 여기에 timeout 명령이 없으면 (macOS) 127 로 실패하지 않고 제한 없이 나머지를 돌린다
         pre += TIMEOUT_FALLBACK
