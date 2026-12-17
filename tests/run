@@ -503,6 +503,13 @@ check "  ...and one given to claude with --settings" "[ -z \"\$out\" ]"
 out=$(printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" sh -c '"$0" hook; true' "$S" \
   --disallowedTools Edit 'Bash(npm test:*)')
 check "  ...and one given with --disallowedTools" "[ -z \"\$out\" ]"
+out=$(HOME="$FH" python3 -c '
+import sys; sys.path.insert(0, sys.argv[1] + "/lib")
+import swarm_common as C
+C._claude_flags = lambda: ({}, None, ["Workflow", "Edit"])
+print(C.denied_by_rules("cd /x; X=$(echo 1); npx vitest run", sys.argv[2]), C.denied_by_rules("npm test", sys.argv[2]))
+' "$(dirname "$(dirname "$S")")" "$P")
+check "  ...while a deny rule of another tool does not hold back a complex line" "[ \"\$out\" = 'False False' ]"
 mkdir -p "$T/rel dir" && echo '{"permissions":{"deny":["Bash(npm test)"]}}' > "$T/rel dir/team.json"
 out=$(cd "$T/rel dir" && printf "%s" "$NT" | env -u CLAUDE_PROJECT_DIR -u CLAUDE_CONFIG_DIR HOME="$FH" sh -c '"$0" hook; true' \
   "$S" --settings ./team.json)

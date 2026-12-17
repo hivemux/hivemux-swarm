@@ -1877,7 +1877,8 @@ def denied_by_rules(cmd, cwd):
         return True
     # ask rules too: the rewritten line would no longer match them, and the user would not be asked
     # 확인 규칙도: 바꾼 줄은 그 규칙에 맞지 않아 사용자에게 묻지 않게 된다
-    stop = rules["deny"] + rules["ask"]
+    # only Bash rules matter: a deny of Workflow or Edit says nothing about a command line
+    stop = [r for r in rules["deny"] + rules["ask"] if r == "Bash" or r.startswith("Bash(")]
     if not stop:
         return False
     parts = plain_parts(cmd)
