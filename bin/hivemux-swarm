@@ -2572,7 +2572,8 @@ CHECKISH = re.compile(r"\b(vitest|svelte-check|tsc|eslint|prettier|jest|pytest|n
 def stays_log(cmd, why):
     """A line that looks like a check, met while this Mac is busy and left here: say why, so a leak is seen in the log.
     검사처럼 보이는 줄이 이 Mac 이 바쁠 때 여기 남았다: 샌 곳이 로그에 보이도록 이유를 적는다."""
-    if CHECKISH.search(cmd) and C.busy_here():
+    if CHECKISH.search(cmd) and C.busy_here() and not (SCRIPTISH.search(cmd) and C.load_config()["master"].get("shims")):
+        # (a script line with the shims on is not left: its checks meet the shims, which log their own way)
         C.hook_log("check stays here (%s): %s" % (why, cmd[:80]))
         try:   # the whole line, to see what really stays (kept short: 300 lines) / 줄 전체: 무엇이 남는지 보려고
             f = os.path.join(C.DATA, "stays.jsonl")
