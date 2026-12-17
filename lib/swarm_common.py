@@ -3178,6 +3178,42 @@ def differs(root, tool):
     return isinstance(t, (int, float)) and time.time() - t < DIFFERS_DAYS * 86400
 
 
+# checks that fail the same way on a worker and here (a project that always has errors): their output there is kept,
+# and the same output there next time is taken as it is, not run again here
+# 일꾼에서나 여기서나 똑같이 실패하는 검사 (늘 오류가 있는 프로젝트): 거기 출력을 기억해 두고, 다음에 같은 출력이
+# 나오면 여기서 다시 돌리지 않고 그대로 쓴다
+SAMEFAIL = os.path.join(DATA, "samefail.json")
+SAMEFAIL_DAYS = 3
+
+
+def fail_print(out):
+    """A fingerprint of a failed check's output without its times and colours.
+    실패한 검사 출력의 지문 (시간과 색은 뺀다)."""
+    import hashlib
+    t = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+    t = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", t)
+    t = re.sub(r"\d+(\.\d+)?\s*(ms|s|sec|secs|seconds|m|min)\b", "T", t)
+    t = re.sub(r"\d{1,2}:\d{2}(:\d{2})?(\.\d+)?", "T", t)
+    return hashlib.sha1(t.encode()).hexdigest()
+
+
+def mark_samefail(root, tool, rc, fp):
+    d = read_json(SAMEFAIL, {}) or {}
+    d.setdefault(project_id(root), {})[tool] = {"rc": rc, "fp": fp, "at": time.time()}
+    try:
+        write_json(SAMEFAIL, d)
+    except OSError:
+        pass
+
+
+def samefail(root, tool, rc, fp):
+    """True when this check failed here with the same exit code and output as the worker's, lately.
+    이 검사가 최근 여기서도 일꾼과 같은 종료 코드와 출력으로 실패했으면 True."""
+    e = ((read_json(SAMEFAIL, {}) or {}).get(project_id(root)) or {}).get(tool)
+    return isinstance(e, dict) and e.get("rc") == rc and e.get("fp") == fp and \
+        time.time() - (e.get("at") or 0) < SAMEFAIL_DAYS * 86400
+
+
 # this Mac's idle cores, kept by the scheduler from its own measurements every 2 s / 이 Mac 의 노는 코어.
 # 배정 담당이 2초마다 잰 값으로 적어 둔다
 CPU = os.path.join(DATA, "cpu.json")

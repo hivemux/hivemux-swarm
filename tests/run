@@ -648,6 +648,17 @@ check "  ...one that fails there while its line ends well (| tail) runs again he
 out=$("$S" run --on pc2 --again-here -c 'node src/home.js piped | tail -1' 2>&1); rc=$?
 check "  ...one that ends well there, piped, shows its output once and no mark of swarm's" \
   "[ $rc = 0 ] && [ \"\$(echo \"\$out\" | grep -c \"home=$T/home_1 arg=piped\")\" = 1 ] && ! echo \"\$out\" | grep -q __hivemux"
+# a check that fails the same way there and here is not run again here the next time
+mkdir -p node_modules/.bin
+printf '#!/bin/sh\necho "src/a.ts: 2 errors in $((RANDOM %% 9 + 1)).5s"; test -e same-ok || exit 1\n' > node_modules/.bin/eslint
+chmod +x node_modules/.bin/eslint; git add -A -f >/dev/null 2>&1
+rm -f "$T/home/data/samefail.json"
+out=$("$S" run --on pc2 --again-here -c 'npx eslint src' 2>&1); rc=$?
+out2=$("$S" run --on pc2 --again-here -c 'npx eslint src' 2>&1); rc2=$?
+check "  ...one that fails the same way there and here is run here once, then its result there is used" \
+  "[ $rc = 1 ] && [ $rc2 = 1 ] && echo \"\$out\" | grep -q 'running it again here' && ! echo \"\$out2\" | grep -q 'running it again here' && echo \"\$out2\" | grep -q 'src/a.ts: 2 errors'"
+echo "$out2" | grep -q 'result is used' || echo "  (it said: $(echo "$out" | head -4 | tr '\n' '|') // $(echo "$out2" | head -4 | tr '\n' '|'))"
+rm -f "$T/home/data/samefail.json"
 python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; C.mark_differs(sys.argv[2], "vitest")' "$HERE/../lib" "$(pwd -P)"
 c6=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx vitest run src'); c7=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx eslint src')
 check "  ...a check that failed there and passed here runs here from then on; the project's others still go" \

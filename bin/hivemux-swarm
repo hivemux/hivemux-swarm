@@ -287,7 +287,9 @@ def login_shell():
 WHERE = {"file": None}
 
 
-def run_local(cmd, env=None, why=None):
+def run_local(cmd, env=None, why=None, seen=None):
+    """seen: a dict that gets "out" and "err", what the line printed (passed through as it comes). Not on a terminal.
+    seen: "out" 과 "err" 로 줄이 낸 것을 받는 dict (나오는 대로 그대로 내보낸다). 터미널에서는 쓰지 않는다."""
     if why:
         note(why)
     e = dict(os.environ)
@@ -297,6 +299,28 @@ def run_local(cmd, env=None, why=None):
     if WHERE["file"]:
         e["HIVEMUX_SWARM_WHERE"] = WHERE["file"]
         cmd = "trap 'pwd -P > \"$HIVEMUX_SWARM_WHERE\"' EXIT\n" + cmd
+    if seen is not None and not (sys.stdout.isatty() or sys.stderr.isatty()):
+        p = subprocess.Popen([login_shell(), "-c", cmd], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        got = {"out": [], "err": []}
+
+        def pump(src, to, key):
+            for chunk in iter(lambda: src.read1(65536), b""):
+                got[key].append(chunk)
+                try:
+                    to.write(chunk)
+                    to.flush()
+                except (BrokenPipeError, ValueError, OSError):
+                    pass
+
+        ts = [threading.Thread(target=pump, args=(p.stdout, sys.stdout.buffer, "out"), daemon=True),
+              threading.Thread(target=pump, args=(p.stderr, sys.stderr.buffer, "err"), daemon=True)]
+        for t in ts:
+            t.start()
+        rc = wait_child(p)
+        for t in ts:
+            t.join(5)
+        seen["out"], seen["err"] = b"".join(got["out"]), b"".join(got["err"])
+        return rc
     p = subprocess.Popen([login_shell(), "-c", cmd], env=e)
     return wait_child(p)
 
@@ -1298,7 +1322,11 @@ def cmd_run(argv):
             said = re.findall(FIRST_RE, errb) + re.findall(FIRST_RE, outb)   # |& feeds it to tail / |& 는 tail 로
             outb, errb = re.sub(FIRST_RE, b"", outb), re.sub(FIRST_RE, b"", errb)
             check_rc = int(said[-1]) if said else code
-            if state == "lost" or check_rc != 0:
+            tool0 = C.check_line(cmd, cwd, root) if root and state == "exit" and check_rc != 0 else None
+            fp = C.fail_print(errb + outb) if tool0 else None
+            if tool0 and C.samefail(root, tool0, check_rc, fp):
+                note(_("it failed on %s as it does here: its result is used", placed["node"]))
+            elif state == "lost" or check_rc != 0:
                 # a check that failed there may have failed for the copy (git, a file or a tool it lacks): its result
                 # is this Mac's, and one that passes here runs here from now on
                 # 거기서 실패한 검사는 사본 탓 (없는 git, 파일, 도구) 일 수 있다: 결과는 이 Mac 의 것. 여기서 통과하면
@@ -1307,7 +1335,11 @@ def cmd_run(argv):
                            dict(stats or {"exit": code}, op="done", record=bool(stats)))
                 link.close()
                 note(_("it failed on %s; running it again here", placed["node"]))
-                rc, here_rc = run_checked(cmd)
+                seen = {}
+                rc, here_rc = run_checked(cmd, seen=seen)
+                if tool0 and here_rc != 0 and here_rc == check_rc and "out" in seen and \
+                        C.fail_print(seen["err"] + seen["out"]) == fp:
+                    C.mark_samefail(root, tool0, check_rc, fp)
                 tool = C.check_line(cmd, cwd, root) if root and state == "exit" and here_rc == 0 else None
                 if tool:
                     C.mark_differs(root, tool)
@@ -1376,17 +1408,17 @@ FIRST_MARK = "__hivemux_swarm_check="
 FIRST_RE = re.escape(FIRST_MARK.encode()) + rb"(\d+)\r?\n"
 
 
-def run_checked(cmd):
+def run_checked(cmd, seen=None):
     """Run a check's line here: (the line's exit code, the check's own). The check is the pipeline's first command.
     검사 줄을 여기서 돌린다: (줄의 종료 코드, 검사 자신의 것). 검사는 파이프라인의 첫 명령이다."""
     first, rest = C.first_stage(cmd)
     if not rest:
-        rc = run_local(cmd)
+        rc = run_local(cmd, seen=seen)
         return rc, rc
     fd, path = tempfile.mkstemp(prefix="hivemux-swarm-check.")
     os.close(fd)
     try:
-        rc = run_local("{ %s\necho $? > %s; }%s" % (first, shlex.quote(path), rest))
+        rc = run_local("{ %s\necho $? > %s; }%s" % (first, shlex.quote(path), rest), seen=seen)
         try:
             with open(path) as f:
                 own = int(f.read().strip() or rc)

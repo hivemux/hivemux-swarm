@@ -338,5 +338,6 @@
  "● %s connected": "● %s 已连接",
  "● %s not connected": "● %s 未连接",
  "this Mac has %.0f idle cores": "这台 Mac 只有 %.0f 个空闲核心",
- "it failed on %s; running it again here": "在 %s 上失败: 在这里重新运行"
+ "it failed on %s; running it again here": "在 %s 上失败: 在这里重新运行",
+ "it failed on %s as it does here: its result is used": "在 %s 上与此处同样失败，采用其结果"
 }

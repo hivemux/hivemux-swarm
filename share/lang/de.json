@@ -338,5 +338,6 @@
  "● %s connected": "● %s verbunden",
  "● %s not connected": "● %s nicht verbunden",
  "this Mac has %.0f idle cores": "dieser Mac hat nur %.0f freie Kerne",
- "it failed on %s; running it again here": "auf %s fehlgeschlagen; läuft hier noch einmal"
+ "it failed on %s; running it again here": "auf %s fehlgeschlagen; läuft hier noch einmal",
+ "it failed on %s as it does here: its result is used": "Auf %s ebenso fehlgeschlagen wie hier: dessen Ergebnis wird genutzt"
 }

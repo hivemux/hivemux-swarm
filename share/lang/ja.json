@@ -338,5 +338,6 @@
  "● %s connected": "● %s 接続中",
  "● %s not connected": "● %s 未接続",
  "this Mac has %.0f idle cores": "この Mac の空きコアは %.0f 個だけ",
- "it failed on %s; running it again here": "%s で失敗しました。ここでもう一度実行します"
+ "it failed on %s; running it again here": "%s で失敗しました。ここでもう一度実行します",
+ "it failed on %s as it does here: its result is used": "%s でもここと同じく失敗しました。その結果を使います"
 }

@@ -338,5 +338,6 @@
  "● %s connected": "● %s 연결됨",
  "● %s not connected": "● %s 연결 안 됨",
  "this Mac has %.0f idle cores": "이 Mac 의 노는 코어가 %.0f개뿐",
- "it failed on %s; running it again here": "%s 에서 실패했습니다. 여기서 다시 돌립니다"
+ "it failed on %s; running it again here": "%s 에서 실패했습니다. 여기서 다시 돌립니다",
+ "it failed on %s as it does here: its result is used": "%s 에서도 여기서와 똑같이 실패했습니다. 그 결과를 씁니다"
 }
