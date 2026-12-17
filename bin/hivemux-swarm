@@ -2352,7 +2352,11 @@ def cmd_shim(argv):
             C.hook_log("shim: %s: %s" % (type(e).__name__, e))
         except Exception:
             pass
-    os.execvp(tool, [tool] + args)
+    try:
+        os.execvp(tool, [tool] + args)
+    except OSError as e:
+        sys.stderr.write("%s: %s\n" % (tool, e.strerror))
+        sys.exit(127 if e.errno == 2 else 126)
 
 
 def shim_path(data):
