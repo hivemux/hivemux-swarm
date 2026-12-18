@@ -614,6 +614,27 @@ def parallel_env(cmd, cores):
     return env
 
 
+NODE_CMD = re.compile(r"(^|[\s;&|(/])(npx|npm|pnpm|yarn|node|svelte-check|tsc|vitest|eslint|vite|prettier|jest)(\s|$)")
+
+
+def node_heap_mb(cmd, free_gb):
+    """Heap (MB) a node line gets on a computer with free_gb of memory for it: 60% of that, 4096 to 8192; 0 when the
+    line is no node tool. 그 컴퓨터에서 node 줄이 받을 힙 (MB): 여유의 60%, 4096~8192. node 도구가 아니면 0."""
+    if not NODE_CMD.search(cmd or ""):
+        return 0
+    return int(min(8192, max(4096, free_gb * 1024 * 0.6)))
+
+
+def with_heap(env, base, heap):
+    """env with NODE_OPTIONS carrying --max-old-space-size=heap, unless the caller set one (theirs stays).
+    호출한 쪽이 정하지 않았을 때만 NODE_OPTIONS 에 힙 크기를 싣는다."""
+    env = dict(env)
+    own = env.get("NODE_OPTIONS") or base.get("NODE_OPTIONS") or ""
+    if heap and "max-old-space-size" not in own:
+        env["NODE_OPTIONS"] = (own + " --max-old-space-size=%d" % heap).strip()
+    return env
+
+
 def keep_own_flags(env, base):
     """parallel_env on top of the user's own GOFLAGS / MAKEFLAGS: theirs stay, and a -p / -j they set wins.
     사용자 자신의 GOFLAGS / MAKEFLAGS 위에 얹는다: 그들의 값은 남고, 그들이 정한 -p / -j 가 이긴다."""

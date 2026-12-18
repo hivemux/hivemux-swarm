@@ -556,6 +556,7 @@ def run_remote(link, placed, cmd, kind, root=None, quiet_nodir=False, held=None)
         env = C.forward_env(os.environ, root, remote)
         env.update(C.keep_own_flags(placed.get("env") or {}, os.environ))
         env["HIVEMUX_SWARM"] = "0"
+        env = C.with_heap(env, os.environ, placed.get("heap_mb"))
     # a byte this often tells the worker the master is still here; quiet for BEAT s, it ends the job
     # 이만큼마다 한 바이트로 마스터가 아직 있다고 알린다. BEAT 초 동안 조용하면 일꾼이 작업을 끝낸다
     beat = float(os.environ.get("HIVEMUX_SWARM_TEST_BEAT") or BEAT)
@@ -1217,6 +1218,7 @@ def cmd_run(argv):
             req["extra"], req["ports"] = j["files"], j["ports"]
     t_start = time.time()
     tries = 0
+    oom1 = None   # the worker that ran out of memory: a check is asked of one more / 메모리가 모자랐던 일꾼
     w1 = None   # the first worker's failed check: (node, code, print) while a second worker is asked / 첫 일꾼의 실패
     while True:
         placed, renewing = None, False
@@ -1299,7 +1301,7 @@ def cmd_run(argv):
                 # this folder's paths written in the line are the copy's there / 줄에 적힌 이 폴더의 경로는 거기 사본의 것
                 run_cmd = re.sub(re.escape(root) + r"(?![\w.-])", lambda _m: far, run_cmd)
         if placed["master"]:
-            env = dict(placed.get("env") or {})
+            env = C.with_heap(placed.get("env") or {}, os.environ, placed.get("heap_mb"))
             p = subprocess.Popen([login_shell(), "-c", run_cmd], env=dict(os.environ, HIVEMUX_SWARM="0",
                                                                          **C.keep_own_flags(env, os.environ)))
             rc = wait_child(p)
@@ -1335,7 +1337,23 @@ def cmd_run(argv):
             check_rc = int(said[-1]) if said else code
             tool0 = C.check_line(cmd, cwd, root) if root and state == "exit" and check_rc != 0 else None
             fp = C.fail_print(errb + outb) if tool0 else None
-            if w1 and tool0 and (check_rc, fp) == (w1["rc"], w1["fp"]):
+            oom = state == "exit" and (check_rc in (134, 137) or b"heap out of memory" in errb + outb)
+            if oom and not on and not given and not oom1 and not STOP["sig"]:
+                # out of memory is the machine's fault, not the check's: once more on a worker with more room, never here
+                # 메모리 부족은 검사가 아니라 컴퓨터 탓: 여유가 더 있는 일꾼에서 한 번 더, 여기서는 안 돈다
+                send_quiet(link, dict(stats or {"exit": code}, op="done", record=bool(stats)))
+                link.close()
+                link = connect()
+                if not link:
+                    return run_here(cmd, cwd, away, _("the scheduler did not answer"),
+                                    _("the scheduler did not answer; running here"))
+                oom1 = placed["node"]
+                note(_("%s ran out of memory; asking a worker with more room", placed["node"]))
+                req = dict(req, exclude=req["exclude"] + [placed["node"]], id=req["id"] + "m")
+                continue
+            elif oom:
+                note(_("out of memory on %s; not running it again here", " and ".join([oom1, placed["node"]]) if oom1 else placed["node"]))
+            elif w1 and tool0 and (check_rc, fp) == (w1["rc"], w1["fp"]):
                 # two workers fail alike: not their copies, so no run here / 두 일꾼이 같게 실패: 사본 탓이 아니니 여기서 안 돈다
                 C.mark_samefail(root, tool0, check_rc, fp)
                 note(_("it failed on %s and %s alike: its result is used", w1["node"], placed["node"]))

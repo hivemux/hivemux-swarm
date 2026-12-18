@@ -672,6 +672,15 @@ out2=$("$S" run --again-here -c 'npx eslint src' 2>&1); rc2=$?
 check "  ...one that fails on a worker is asked of another worker, and two failing alike are not run here" \
   "[ $rc = 1 ] && [ $rc2 = 1 ] && echo \"\$out\" | grep -q 'asking another worker' && echo \"\$out\" | grep -q 'alike' && ! echo \"\$out\" | grep -q 'running it again here' && echo \"\$out\" | grep -q 'src/a.ts: 2 errors'"
 echo "$out" | grep -q 'alike' || echo "  (it said: $(echo "$out" | head -5 | tr '\n' '|'))"
+# a node line gets a heap sized to the computer; out of memory is asked of another worker and never run again here
+printf '#!/bin/sh\necho "opts=$NODE_OPTIONS"; echo "FATAL ERROR: JavaScript heap out of memory"; exit 134\n' > node_modules/.bin/eslint
+git add -A -f >/dev/null 2>&1
+out=$("$S" run --again-here -c 'npx eslint src' 2>&1); rc=$?
+check "  ...a node check gets a heap by the computer's room; out of memory goes to another worker, never runs here again" \
+  "[ $rc = 134 ] && echo \"\$out\" | grep -q 'max-old-space-size=' && echo \"\$out\" | grep -q 'ran out of memory; asking a worker with more room' && echo \"\$out\" | grep -q 'not running it again here' && ! echo \"\$out\" | grep -q 'running it again here$'"
+echo "$out" | grep -q 'not running it again here' || echo "  (it said: $(echo "$out" | head -6 | tr '\n' '|'))"
+printf '#!/bin/sh\necho "src/a.ts: 2 errors in $((RANDOM %% 9 + 1)).5s"; test -e same-ok || exit 1\n' > node_modules/.bin/eslint
+git add -A -f >/dev/null 2>&1
 rm -f "$T/home/data/samefail.json"
 python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; C.mark_differs(sys.argv[2], "vitest")' "$HERE/../lib" "$(pwd -P)"
 c6=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx vitest run src'); c7=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx eslint src')

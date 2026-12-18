@@ -2068,6 +2068,9 @@ class Daemon:
         log("place", jid, "->", node.name, "cores %.1f" % cores, "waited %.1fs" % job["waited"], msg["cmd"][:60])
         reply = {"op": "placed", "id": jid, "node": node.name, "master": node.master, "cores": round(cores, 1),
                  "env": C.parallel_env(msg["cmd"], cores), "why": why, "est": est}
+        heap = C.node_heap_mb(msg["cmd"], node.caps(self.cfg)[1] - node.used()[1] + est["mem"])
+        if heap:
+            reply["heap_mb"] = heap
         if node.master:
             if msg["kind"] == "docker" and root and not msg.get("binds"):
                 # a line that mounts this Mac's folders runs here whatever the home is: it does not move it
