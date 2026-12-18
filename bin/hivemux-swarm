@@ -1215,6 +1215,7 @@ def cmd_run(argv):
         elif j and not j.get("stay"):
             req["tools"] = list(dict.fromkeys(req["tools"] + j["tools"]))
             req["extra"], req["ports"] = j["files"], j["ports"]
+    t_start = time.time()
     tries = 0
     w1 = None   # the first worker's failed check: (node, code, print) while a second worker is asked / 첫 일꾼의 실패
     while True:
@@ -1230,7 +1231,10 @@ def cmd_run(argv):
                     break
                 if r.get("op") == "queued":
                     why = r.get("why") or {}
-                    if given and on and why.get(on):
+                    # a check the hook sent keeps waiting for its worker (copy being made, memory, cores) for up to
+                    # check_wait_s, instead of loading this Mac at once / 훅이 보낸 검사는 맡은 일꾼을 기다린다
+                    patient = again and time.time() - t_start < 240
+                    if given and on and why.get(on) and not patient:
                         # its worker cannot take it now (a tool being installed there, ...): here, as before it was
                         # given; leaving takes the request out of the line, while an install goes on there
                         # 맡은 일꾼이 지금 받을 수 없다 (거기 설치 중인 도구 등): 맡기기 전처럼 여기서. 떠나면 요청은 줄에서
