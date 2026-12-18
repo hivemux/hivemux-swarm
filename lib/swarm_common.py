@@ -360,6 +360,13 @@ def managed_worktrees():
                             os.path.expanduser("~/.local/share/hivemux/worktrees"))
 
 
+def managed_roots():
+    """managed_worktrees() and its .noindex twin: hivemux now puts new worktrees under worktrees.noindex (Spotlight skips it).
+    managed_worktrees() 와 그 .noindex 짝: hivemux 는 새 워크트리를 worktrees.noindex 아래 둔다 (Spotlight 가 건너뛴다)."""
+    top = managed_worktrees()
+    return [top, top + ".noindex"]
+
+
 def under(path, top):
     return path == top or path.startswith(top.rstrip("/") + "/")
 
@@ -431,7 +438,7 @@ def project_where(cwd):
         if not outer:
             # a worktree hivemux made itself (`hivemux worktree add`) is on without its checkout being listed
             # hivemux 가 만든 워크트리 (`hivemux worktree add`) 는 본 체크아웃을 등록하지 않아도 켜진다
-            if not under(d, managed_worktrees()):
+            if not any(under(d, t) for t in managed_roots()):
                 return None, {}, None
             outer, settings = main, read_toml(os.path.join(main, PROJECT_FILE))
         root = d

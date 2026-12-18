@@ -2130,6 +2130,8 @@ MW="$T/mw"; mkdir -p "$MW/main" "$MW/managed" && git -C "$MW/main" init -q && gi
 git -C "$MW/main" worktree add -q "$MW/managed/wt" 2>/dev/null; git -C "$MW/main" worktree add -q "$MW/other-wt" 2>/dev/null
 pw() { HIVEMUX_WORKTREES_DIR="$MW/managed" python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; print(C.project_of(sys.argv[2])[0] or "none")' "$HERE/../lib" "$1"; }
 check "a worktree in hivemux's worktrees folder is a project, its checkout not listed" "[ \"\$(pw $MW/managed/wt)\" = \"\$(cd $MW/managed/wt && pwd -P)\" ]"
+mkdir -p "$MW/managed.noindex" && git -C "$MW/main" worktree add -q "$MW/managed.noindex/wt2" 2>/dev/null
+check "  ...so is one under the .noindex twin of that folder" "[ \"\$(pw $MW/managed.noindex/wt2)\" = \"\$(cd $MW/managed.noindex/wt2 && pwd -P)\" ]"
 check "  ...a worktree elsewhere is not" "[ \"\$(pw $MW/other-wt)\" = none ]"
 check "  ...nor is the checkout itself" "[ \"\$(pw $MW/main)\" = none ]"
 
