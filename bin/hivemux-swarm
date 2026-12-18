@@ -1849,14 +1849,17 @@ def crowded(n, st, root):
     배정 담당이 자리를 찾는 곳으로 간다. 폴더는 처음 일꾼에 맡긴 채로 둔다."""
     cap = n.get("cpu_cap") or 0
     free = cap - n.get("cpu_used", 0)
-    if not cap or free >= cap / 4.0:
+    mcap = n.get("mem_cap") or 0
+    mfree = mcap - n.get("mem_used", 0)
+    # short of cores or of memory (under a quarter free) / 코어나 메모리가 모자람 (4분의 1 미만)
+    if not cap or (free >= cap / 4.0 and not (mcap and mfree < mcap / 4.0)):
         return False
     for o in (st or {}).get("nodes") or []:
         if o.get("master") or o["name"] == n["name"] or node_state(o)[0] == "bad" or \
                 (o.get("ready") or {}).get(root) != "ready":
             continue
-        if (o.get("cpu_cap") or 0) - o.get("cpu_used", 0) >= free + 3 and \
-                o.get("mem_cap", 0) - o.get("mem_used", 0) >= 1:
+        if (o.get("cpu_cap") or 0) - o.get("cpu_used", 0) >= min(free + 3, cap / 4.0 + 1) and \
+                o.get("mem_cap", 0) - o.get("mem_used", 0) >= max(1, mfree + 2):
             return True
     return False
 
@@ -1870,7 +1873,9 @@ def pick_worker(st, root, names):
     # 저마다 이미 맡은 폴더: 그 줄들도 거기 오므라, 여유는 그것들과 나눈다
     held = {}
     for r, v in C.assignments().items():
-        if isinstance(v, dict) and v.get("node") and r != root:
+        # only folders given lately: finished worktrees keep their record but send no lines
+        # 최근 맡은 폴더만: 끝난 워크트리는 기록만 남고 줄을 보내지 않는다
+        if isinstance(v, dict) and v.get("node") and r != root and time.time() - (v.get("t") or 0) < 3 * 3600:
             held[v["node"]] = held.get(v["node"], 0) + 1
     for n in (st or {}).get("nodes") or []:
         # connected (a copy of another project that failed there does not count) / 연결됨 (다른 프로젝트 사본 실패는 상관없다)
