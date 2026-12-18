@@ -617,12 +617,15 @@ def parallel_env(cmd, cores):
 NODE_CMD = re.compile(r"(^|[\s;&|(/])(npx|npm|pnpm|yarn|node|svelte-check|tsc|vitest|eslint|vite|prettier|jest)(\s|$)")
 
 
-def node_heap_mb(cmd, free_gb):
-    """Heap (MB) a node line gets on a computer with free_gb of memory for it: 60% of that, 4096 to 8192; 0 when the
-    line is no node tool. 그 컴퓨터에서 node 줄이 받을 힙 (MB): 여유의 60%, 4096~8192. node 도구가 아니면 0."""
+def node_heap_mb(cmd, free_gb, used_gb=0):
+    """Heap (MB) a node line gets on a computer with free_gb of memory for it: 60% of that, 4096 to 8192, and at
+    least 1.8 times what the line used last time (used_gb: a heap is a ceiling, not a reservation, and a line that
+    needed 4.6 GB dies at 4 GB); 0 when the line is no node tool. / 그 컴퓨터에서 node 줄이 받을 힙 (MB): 여유의 60%,
+    4096~8192, 지난번 쓴 양 (used_gb) 의 1.8배 이상 (힙은 상한이지 예약이 아니다. 4.6GB 쓴 줄은 4GB 에서 죽는다).
+    node 도구가 아니면 0."""
     if not NODE_CMD.search(cmd or ""):
         return 0
-    return int(min(8192, max(4096, free_gb * 1024 * 0.6)))
+    return int(min(8192, max(4096, free_gb * 1024 * 0.6, used_gb * 1024 * 1.8)))
 
 
 def with_heap(env, base, heap):
