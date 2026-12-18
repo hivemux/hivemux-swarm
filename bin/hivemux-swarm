@@ -2387,8 +2387,7 @@ def cmd_shim(argv):
         except Exception:
             pass
     try:
-        real = low_priority([tool] + args)
-        os.execvp(real[0], real)
+        os.execvp(tool, [tool] + args)
     except OSError as e:
         sys.stderr.write("%s: %s\n" % (tool, e.strerror))
         sys.exit(127 if e.errno == 2 else 126)
