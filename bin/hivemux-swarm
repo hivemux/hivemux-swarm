@@ -1214,6 +1214,7 @@ def cmd_run(argv):
             req["tools"] = list(dict.fromkeys(req["tools"] + j["tools"]))
             req["extra"], req["ports"] = j["files"], j["ports"]
     tries = 0
+    w1 = None   # the first worker's failed check: (node, code, print) while a second worker is asked / 첫 일꾼의 실패
     while True:
         placed, renewing = None, False
         try:
@@ -1328,9 +1329,26 @@ def cmd_run(argv):
             check_rc = int(said[-1]) if said else code
             tool0 = C.check_line(cmd, cwd, root) if root and state == "exit" and check_rc != 0 else None
             fp = C.fail_print(errb + outb) if tool0 else None
-            if tool0 and C.samefail(root, tool0, check_rc, fp):
+            if w1 and tool0 and (check_rc, fp) == (w1["rc"], w1["fp"]):
+                # two workers fail alike: not their copies, so no run here / 두 일꾼이 같게 실패: 사본 탓이 아니니 여기서 안 돈다
+                C.mark_samefail(root, tool0, check_rc, fp)
+                note(_("it failed on %s and %s alike: its result is used", w1["node"], placed["node"]))
+            elif tool0 and C.samefail(root, tool0, check_rc, fp):
                 note(_("it failed on %s as it does here: its result is used", placed["node"]))
-            elif state == "lost" or check_rc != 0:
+            elif not w1 and tool0 and not on and not given and not STOP["sig"]:
+                # a check that failed on a worker goes to a second worker before this Mac runs it
+                # 일꾼에서 실패한 검사는 이 Mac 이 돌리기 전에 다른 일꾼에게 간다
+                send_quiet(link, dict(stats or {"exit": code}, op="done", record=bool(stats)))
+                link.close()
+                link = connect()
+                if not link:
+                    return run_here(cmd, cwd, away, _("the scheduler did not answer"),
+                                    _("the scheduler did not answer; running here"))
+                w1 = {"node": placed["node"], "rc": check_rc, "fp": fp}
+                note(_("it failed on %s; asking another worker", placed["node"]))
+                req = dict(req, exclude=req["exclude"] + [placed["node"]], id=req["id"] + "w")
+                continue
+            elif state == "lost" or check_rc != 0 or w1:
                 # a check that failed there may have failed for the copy (git, a file or a tool it lacks): its result
                 # is this Mac's, and one that passes here runs here from now on
                 # 거기서 실패한 검사는 사본 탓 (없는 git, 파일, 도구) 일 수 있다: 결과는 이 Mac 의 것. 여기서 통과하면
@@ -1344,7 +1362,7 @@ def cmd_run(argv):
                 if tool0 and here_rc != 0 and here_rc == check_rc and "out" in seen and \
                         C.fail_print(seen["err"] + seen["out"]) == fp:
                     C.mark_samefail(root, tool0, check_rc, fp)
-                tool = C.check_line(cmd, cwd, root) if root and state == "exit" and here_rc == 0 else None
+                tool = C.check_line(cmd, cwd, root) if root and state == "exit" and here_rc == 0 and not w1 else None
                 if tool:
                     C.mark_differs(root, tool)
                     C.hook_log("%s failed on %s and passed here: %s of this project runs here for %d days (%s)" % (

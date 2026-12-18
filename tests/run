@@ -665,6 +665,13 @@ out2=$("$S" run --on pc2 --again-here -c 'npx eslint src' 2>&1); rc2=$?
 check "  ...one that fails the same way there and here is run here once, then its result there is used" \
   "[ $rc = 1 ] && [ $rc2 = 1 ] && echo \"\$out\" | grep -q 'running it again here' && ! echo \"\$out2\" | grep -q 'running it again here' && echo \"\$out2\" | grep -q 'src/a.ts: 2 errors'"
 echo "$out2" | grep -q 'result is used' || echo "  (it said: $(echo "$out" | head -4 | tr '\n' '|') // $(echo "$out2" | head -4 | tr '\n' '|'))"
+# a check that fails on a worker goes to a second worker first; two workers failing alike end it there
+rm -f "$T/home/data/samefail.json"
+out=$("$S" run --again-here -c 'npx eslint src' 2>&1); rc=$?
+out2=$("$S" run --again-here -c 'npx eslint src' 2>&1); rc2=$?
+check "  ...one that fails on a worker is asked of another worker, and two failing alike are not run here" \
+  "[ $rc = 1 ] && [ $rc2 = 1 ] && echo \"\$out\" | grep -q 'asking another worker' && echo \"\$out\" | grep -q 'alike' && ! echo \"\$out\" | grep -q 'running it again here' && echo \"\$out\" | grep -q 'src/a.ts: 2 errors'"
+echo "$out" | grep -q 'alike' || echo "  (it said: $(echo "$out" | head -5 | tr '\n' '|'))"
 rm -f "$T/home/data/samefail.json"
 python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import swarm_common as C; C.mark_differs(sys.argv[2], "vitest")' "$HERE/../lib" "$(pwd -P)"
 c6=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx vitest run src'); c7=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'npx eslint src')
