@@ -341,5 +341,8 @@
  "it failed on %s; running it again here": "%s で失敗しました。ここでもう一度実行します",
  "it failed on %s as it does here: its result is used": "%s でもここと同じく失敗しました。その結果を使います",
  "it failed on %s and %s alike: its result is used": "%s と %s で同じく失敗しました。その結果を使います",
- "it failed on %s; asking another worker": "%s で失敗しました。別の作業用 Mac に頼みます"
+ "it failed on %s; asking another worker": "%s で失敗しました。別の作業用 Mac に頼みます",
+ "%s ran out of memory; asking a worker with more room": "%s でメモリが足りなくなりました。余裕のある作業用 Mac に頼みます",
+ "%s stays full (%s); asking any worker": "%s は満杯 (%s) です。どの作業用 Mac にも頼みます",
+ "out of memory on %s; not running it again here": "%s でメモリ不足になりました。ここでは再実行しません"
 }

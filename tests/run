@@ -667,6 +667,8 @@ check "  ...one that fails the same way there and here is run here once, then it
 echo "$out2" | grep -q 'result is used' || echo "  (it said: $(echo "$out" | head -4 | tr '\n' '|') // $(echo "$out2" | head -4 | tr '\n' '|'))"
 # a check that fails on a worker goes to a second worker first; two workers failing alike end it there
 rm -f "$T/home/data/samefail.json"
+# earlier quick runs of this stand-in must not keep it here (the under-3s rule)
+sqlite3 "$T/home/data/history.sqlite" "delete from runs where key like '%eslint%'" 2>/dev/null
 out=$("$S" run --again-here -c 'npx eslint src' 2>&1); rc=$?
 out2=$("$S" run --again-here -c 'npx eslint src' 2>&1); rc2=$?
 check "  ...one that fails on a worker is asked of another worker, and two failing alike are not run here" \
@@ -675,6 +677,7 @@ echo "$out" | grep -q 'alike' || echo "  (it said: $(echo "$out" | head -5 | tr 
 # a node line gets a heap sized to the computer; out of memory is asked of another worker and never run again here
 printf '#!/bin/sh\necho "opts=$NODE_OPTIONS"; echo "FATAL ERROR: JavaScript heap out of memory"; exit 134\n' > node_modules/.bin/eslint
 git add -A -f >/dev/null 2>&1
+sqlite3 "$T/home/data/history.sqlite" "delete from runs where key like '%eslint%'" 2>/dev/null
 out=$("$S" run --again-here -c 'npx eslint src' 2>&1); rc=$?
 check "  ...a node check gets a heap by the computer's room; out of memory goes to another worker, never runs here again" \
   "[ $rc = 134 ] && echo \"\$out\" | grep -q 'max-old-space-size=' && echo \"\$out\" | grep -q 'ran out of memory; asking a worker with more room' && echo \"\$out\" | grep -q 'not running it again here' && ! echo \"\$out\" | grep -q 'running it again here$'"

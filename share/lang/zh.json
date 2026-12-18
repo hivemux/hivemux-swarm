@@ -341,5 +341,8 @@
  "it failed on %s; running it again here": "在 %s 上失败: 在这里重新运行",
  "it failed on %s as it does here: its result is used": "在 %s 上与此处同样失败，采用其结果",
  "it failed on %s and %s alike: its result is used": "在 %s 和 %s 上同样失败，采用其结果",
- "it failed on %s; asking another worker": "在 %s 上失败: 请另一台工作机运行"
+ "it failed on %s; asking another worker": "在 %s 上失败: 请另一台工作机运行",
+ "%s ran out of memory; asking a worker with more room": "%s 内存不足: 请内存更充裕的工作机运行",
+ "%s stays full (%s); asking any worker": "%s 一直占满 (%s): 改请任意工作机运行",
+ "out of memory on %s; not running it again here": "%s 上内存不足: 不再在这里重新运行"
 }

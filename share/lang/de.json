@@ -341,5 +341,8 @@
  "it failed on %s; running it again here": "auf %s fehlgeschlagen; läuft hier noch einmal",
  "it failed on %s as it does here: its result is used": "Auf %s ebenso fehlgeschlagen wie hier: dessen Ergebnis wird genutzt",
  "it failed on %s and %s alike: its result is used": "Auf %s und %s ebenso fehlgeschlagen: dessen Ergebnis wird genutzt",
- "it failed on %s; asking another worker": "auf %s fehlgeschlagen; eine andere Maschine wird gefragt"
+ "it failed on %s; asking another worker": "auf %s fehlgeschlagen; eine andere Maschine wird gefragt",
+ "%s ran out of memory; asking a worker with more room": "%s hatte zu wenig Speicher; eine Maschine mit mehr Platz wird gefragt",
+ "%s stays full (%s); asking any worker": "%s bleibt voll (%s); eine beliebige Maschine wird gefragt",
+ "out of memory on %s; not running it again here": "Speicher auf %s erschöpft; läuft hier nicht noch einmal"
 }

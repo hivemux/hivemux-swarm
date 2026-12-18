@@ -341,5 +341,8 @@
  "it failed on %s; running it again here": "%s 에서 실패했습니다. 여기서 다시 돌립니다",
  "it failed on %s as it does here: its result is used": "%s 에서도 여기서와 똑같이 실패했습니다. 그 결과를 씁니다",
  "it failed on %s and %s alike: its result is used": "%s 와 %s 에서 똑같이 실패했습니다. 그 결과를 씁니다",
- "it failed on %s; asking another worker": "%s 에서 실패했습니다. 다른 일꾼에게 맡깁니다"
+ "it failed on %s; asking another worker": "%s 에서 실패했습니다. 다른 일꾼에게 맡깁니다",
+ "%s ran out of memory; asking a worker with more room": "%s 에서 메모리가 모자랐습니다. 여유 있는 일꾼에게 맡깁니다",
+ "%s stays full (%s); asking any worker": "%s 가 가득 찼습니다 (%s). 아무 일꾼에게나 맡깁니다",
+ "out of memory on %s; not running it again here": "%s 에서 메모리 부족: 여기서 다시 돌리지 않습니다"
 }
