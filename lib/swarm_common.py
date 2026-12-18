@@ -199,7 +199,7 @@ DEFAULTS = {
                # shims = true: a check inside a script (npx, npm run check) is sent too, by shims first on PATH
                # shims = true: 스크립트 안의 검사 (npx, npm run check) 도 PATH 앞의 shim 으로 보낸다
                "shims": False},
-    "limits": {"min_disk_gb": 10, "sessions_per_conn": 8, "max_conns": 6, "start_conns": 2, "queue_wait_s": 10,
+    "limits": {"min_disk_gb": 10, "sessions_per_conn": 8, "max_conns": 6, "start_conns": 2, "queue_wait_s": 10, "check_wait_s": 240,
                "copy_keep_days": 14, "stale_s": 10, "answer_s": 1.0},
     "install": {"mode": "on-demand"},
     # a project folder is given to a worker by itself at its first program line / 첫 프로그램 줄에 폴더를 스스로 맡긴다

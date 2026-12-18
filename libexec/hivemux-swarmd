@@ -1827,7 +1827,13 @@ class Daemon:
                 node, why = self.master, {"note": _("could not choose a computer: running on the master")}
             waited = time.time() - p.t
             on = p.req.get("on")
-            if node is None and waited >= self.cfg["limits"]["queue_wait_s"] and (not on or on == C.MASTER_NAME) and \
+            # a check the hook sent waits for a worker's room (check_wait_s) before this Mac takes it: 10 s was
+            # sending every check here while the workers were only full for a minute
+            # 훅이 보낸 검사는 이 Mac 이 맡기 전에 일꾼의 자리를 기다린다 (check_wait_s)
+            wait_s = self.cfg["limits"]["queue_wait_s"]
+            if p.req.get("patient") and not on and self.workers:
+                wait_s = max(wait_s, self.cfg["limits"].get("check_wait_s", 240))
+            if node is None and waited >= wait_s and (not on or on == C.MASTER_NAME) and \
                     not getattr(p, "follow_wait", False):
                 # a line that has to run here runs here after the wait, whatever the master's room
                 # 여기서 돌아야 하는 줄은 기다린 뒤 마스터의 여유와 상관없이 여기서 돈다

@@ -1189,6 +1189,8 @@ def cmd_run(argv):
            # it can have the copy checked there instead of the scheduler asking first / 배정 담당이 먼저 묻는 대신
            # 거기서 사본을 확인하게 할 수 있다
            "expects": 1,
+           # a check the hook sent waits longer for a worker than other lines / 훅이 보낸 검사는 일꾼을 더 오래 기다린다
+           "patient": bool(again),
            # the tmux pane the line came from (Claude's), so hivemux's office can send that Claude's bee out
            # 줄이 나온 tmux 창 (Claude 의 것). hivemux 사무실이 그 Claude 의 벌을 내보낼 수 있게
            "pane": os.environ.get("TMUX_PANE", ""),
