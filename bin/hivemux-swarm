@@ -1347,7 +1347,7 @@ def cmd_run(argv):
             tool0 = C.check_line(cmd, cwd, root) if root and state == "exit" and check_rc != 0 else None
             fp = C.fail_print(errb + outb) if tool0 else None
             oom = state == "exit" and (check_rc in (134, 137) or b"heap out of memory" in errb + outb)
-            if oom and not on and not given and not oom1 and not STOP["sig"]:
+            if oom and (not on or given) and not oom1 and not STOP["sig"]:
                 # out of memory is the machine's fault, not the check's: once more on a worker with more room, never here
                 # 메모리 부족은 검사가 아니라 컴퓨터 탓: 여유가 더 있는 일꾼에서 한 번 더, 여기서는 안 돈다
                 send_quiet(link, dict(stats or {"exit": code}, op="done", record=bool(stats)))
@@ -1358,7 +1358,8 @@ def cmd_run(argv):
                                     _("the scheduler did not answer; running here"))
                 oom1 = placed["node"]
                 note(_("%s ran out of memory; asking a worker with more room", placed["node"]))
-                req = dict(req, exclude=req["exclude"] + [placed["node"]], id=req["id"] + "m")
+                req = dict(req, on=None, exclude=req["exclude"] + [placed["node"]], id=req["id"] + "m")
+                on = given = None
                 continue
             elif oom:
                 note(_("out of memory on %s; not running it again here", " and ".join([oom1, placed["node"]]) if oom1 else placed["node"]))
@@ -1368,7 +1369,7 @@ def cmd_run(argv):
                 note(_("it failed on %s and %s alike: its result is used", w1["node"], placed["node"]))
             elif tool0 and C.samefail(root, tool0, check_rc, fp):
                 note(_("it failed on %s as it does here: its result is used", placed["node"]))
-            elif not w1 and tool0 and not on and not given and not STOP["sig"]:
+            elif not w1 and tool0 and (not on or given) and not STOP["sig"]:
                 # a check that failed on a worker goes to a second worker before this Mac runs it
                 # 일꾼에서 실패한 검사는 이 Mac 이 돌리기 전에 다른 일꾼에게 간다
                 send_quiet(link, dict(stats or {"exit": code}, op="done", record=bool(stats)))
@@ -1379,7 +1380,8 @@ def cmd_run(argv):
                                     _("the scheduler did not answer; running here"))
                 w1 = {"node": placed["node"], "rc": check_rc, "fp": fp}
                 note(_("it failed on %s; asking another worker", placed["node"]))
-                req = dict(req, exclude=req["exclude"] + [placed["node"]], id=req["id"] + "w")
+                req = dict(req, on=None, exclude=req["exclude"] + [placed["node"]], id=req["id"] + "w")
+                on = given = None
                 continue
             elif state == "lost" or check_rc != 0 or w1:
                 # a check that failed there may have failed for the copy (git, a file or a tool it lacks): its result
