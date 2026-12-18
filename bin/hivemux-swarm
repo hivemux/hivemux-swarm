@@ -1244,6 +1244,15 @@ def cmd_run(argv):
                         link.close()
                         note(_("running here: %s", "%s: %s" % (on, why[on])))
                         return run_local(cmd)
+                    if again and given and on and time.time() - t_start > 45 and not req.get("unpinned"):
+                        # its worker stays full while others idle: the line asks any worker (a copy is made there on
+                        # demand); the folder stays given to the first / 맡은 일꾼이 계속 차 있다: 아무 일꾼에게나 (사본은
+                        # 거기서 만든다). 폴더는 처음 일꾼에 맡긴 채로 둔다
+                        note(_("%s stays full (%s); asking any worker", on, why.get(on) or _("not ready")))
+                        req = dict(req, on=None, id=req["id"] + "u", unpinned=True)
+                        on = given = None
+                        renewing = True
+                        break
                     if on:
                         note(_("waiting for %s: %s", on, why.get(on) or _("not ready")))
                     else:
