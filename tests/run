@@ -722,6 +722,7 @@ o1=$(ah 'for s in a b; do node src/home.js $s > /dev/null; done'); o2=$(ah 'for 
 check "hook: a loop that runs a program goes whole; one that waits for a file stays" "echo \"\$o1\" | grep -q 'run -c' && [ -z \"\$o2\" ]"
 out=$("$S" run -c 'node src/home.js' 2>&1)
 check "run: a line of the given folder runs on its worker" "echo \"\$out\" | grep -q \"home=$T/home_1\""
+echo "$out" | grep -q "home=$T/home_1" || { echo "  (it said: $(echo "$out" | head -5 | tr '\n' '|'))"; tail -6 "$T/home/data/swarmd.log" 2>/dev/null | cut -c1-200; }
 out=$("$S" run -c "node $(pwd -P)/src/home.js $(pwd -P)/src" 2>&1)
 check "run: this folder's paths in the line are the copy's there, and shown as this Mac's" \
   "echo \"\$out\" | grep -q \"home=$T/home_1 arg=$(pwd -P)/src\""
