@@ -344,5 +344,8 @@
  "it failed on %s; asking another worker": "échec sur %s ; on demande à un autre poste",
  "%s ran out of memory; asking a worker with more room": "%s a manqué de mémoire ; on demande à un poste qui en a plus",
  "%s stays full (%s); asking any worker": "%s reste plein (%s) ; on demande à n'importe quel poste",
- "out of memory on %s; not running it again here": "mémoire épuisée sur %s ; on ne relance pas ici"
+ "out of memory on %s; not running it again here": "mémoire épuisée sur %s ; on ne relance pas ici",
+ "memory pressure is high": "la pression mémoire est forte",
+ "swap is growing (%.1f GB)": "le swap augmente (%.1f Go)",
+ "this Mac is short of memory (%s)": "ce Mac manque de mémoire (%s)"
 }

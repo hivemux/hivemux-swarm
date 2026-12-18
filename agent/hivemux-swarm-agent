@@ -353,13 +353,33 @@ def cpu_busy():
     return round(busy / total * (os.cpu_count() or 1), 2) if total > 0 else None
 
 
+def pressure():
+    """(swap used GB, memory pressure level) on macOS: level 1 normal, 2 warn, 4 critical; (0, 1) elsewhere or when
+    unreadable. The test variables stand in for a Mac that is swapping. / macOS 에서 (쓰는 스왑 GB, 메모리 압박 단계):
+    1 보통, 2 경고, 4 위험. 그 밖이거나 못 읽으면 (0, 1). 시험용 변수가 스왑하는 Mac 을 대신한다."""
+    t_swap, t_level = os.environ.get("HIVEMUX_SWARM_TEST_SWAP"), os.environ.get("HIVEMUX_SWARM_TEST_PRESSURE")
+    if t_swap or t_level:
+        return float(t_swap or 0), int(t_level or 1)
+    if sys.platform != "darwin":
+        return 0.0, 1
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level", "vm.swapusage"],
+                             capture_output=True, text=True, timeout=2).stdout.split("\n")
+        m = re.search(r"used = ([\d.]+)([MG])", out[1])
+        used = float(m.group(1)) / (1024 if m.group(2) == "M" else 1) if m else 0.0
+        return round(used, 2), int(out[0] or 1)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return 0.0, 1
+
+
 def measure():
     total, free = mem()
     du = shutil.disk_usage(HOME)
+    swap, level = pressure()
     return {"t": round(time.time(), 1), "cores": os.cpu_count() or 1, "load1": round(os.getloadavg()[0], 2),
             "cpu_busy": cpu_busy(),
             "mem_total": round(total, 2), "mem_free": round(free, 2), "disk_free": round(du.free / 2**30, 1),
-            "jobs": len(live_jobs())}
+            "swap_gb": swap, "pressure": level, "jobs": len(live_jobs())}
 
 
 def write_json(path, data):

@@ -344,5 +344,8 @@
  "it failed on %s; asking another worker": "%s で失敗しました。別の作業用 Mac に頼みます",
  "%s ran out of memory; asking a worker with more room": "%s でメモリが足りなくなりました。余裕のある作業用 Mac に頼みます",
  "%s stays full (%s); asking any worker": "%s は満杯 (%s) です。どの作業用 Mac にも頼みます",
- "out of memory on %s; not running it again here": "%s でメモリ不足になりました。ここでは再実行しません"
+ "out of memory on %s; not running it again here": "%s でメモリ不足になりました。ここでは再実行しません",
+ "memory pressure is high": "メモリの圧迫が強い",
+ "swap is growing (%.1f GB)": "スワップが増えています (%.1f GB)",
+ "this Mac is short of memory (%s)": "この Mac はメモリが足りません (%s)"
 }

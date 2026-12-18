@@ -3289,6 +3289,10 @@ def busy_here():
     free = free_cores()
     if free is None:
         return None
+    d = read_json(CPU, None) or {}
+    tight = os.environ.get("HIVEMUX_SWARM_TEST_TIGHT") or d.get("tight_text") or d.get("tight")
+    if tight:
+        return _("this Mac is short of memory (%s)", tight)
     want = max(4.0, (os.cpu_count() or 8) / 3.0)
     if free >= want:
         return None

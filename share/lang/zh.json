@@ -344,5 +344,8 @@
  "it failed on %s; asking another worker": "在 %s 上失败: 请另一台工作机运行",
  "%s ran out of memory; asking a worker with more room": "%s 内存不足: 请内存更充裕的工作机运行",
  "%s stays full (%s); asking any worker": "%s 一直占满 (%s): 改请任意工作机运行",
- "out of memory on %s; not running it again here": "%s 上内存不足: 不再在这里重新运行"
+ "out of memory on %s; not running it again here": "%s 上内存不足: 不再在这里重新运行",
+ "memory pressure is high": "内存压力很高",
+ "swap is growing (%.1f GB)": "交换空间在增长 (%.1f GB)",
+ "this Mac is short of memory (%s)": "这台 Mac 内存不足 (%s)"
 }

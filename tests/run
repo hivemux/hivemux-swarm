@@ -699,6 +699,19 @@ sh1=$(cd "$P" && HIVEMUX_SWARM_TEST_FREE=99 PATH="$SHD:$FK:$PATH" "$SHD/npx" vit
 sh3=$(cd "$P" && HIVEMUX_SWARM_TEST_FREE=1 PATH="$SHD:$FK:$PATH" "$SHD/npx" node -v 2>&1)
 check "shim: on, a roomy Mac, HIVEMUX_SWARM=0 and a line that is no check all run the real tool" \
   "[ \"\$sh1\" = 'real npx vitest run x' ] && [ \"\$sh2\" = 'real npx vitest run x' ] && [ \"\$sh3\" = 'real npx node -v' ]"
+# a Mac short of memory (swap growing, pressure) sends a check out although its cores are idle; the scheduler marks it
+c8=$(HIVEMUX_SWARM_TEST_FREE=99 HIVEMUX_SWARM_TEST_TIGHT=x ah 'npx vitest run src'); c9=$(HIVEMUX_SWARM_TEST_FREE=99 ah 'npx vitest run src')
+check "memory: a Mac short of memory sends a check to a worker with its cores idle; one with room keeps it" \
+  "echo \"\$c8\" | grep -q 'run --again-here' && [ -z \"\$c9\" ]"
+mem_py="import importlib.machinery as m, importlib.util as u, sys, time; sys.path.insert(0, sys.argv[1]); l = m.SourceFileLoader('sd', sys.argv[2]); mod = u.module_from_spec(u.spec_from_loader('sd', l)); l.exec_module(mod); t = time.time()
+a = mod.Node('a'); [a.measured({'t': t, 'swap_gb': g, 'pressure': 1}) for g in (1.0, 1.1, 1.2, 1.5)]
+b = mod.Node('b'); b.measured({'t': t, 'swap_gb': 0.1, 'pressure': 2})
+c = mod.Node('c'); [c.measured({'t': t, 'swap_gb': 3.0, 'pressure': 1}) for _ in range(5)]
+print(bool(a.tight()), bool(b.tight()), bool(c.tight()))"
+check "memory: growing swap or high pressure marks a computer short of memory; steady swap does not" \
+  "[ \"\$(python3 -c \"\$mem_py\" $HERE/../lib $HERE/../libexec/hivemux-swarmd)\" = 'True True False' ]"
+check "memory: the agent reports swap and pressure (a test Mac that swaps)" \
+  "HIVEMUX_SWARM_TEST_SWAP=2.5 HIVEMUX_SWARM_TEST_PRESSURE=2 python3 -c \"import importlib.machinery as m, importlib.util as u, sys; sys.path.insert(0, sys.argv[1]); l = m.SourceFileLoader('ag', sys.argv[2]); mod = u.module_from_spec(u.spec_from_loader('ag', l)); l.exec_module(mod); d = mod.measure(); print(d['swap_gb'], d['pressure'])\" $HERE/../lib $HERE/../agent/hivemux-swarm-agent | grep -q '^2.5 2\$'"
 sc1=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'bash scripts/ci.sh'); sc2=$(HIVEMUX_SWARM_TEST_FREE=99 ah 'bash scripts/ci.sh'); sc3=$(HIVEMUX_SWARM_TEST_FREE=1 ah 'git status')
 check "shim: the hook puts the shims first on PATH for a script line only when this Mac is busy" \
   "echo \"\$sc1\" | grep -q 'share/shims' && [ -z \"\$sc2\$sc3\" ]"

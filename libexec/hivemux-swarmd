@@ -182,6 +182,7 @@ class Node:
         self.problem = ""
         self.docker_ok = None
         self.skew = 0.0              # this clock minus the computer's / 이 시계에서 그 컴퓨터 시계를 뺀 것
+        self.swaps, self.tight_until, self.tight_why = [], 0.0, ""   # swap samples; memory-short until / 스왑 표본
 
     def measured(self, m):
         """New measurements, stamped with this clock: a worker's own may be off by minutes.
@@ -191,6 +192,21 @@ class Node:
             self.skew = now - m["t"]
         m["t"] = now
         self.m = m
+        # swap over the last minute: growing swap is a Mac that is running out of memory, CPU idle or not
+        # 마지막 1분의 스왑: 늘어나는 스왑은 CPU 가 놀아도 메모리가 모자라는 Mac
+        if m.get("swap_gb") is not None:
+            self.swaps.append((now, m["swap_gb"]))
+            while self.swaps and now - self.swaps[0][0] > 60:
+                self.swaps.pop(0)
+            if m.get("pressure", 1) >= 2:
+                self.tight_until, self.tight_why = now + 30, _("memory pressure is high")
+            elif len(self.swaps) > 2 and m["swap_gb"] >= 1.0 and m["swap_gb"] - min(x[1] for x in self.swaps) >= 0.3:
+                self.tight_until, self.tight_why = now + 30, _("swap is growing (%.1f GB)", m["swap_gb"])
+
+    def tight(self):
+        """Why this computer is short of memory now (kept 30 s after it last was), or None.
+        이 컴퓨터가 지금 메모리가 모자란 이유 (마지막으로 그런 뒤 30초 유지), 아니면 None."""
+        return self.tight_why if time.time() < self.tight_until else None
 
     def fresh(self, stale):
         return self.connected and self.m and time.time() - self.m.get("t", 0) < stale
@@ -221,7 +237,8 @@ class Node:
                 "jobs": [{"id": r.job, "cpu": r.cpu, "mem": r.mem, "since": round(time.time() - r.t)}
                          for r in self.reserved.values()],
                 # English for scripts, the Mac's language for the screen / 스크립트에는 영어, 화면에는 Mac 의 언어
-                "problem": str(swarm_i18n.en(self.problem))[:300], "problem_text": str(self.problem)[:300]}
+                "problem": str(swarm_i18n.en(self.problem))[:300], "problem_text": str(self.problem)[:300],
+                "tight": str(swarm_i18n.en(self.tight() or ""))[:100], "tight_text": str(self.tight() or "")[:100]}
 
 
 class Master(Node):
@@ -246,7 +263,8 @@ class Master(Node):
                         self.measured(json.loads(line))
                         # the hook reads how busy this Mac is from here / 훅이 이 Mac 이 얼마나 바쁜지 여기서 읽는다
                         C.write_json(C.CPU, {"busy": self.m.get("cpu_busy"), "cores": self.m.get("cores"),
-                                             "t": self.m["t"]})
+                                             "tight": str(swarm_i18n.en(self.tight() or "")),
+                                             "tight_text": str(self.tight() or ""), "t": self.m["t"]})
                         self.d.kick()
                     except (ValueError, AttributeError, OSError):
                         pass
@@ -1731,6 +1749,10 @@ class Daemon:
                     asyncio.ensure_future(n.grow())
                     why[n.name] = _("connections full")
                     continue
+            if n.master and n.tight() and req.get("on") != C.MASTER_NAME and not (follow == C.MASTER_NAME):
+                # a Mac that is swapping takes nothing that a worker or the line can take / 스왑하는 Mac 은 일꾼이나 줄이 받을 수 있는 건 받지 않는다
+                why[n.name] = _("this Mac is short of memory (%s)", n.tight())
+                continue
             cc, mc = n.caps(cfg)
             cpu, mem, _x = n.used()
             # a job used to more cores than this computer has takes all of it, not none / 코어가 모자라면 전부를 쓴다
@@ -1837,7 +1859,8 @@ class Daemon:
                     not getattr(p, "follow_wait", False):
                 # a line that has to run here runs here after the wait, whatever the master's room
                 # 여기서 돌아야 하는 줄은 기다린 뒤 마스터의 여유와 상관없이 여기서 돈다
-                if C.MASTER_NAME not in p.req.get("exclude", []) or not self.workers or on == C.MASTER_NAME:
+                if (C.MASTER_NAME not in p.req.get("exclude", []) or not self.workers or on == C.MASTER_NAME) and \
+                        (on == C.MASTER_NAME or not self.master.tight()):
                     node = self.master
                     why["note"] = _("waited %.0fs: running on the master anyway", waited)
             if node is None and on and waited >= self.cfg["limits"]["queue_wait_s"]:

@@ -1812,7 +1812,7 @@ def status_plain(st):
                                                         T.num(m.get("mem_total", 0))),
                               "disk %.0f GB free" % m.get("disk_free", 0), "jobs %d" % len(n["jobs"]),
                               "ssh %d" % len(conns) if not n.get("master") else "ssh -",
-                              "docker %s" % (n.get("docker") or "-")]))
+                              "docker %s" % (n.get("docker") or "-")] + (["tight: %s" % n["tight"]] if n.get("tight") else [])))
         for root, s in sorted((n.get("ready") or {}).items()):
             if s != "ready":
                 out.append("\t".join(["copy", n["name"], root, s or "starting"]))

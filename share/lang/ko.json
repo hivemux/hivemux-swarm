@@ -344,5 +344,8 @@
  "it failed on %s; asking another worker": "%s 에서 실패했습니다. 다른 일꾼에게 맡깁니다",
  "%s ran out of memory; asking a worker with more room": "%s 에서 메모리가 모자랐습니다. 여유 있는 일꾼에게 맡깁니다",
  "%s stays full (%s); asking any worker": "%s 가 가득 찼습니다 (%s). 아무 일꾼에게나 맡깁니다",
- "out of memory on %s; not running it again here": "%s 에서 메모리 부족: 여기서 다시 돌리지 않습니다"
+ "out of memory on %s; not running it again here": "%s 에서 메모리 부족: 여기서 다시 돌리지 않습니다",
+ "memory pressure is high": "메모리 압박이 큼",
+ "swap is growing (%.1f GB)": "스왑이 늘고 있음 (%.1f GB)",
+ "this Mac is short of memory (%s)": "이 Mac 은 메모리가 모자랍니다 (%s)"
 }
