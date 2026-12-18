@@ -700,7 +700,7 @@ sh3=$(cd "$P" && HIVEMUX_SWARM_TEST_FREE=1 PATH="$SHD:$FK:$PATH" "$SHD/npx" node
 check "shim: on, a roomy Mac, HIVEMUX_SWARM=0 and a line that is no check all run the real tool" \
   "[ \"\$sh1\" = 'real npx vitest run x' ] && [ \"\$sh2\" = 'real npx vitest run x' ] && [ \"\$sh3\" = 'real npx node -v' ]"
 # a Mac short of memory (swap growing, pressure) sends a check out although its cores are idle; the scheduler marks it
-c8=$(HIVEMUX_SWARM_TEST_FREE=99 HIVEMUX_SWARM_TEST_TIGHT=x ah 'npx vitest run src'); c9=$(HIVEMUX_SWARM_TEST_FREE=99 ah 'npx vitest run src')
+c8=$(HIVEMUX_SWARM_TEST_FREE=99 HIVEMUX_SWARM_TEST_TIGHT=x ah 'npx eslint src'); c9=$(HIVEMUX_SWARM_TEST_FREE=99 ah 'npx eslint src')
 check "memory: a Mac short of memory sends a check to a worker with its cores idle; one with room keeps it" \
   "echo \"\$c8\" | grep -q 'run --again-here' && [ -z \"\$c9\" ]"
 mem_py="import importlib.machinery as m, importlib.util as u, sys, time; sys.path.insert(0, sys.argv[1]); l = m.SourceFileLoader('sd', sys.argv[2]); mod = u.module_from_spec(u.spec_from_loader('sd', l)); l.exec_module(mod); t = time.time()
