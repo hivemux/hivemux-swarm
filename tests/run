@@ -680,8 +680,8 @@ git add -A -f >/dev/null 2>&1
 sqlite3 "$T/home/data/history.sqlite" "delete from runs where key like '%eslint%'" 2>/dev/null
 out=$("$S" run --again-here -c 'npx eslint src' 2>&1); rc=$?
 check "  ...a node check gets a heap by the computer's room; out of memory goes to another worker, never runs here again" \
-  "[ $rc = 134 ] && echo \"\$out\" | grep -q 'max-old-space-size=' && echo \"\$out\" | grep -q 'ran out of memory; asking a worker with more room' && echo \"\$out\" | grep -q 'not running it again here' && ! echo \"\$out\" | grep -q 'running it again here$'"
-echo "$out" | grep -q 'not running it again here' || echo "  (it said: $(echo "$out" | head -6 | tr '\n' '|'))"
+  "[ $rc = 134 ] && echo \"\$out\" | grep -q 'max-old-space-size=' && echo \"\$out\" | grep -q 'ran out of memory; asking a worker with more room' && echo \"\$out\" | grep -q 'not running it again here' && ! echo \"\$out\" | grep -q 'failed on .*running it again here'"
+echo "$out" | grep -q 'not running it again here' && ! echo "$out" | grep -q 'failed on .*running it again here' || echo "  (it said: $(echo "$out" | head -6 | tr '\n' '|'))"
 printf '#!/bin/sh\necho "src/a.ts: 2 errors in $((RANDOM %% 9 + 1)).5s"; test -e same-ok || exit 1\n' > node_modules/.bin/eslint
 git add -A -f >/dev/null 2>&1
 rm -f "$T/home/data/samefail.json"
