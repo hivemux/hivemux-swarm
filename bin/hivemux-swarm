@@ -1219,6 +1219,7 @@ def cmd_run(argv):
     t_start = time.time()
     tries = 0
     oom1 = None   # the worker that ran out of memory: a check is asked of one more / 메모리가 모자랐던 일꾼
+    last_said = None
     w1 = None   # the first worker's failed check: (node, code, print) while a second worker is asked / 첫 일꾼의 실패
     while True:
         placed, renewing = None, False
@@ -1254,11 +1255,14 @@ def cmd_run(argv):
                         renewing = True
                         break
                     if on:
-                        note(_("waiting for %s: %s", on, why.get(on) or _("not ready")))
+                        said = _("waiting for %s: %s", on, why.get(on) or _("not ready"))
                     else:
                         reasons = "; ".join("%s %s" % kv for kv in sorted(why.items()) if kv[0] != "note")
-                        note(_("waiting: every computer is busy (%s in line%s)", r.get("pos"),
-                               "; " + reasons if reasons else ""))
+                        said = _("waiting: every computer is busy (%s in line%s)", r.get("pos"),
+                                 "; " + reasons if reasons else "")
+                    if said != last_said:   # the scheduler repeats itself every 10 s / 배정 담당이 10초마다 되풀이한다
+                        note(said)
+                        last_said = said
                 elif r.get("op") == "note":
                     note(r.get("text", ""))
                 elif r.get("op") == "failed":

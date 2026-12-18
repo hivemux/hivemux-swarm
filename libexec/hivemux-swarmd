@@ -2013,7 +2013,7 @@ class Daemon:
         p = Pending(msg, w)
         self.queue.append(p)
         self.kick()
-        last_pos = None
+        last_pos, last_sent = None, 0.0
         # the client sends nothing while it waits: a read that ends means it left / 기다리는 동안 클라이언트는 보내지 않는다
         gone = asyncio.ensure_future(r.read(1)) if r else None
         job = None
@@ -2028,9 +2028,11 @@ class Daemon:
                         log("client left the line:", msg.get("id"), msg["cmd"][:60])
                         return None
                     pos = sum(1 for q in self.queue if q.t <= p.t)
-                    if pos != last_pos and time.time() - p.t >= 1.0:
+                    # again every 10 s: the client's own waits (patience, unpinning after 45 s) run on these messages
+                    # 10초마다 다시: 클라이언트의 기다림 (참을성, 45초 뒤 맡김 풀기) 이 이 메시지로 돈다
+                    if (pos != last_pos or time.time() - last_sent >= 10.0) and time.time() - p.t >= 1.0:
                         await send(w, {"op": "queued", "pos": pos, "why": getattr(p, "why", {})})
-                        last_pos = pos
+                        last_pos, last_sent = pos, time.time()
                     self.kick()
             finally:
                 # out of the line first, so no dispatch can reserve for it while we wait below
