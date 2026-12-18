@@ -287,6 +287,16 @@ def login_shell():
 WHERE = {"file": None}
 
 
+def low_priority(argv):
+    """Local runs start at utility priority (below tmux and the editor, full speed when the Mac is idle), so typing
+    never lags behind a test run. Not when a person runs it by hand on a terminal; HIVEMUX_SWARM_PRIORITY=normal opts out.
+    로컬 실행은 utility 우선순위로 시작한다 (tmux 보다 아래, Mac 이 놀면 제 속도). 터미널에서 사람이 직접 돌릴 때는 안 쓴다."""
+    if os.environ.get("HIVEMUX_SWARM_PRIORITY") == "normal" or (sys.stdin.isatty() and sys.stdout.isatty()):
+        return argv
+    tp = shutil.which("taskpolicy")
+    return [tp, "-c", "utility"] + argv if tp else argv
+
+
 def run_local(cmd, env=None, why=None, seen=None):
     """seen: a dict that gets "out" and "err", what the line printed (passed through as it comes). Not on a terminal.
     seen: "out" 과 "err" 로 줄이 낸 것을 받는 dict (나오는 대로 그대로 내보낸다). 터미널에서는 쓰지 않는다."""
@@ -300,7 +310,7 @@ def run_local(cmd, env=None, why=None, seen=None):
         e["HIVEMUX_SWARM_WHERE"] = WHERE["file"]
         cmd = "trap 'pwd -P > \"$HIVEMUX_SWARM_WHERE\"' EXIT\n" + cmd
     if seen is not None and not (sys.stdout.isatty() or sys.stderr.isatty()):
-        p = subprocess.Popen([login_shell(), "-c", cmd], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = subprocess.Popen(low_priority([login_shell(), "-c", cmd]), env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         got = {"out": [], "err": []}
 
         def pump(src, to, key):
@@ -321,7 +331,7 @@ def run_local(cmd, env=None, why=None, seen=None):
             t.join(5)
         seen["out"], seen["err"] = b"".join(got["out"]), b"".join(got["err"])
         return rc
-    p = subprocess.Popen([login_shell(), "-c", cmd], env=e)
+    p = subprocess.Popen(low_priority([login_shell(), "-c", cmd]), env=e)
     return wait_child(p)
 
 
@@ -1293,7 +1303,7 @@ def cmd_run(argv):
                 run_cmd = re.sub(re.escape(root) + r"(?![\w.-])", lambda _m: far, run_cmd)
         if placed["master"]:
             env = dict(placed.get("env") or {})
-            p = subprocess.Popen([login_shell(), "-c", run_cmd], env=dict(os.environ, HIVEMUX_SWARM="0",
+            p = subprocess.Popen(low_priority([login_shell(), "-c", run_cmd]), env=dict(os.environ, HIVEMUX_SWARM="0",
                                                                          **C.keep_own_flags(env, os.environ)))
             rc = wait_child(p)
             ru = __import__("resource").getrusage(__import__("resource").RUSAGE_CHILDREN)
