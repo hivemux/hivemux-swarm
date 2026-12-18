@@ -1852,14 +1852,15 @@ def crowded(n, st, root):
     mcap = n.get("mem_cap") or 0
     mfree = mcap - n.get("mem_used", 0)
     # short of cores or of memory (under a quarter free) / 코어나 메모리가 모자람 (4분의 1 미만)
-    if not cap or (free >= cap / 4.0 and not (mcap and mfree < mcap / 4.0)):
+    mshort = bool(mcap) and mfree < mcap / 4.0
+    if not cap or (free >= cap / 4.0 and not mshort):
         return False
     for o in (st or {}).get("nodes") or []:
         if o.get("master") or o["name"] == n["name"] or node_state(o)[0] == "bad" or \
                 (o.get("ready") or {}).get(root) != "ready":
             continue
-        if (o.get("cpu_cap") or 0) - o.get("cpu_used", 0) >= min(free + 3, cap / 4.0 + 1) and \
-                o.get("mem_cap", 0) - o.get("mem_used", 0) >= max(1, mfree + 2):
+        if (o.get("cpu_cap") or 0) - o.get("cpu_used", 0) >= (min(free + 3, cap / 4.0 + 1) if mshort else free + 3) and \
+                o.get("mem_cap", 0) - o.get("mem_used", 0) >= (max(1, mfree + 2) if mshort else 1):
             return True
     return False
 
