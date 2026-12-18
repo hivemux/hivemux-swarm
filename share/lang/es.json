@@ -339,5 +339,7 @@
  "● %s not connected": "● %s no conectado",
  "this Mac has %.0f idle cores": "este Mac solo tiene %.0f núcleos libres",
  "it failed on %s; running it again here": "falló en %s; se vuelve a ejecutar aquí",
- "it failed on %s as it does here: its result is used": "Falló en %s igual que aquí: se usa su resultado"
+ "it failed on %s as it does here: its result is used": "Falló en %s igual que aquí: se usa su resultado",
+ "it failed on %s and %s alike: its result is used": "Falló igual en %s y %s: se usa su resultado",
+ "it failed on %s; asking another worker": "falló en %s; se pide a otro equipo"
 }
